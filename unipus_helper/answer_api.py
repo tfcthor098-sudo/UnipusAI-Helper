@@ -743,7 +743,7 @@ class OfficialAnswerProvider:
                  sleep: Any = None,
                  clock: Any = None):
         self.config = config
-        self.enabled = _truthy(getattr(config, "answer_api_enabled", True))
+        self.enabled = _truthy(getattr(config, "answer_api_enabled", None), default=False)
         self.secret = (str(getattr(config, "answer_api_secret", "") or "").strip()
                        or DEFAULT_SECRET)
         self.host = (str(getattr(config, "answer_api_host", "") or "").strip()

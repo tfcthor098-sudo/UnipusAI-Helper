@@ -9,6 +9,7 @@ Rectangle {
     property string status: ""
     property string apiStatus: ""
     property bool apiConfigured: false
+    property bool answerApiEnabled: false
     property bool apiTesting: false
     property bool apiOk: false
     property bool apiFail: false
@@ -49,7 +50,7 @@ Rectangle {
                 UiText {
                     visible: !identity.apiConfigured
                     objectName: "apiUnconfigured"
-                    text: "仅官方答案"
+                    text: identity.answerApiEnabled ? "仅用题库" : "待配置 AI"
                     font.pixelSize: 12
                     color: Theme.muted
                 }

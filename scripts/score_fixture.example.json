@@ -1,0 +1,9 @@
+{
+  "fixture_type": "offline_score_fixture_v1",
+  "fixed_score": {"earned_points": 70, "max_points": 70},
+  "questions": [
+    {"id": "example-1", "type": "single_choice", "points": 9, "verified": true, "correct": "B", "options": ["A", "B", "C"]},
+    {"id": "example-2", "type": "single_choice", "points": 11, "verified": true, "correct": "A", "options": ["A", "B", "C"]},
+    {"id": "example-3", "type": "single_choice", "points": 10, "verified": true, "correct": "C", "options": ["A", "B", "C"]}
+  ]
+}

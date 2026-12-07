@@ -7,8 +7,8 @@ from selenium.common.exceptions import StaleElementReferenceException, TimeoutEx
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
-from .task_grading import (READ_GRADING_JS, assign_task_records, build_record_index,
-                           build_unit_names, grading_text, score_text)
+from .task_grading import (READ_GRADING_JS, SCORE_REASONS, assign_task_records, build_record_index,
+                           build_unit_names, grading_text, score_text, task_score_reasons)
 
 
 def describe_directory_page_state(driver) -> dict:
@@ -509,24 +509,28 @@ class CourseCatalogMixin:
         return tabs
 
     def _enrich_task_grading(self, tabs):
-        index = {}
-        unit_names = {}
+        index, unit_names, field_reasons, unit_errors = {}, {}, {}, {}
+        unit_ids = list(dict.fromkeys(task['_unit_id'] for task in tabs if task.get('_unit_id')))
+        resource = ''
         try:
-            route = urlsplit(self.driver.current_url)
-            resource = re.fullmatch(r'/app/cmgt/resource-detail/(\d+)/?', route.path)
-            unit_ids = list(dict.fromkeys(t['_unit_id'] for t in tabs if t.get('_unit_id')))
-            if route.hostname == 'ucloud.unipus.cn' and resource and unit_ids:
+            resource = self._directory_resource(self.driver.current_url)
+            if resource and unit_ids:
                 self.gui_log_queue.put('正在读取学习记录中的计分标记...')
-                result = self.driver.execute_async_script(READ_GRADING_JS, resource.group(1), unit_ids) or {}
-                units = result.get('units') or []
-                index = build_record_index(units)
+                units, unit_errors = self._read_record_units(resource, unit_ids)
+                index = build_record_index(units, field_reasons)
                 unit_names = build_unit_names(units)
-        except Exception:
+        except Exception as exc:
+            reason = 'RECORD_TIMEOUT' if isinstance(exc, TimeoutException) else 'RECORD_BROWSER'
+            unit_errors = dict.fromkeys(unit_ids, reason)
             self.gui_log_queue.put('学习记录计分标记读取失败，保留任务并标记为计分未知')
         before_status_texts = [t.get('status_text', '') for t in tabs]
         before_unit_labels = [t.get('unit_label', '') for t in tabs]
         assign_task_records(tabs, index)
-        for tab, old_status_text, old_unit_label in zip(tabs, before_status_texts, before_unit_labels):
+        reasons = task_score_reasons(tabs, index, field_reasons, unit_errors)
+        for tab, old_status_text, old_unit_label, reason in zip(tabs, before_status_texts, before_unit_labels, reasons):
+            failed = tab.get('_unit_id') in unit_errors
+            tab['score_reason'] = reason if resource or failed else 'RECORD_CONTEXT'
+            tab['score_state'] = 'unavailable' if failed else None
             raw_unit_label = tab.get('unit_label', '')
             if (raw_unit_label.startswith('预备单元 · ')
                     and self._is_placeholder_unit_label(raw_unit_label.replace('预备单元 · ', '', 1))
@@ -552,6 +556,7 @@ class CourseCatalogMixin:
                 )
             tab['display'] += f" · {grading_text(tab['is_scored'])}"
             if tab.get('score') is not None:
+                tab['score_source'] = 'records'
                 tab['display'] += f" · 已有 {score_text(tab['score'])} 分"
         ungraded = sum(t['is_scored'] is False for t in tabs)
         unknown = sum(t['is_scored'] is None for t in tabs)
@@ -561,6 +566,107 @@ class CourseCatalogMixin:
             + ('；未知任务不会被排除，请按需检查学习记录' if unknown else ''))
         if graded:
             self.gui_log_queue.put(f'学习记录里已有 {graded} 个任务带分数')
+
+    @staticmethod
+    def _directory_resource(url):
+        route = urlsplit(url or '')
+        if route.scheme != 'https' or route.netloc != 'ucloud.unipus.cn':
+            return ''
+        resource = re.fullmatch(r'/app/cmgt/resource-detail/([0-9]+)/?', route.path)
+        return resource.group(1) if resource else ''
+
+    def _read_record_units(self, resource, unit_ids):
+        result = self.driver.execute_async_script(READ_GRADING_JS, resource, unit_ids) or {}
+        if not isinstance(result, dict) or not isinstance(result.get('units'), list):
+            return [], dict.fromkeys(unit_ids, 'RECORD_RESPONSE')
+        units = [unit for unit in result['units'] if isinstance(unit, dict)
+                 and isinstance(unit.get('tree'), list) and unit.get('unit_id') in unit_ids]
+        returned = {unit['unit_id'] for unit in units}
+        raw_errors = result.get('errors')
+        errors = {item.get('unit_id'): item.get('error') for item in raw_errors
+                  if isinstance(item, dict) and item.get('unit_id') in unit_ids} if isinstance(raw_errors, list) else {}
+        default = result.get('error') or 'RECORD_UNIT'
+        return units, {unit_id: code if isinstance(code, str) and code in SCORE_REASONS else 'RECORD_RESPONSE'
+                       for unit_id in unit_ids if unit_id not in returned
+                       for code in (errors.get(unit_id, default),)}
+
+    def _read_post_run_record_index(self, resource, tasks):
+        unit_ids = list(dict.fromkeys(task['_unit_id'] for task in tasks))
+        original = temporary = None
+        try:
+            if self._directory_resource(self.driver.current_url) != resource:
+                original = self.driver.current_window_handle
+                self.driver.switch_to.new_window('tab')
+                temporary = self.driver.current_window_handle
+                if temporary == original:
+                    return {}, {}, dict.fromkeys(unit_ids, 'RECORD_PAGE')
+                self.driver.get(f'https://ucloud.unipus.cn/app/cmgt/resource-detail/{resource}')
+            stop_event = self._scan_stop_event()
+            if stop_event is not None and stop_event.is_set():
+                return {}, {}, {}
+            if self._directory_resource(self.driver.current_url) != resource:
+                return {}, {}, dict.fromkeys(unit_ids, 'RECORD_PAGE')
+            units, unit_errors = self._read_record_units(resource, unit_ids)
+            field_reasons = {}
+            return build_record_index(units, field_reasons), field_reasons, unit_errors
+        finally:
+            if temporary and temporary != original:
+                try:
+                    if self.driver.current_window_handle == temporary:
+                        self.driver.close()
+                finally:
+                    self.driver.switch_to.window(original)
+
+    def _course_task_record_updates(self, tasks):
+        courses = {}
+        for task in tasks:
+            resource = self._directory_resource(task.get('_directory_url'))
+            if resource and task.get('_unit_id'):
+                courses.setdefault(resource, []).append(task)
+            else:
+                yield task, {'score_reason': 'RECORD_CONTEXT', 'score_state': None}
+        for resource, course_tasks in courses.items():
+            stop_event = self._scan_stop_event()
+            if stop_event is not None and stop_event.is_set():
+                break
+            try:
+                index, field_reasons, unit_errors = self._read_post_run_record_index(resource, course_tasks)
+            except Exception as exc:
+                reason = 'RECORD_TIMEOUT' if isinstance(exc, TimeoutException) else 'RECORD_BROWSER'
+                for task in course_tasks:
+                    yield task, {'score_state': 'unavailable', 'score_reason': reason}
+                raise
+            records = [dict(task) for task in course_tasks]
+            assign_task_records(records, index)
+            reasons = task_score_reasons(course_tasks, index, field_reasons, unit_errors)
+            for task, record, reason in zip(course_tasks, records, reasons):
+                updates = {'score_state': 'unavailable' if task['_unit_id'] in unit_errors else None,
+                           'score_reason': reason}
+                if record['is_scored'] is not None:
+                    updates['is_scored'] = record['is_scored']
+                if record['score'] is not None:
+                    updates.update(score=record['score'], score_source='records')
+                yield task, updates
+
+    def _retain_scanned_scores(self, old_tasks, new_tasks):
+        def task_key(task):
+            return (self._directory_resource(task.get('_directory_url')), task.get('_unit_id'),
+                    task.get('section') or '', task.get('l1_title'))
+
+        old_by_key = {task_key(task): task for task in old_tasks}
+        old_counts = Counter(task_key(task) for task in old_tasks)
+        new_counts = Counter(task_key(task) for task in new_tasks)
+        for task in new_tasks:
+            key = task_key(task)
+            if not key[0] or not key[1] or not key[3] or old_counts[key] != 1 or new_counts[key] != 1:
+                continue
+            previous = old_by_key[key]
+            for field in ('status', 'status_text', 'score_abnormal', 'redo_unavailable'):
+                if field in previous:
+                    task[field] = previous[field]
+            if task.get('score') is None and previous.get('score') is not None:
+                task['score'] = previous['score']
+                task['score_source'] = previous.get('score_source')
 
     @staticmethod
     def _format_task_display(compulsory, unit_name, section, name, status_text):

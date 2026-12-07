@@ -5,6 +5,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from unipus_helper.question_progress import QuestionProgress
+
+from selenium.common.exceptions import InvalidSessionIdException, StaleElementReferenceException
+
 from UnipusAI_Helper import (
     AISolver,
     Option,
@@ -15,7 +19,6 @@ from UnipusAI_Helper import (
     Question,
     QuestionType,
 )
-from unipus_helper.accuracy_control import AccuracyController
 
 
 class QuietQuizTests(unittest.TestCase):
@@ -104,7 +107,6 @@ class BlankSlicingAndGroupPromptTests(QuietQuizTests):
         solver.publish_parser = MagicMock(spec=PublishQuestionParser)
         solver.prompt_builder = PromptBuilder(SimpleNamespace(accumulated_passages=[]))
         solver.ai_client = MagicMock()
-        solver._accuracy_controller = lambda: AccuracyController(100.0, 100.0)
         solver._question_screenshot = lambda questions: None
         solver._requires_image_context = lambda questions: False
         solver._publish_group_in_scope = lambda group: True
@@ -144,8 +146,62 @@ class BlankSlicingAndGroupPromptTests(QuietQuizTests):
         prepared = solver._publish_prepare_answers([q1, q2], '1.practice 2.patience 3.focus')
         self.assertEqual(prepared, [(q1, '1.Practice'), (q2, '1.patience 2.focus')])
 
+    def test_numbered_fill_parser_requires_every_blank_once_in_order(self):
+        parser = AISolver._parse_numbered_fill_answers
+        self.assertEqual(parser('1. solar\n2. wind', 2), ['solar', 'wind'])
+        self.assertIsNone(parser('Please provide the mind-map labels.', 2))
+        self.assertIsNone(parser('1. solar\n1. wind', 2))
+        self.assertIsNone(parser('1. solar', 2))
+        self.assertIsNone(parser('Solar energy includes 1.5 GW.\n2. wind', 2))
+
+    def test_fill_request_holds_when_model_reports_missing_context(self):
+        solver = self._solver()
+        solver._should_stop = lambda: False
+        solver._publish_fill_source = lambda *args, **kwargs: ('', '')
+        solver._publish_build_group_prompt = lambda *args, **kwargs: 'Complete all eight blanks.'
+        solver._question_screenshot = lambda questions: None
+        solver._requires_image_context = lambda questions: False
+        solver._publish_hold_for_review = MagicMock()
+        solver.ai_client.ask.return_value = '缺少题目上下文：没有读取到思维导图节点。'
+        question = Question(
+            number=1, text='Eight blanks', q_type=QuestionType.FILL_IN,
+            element=MagicMock(), inputs=[MagicMock() for _ in range(8)], blank_count=8,
+        )
+
+        result = solver._publish_prepare_ai_items(
+            MagicMock(), [question], '', [None], group_type='fill_blanks_group'
+        )
+
+        self.assertIsNone(result)
+        solver._publish_hold_for_review.assert_called_once()
+        self.assertIn('没有读取到思维导图节点', solver._publish_hold_for_review.call_args.args[1])
+        self.assertIn('8', solver.ai_client.ask.call_args.args[0])
+
+    def test_publish_ai_item_uses_redo_answers_without_persisting_them(self):
+        solver = self._solver()
+        solver._should_stop = lambda: False
+        solver._publish_build_group_prompt = lambda *args, **kwargs: 'Answer this group.'
+        solver._publish_prepare_answers = lambda questions, response, **kwargs: [(questions[0], response)]
+        solver._publish_redo_group_key = 'group-1'
+        solver.publish_parser.group_key.return_value = 'group-1'
+        question = Question(number=1, text='Q', q_type=QuestionType.SINGLE_CHOICE, element=MagicMock())
+        solver.ai_client.ask.return_value = 'A'
+
+        with patch.object(AISolver, '_with_retry_answers',
+                           return_value='Answer this group. Prior answer: A.', create=True) as add_hint:
+            prepared = solver._publish_prepare_ai_items(
+                MagicMock(), [question], '', [None], group_type='single_choice_group'
+            )
+
+        self.assertEqual(prepared, [(question, 'A')])
+        add_hint.assert_called_once_with(solver, 'Answer this group.')
+        self.assertEqual(solver.ai_client.ask.call_args.args[0], 'Answer this group. Prior answer: A.')
+        self.assertFalse(solver.ai_client.ask.call_args.kwargs['remember'])
+
     def test_publish_answer_group_passes_total_blanks_for_first_question(self):
         solver = self._solver()
+        task = {}
+        solver._question_progress = QuestionProgress(task)
         group = MagicMock()
         q1 = Question(
             number=1,
@@ -178,6 +234,8 @@ class BlankSlicingAndGroupPromptTests(QuietQuizTests):
             outcome = solver._publish_answer_group(group, 'fill_blanks_choice_group', 'g1')
 
         self.assertEqual(outcome, 'submitted')
+        details, _ = task['_question_progress']
+        self.assertEqual([detail['status'] for detail in details], ['done', 'done'])
         self.assertEqual(
             solver.publish_executor.execute.call_args_list,
             [
@@ -185,6 +243,37 @@ class BlankSlicingAndGroupPromptTests(QuietQuizTests):
                 ((q2, '1.wisdom 2.effort'),),
             ],
         )
+
+
+    def test_tenth_blank_failure_is_reported_as_partial_not_submitted(self):
+        solver = self._solver()
+        task = {}
+        solver._question_progress = QuestionProgress(task)
+        question = Question(number=1, text='A ten-blank item', q_type=QuestionType.FILL_IN,
+                            element=MagicMock(), inputs=[MagicMock() for _ in range(10)], blank_count=10)
+        group = MagicMock()
+        solver.publish_parser.unsupported = []
+        solver.publish_parser.group_direction.return_value = 'Fill the blanks.'
+        solver.publish_parser.parse_group.return_value = [question]
+        solver.publish_parser._question_nodes.return_value = [question.element]
+        solver._ai_available = lambda: True
+        solver.ai_client.ask.return_value = ' '.join(f'{index}. word' for index in range(1, 11))
+        executor = PublishAnswerExecutor(solver.driver)
+        with patch.object(executor, '_fill_text_input_verified', side_effect=[True] * 9 + [False]):
+            def execute_and_record(item, answer):
+                result = executor.execute(item, answer)
+                solver.publish_executor._verified_input_count = executor._verified_input_count
+                return result
+
+            solver.publish_executor.execute.side_effect = execute_and_record
+            outcome = solver._publish_answer_group(group, 'fill_blanks_group', 'g1')
+
+        self.assertFalse(outcome)
+        solver.publish_executor.submit.assert_not_called()
+        details, _ = task['_question_progress']
+        self.assertEqual(details[0]['status'], 'partial')
+        self.assertIn('9/10 个空', details[0]['detail'])
+        self.assertIn('第 10 空', details[0]['detail'])
 
 
 class ExistingAnswerDetectionTests(QuietQuizTests):
@@ -263,6 +352,14 @@ class ExistingAnswerDetectionTests(QuietQuizTests):
 
 
 class PublishQuizFlowTests(QuietQuizTests):
+    def test_result_score_reads_only_explicit_final_score(self):
+        cases = [('最终得分：0 分', 0.0), ('最终得分\n89.25 分', 89.2), ('答题卡共计 5 题 5/5', None),
+                 ('最终得分：9 / 10', None), ('最终得分：9 分 / 10', None),
+                 ('最终得分：102', None), ('最终得分：等待评分', None)]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(AISolver._parse_quiz_result_score(text), expected)
+
     def _build_solver(self):
         solver = object.__new__(AISolver)
         solver.driver = MagicMock()
@@ -274,7 +371,6 @@ class PublishQuizFlowTests(QuietQuizTests):
         solver._last_tab_outcome = ''
         solver._publish_scoped_groups = lambda groups: groups
         solver._publish_prepare_media = lambda element: True
-        solver._accuracy_controller = lambda: AccuracyController(100.0, 100.0)
         solver._question_screenshot = lambda questions: None
         solver._requires_image_context = lambda questions: False
         solver._ai_available = lambda: True
@@ -321,11 +417,38 @@ class PublishQuizFlowTests(QuietQuizTests):
         self.assertEqual(solver._last_tab_outcome, 'skipped_no_ai')
         safe_click.assert_not_called()
 
+    def test_completed_unit_quiz_marks_unavailable_redo(self):
+        solver = self._build_solver()
+        solver._redo_current_attempt = True
+        solver._prepare_completed_task_redo = MagicMock(return_value=False)
+        solver._quiz_result_score = None
+        frame, _ = self._setup_quiz_entry_mocks(solver, ['最终得分：20 分'])
+        find_elements = solver.driver.find_elements.side_effect
+        solver.driver.find_elements.side_effect = lambda by, value: (
+            [frame] if value == 'iframe[src*="/learner/testing/"]' else find_elements(by, value)
+        )
+
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True), \
+                patch('UnipusAI_Helper.WebDriverWait') as wait_cls:
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            wait_results = iter([True, frame, '最终得分：20 分'])
+            wait_cls.return_value.until.side_effect = lambda predicate: next(wait_results)
+            result = solver._publish_process_quiz()
+
+        self.assertFalse(result)
+        self.assertEqual(solver._quiz_result_score, 20.0)
+        self.assertEqual(solver._last_tab_outcome, 'redo_unavailable')
+        solver._prepare_completed_task_redo.assert_called_once_with()
+        solver.ai_client.ask.assert_not_called()
+
     def test_mixed_quiz_passages_scoping_and_submission(self):
         solver = self._build_solver()
+        task = {}
+        solver._question_progress = QuestionProgress(task)
         frame, confirm_btn = self._setup_quiz_entry_mocks(
             solver,
-            ['未作答', '答题卡共计 5 题 5 / 5', '最终得分：100'],
+            ['未作答', '答题卡共计 5 题 4 / 5', '答题卡共计 5 题 5 / 5', '最终得分：100'],
         )
 
         read_1 = {'type': 'rich_text_read_group', 'kind': 'skip', 'element': MagicMock()}
@@ -425,15 +548,21 @@ class PublishQuizFlowTests(QuietQuizTests):
         solver.ai_client.add_passage_if_new.side_effect = fake_add_passage
         solver.ai_client.ask.side_effect = fake_ask
 
-        wait_results = iter([True, frame, True, confirm_btn, True])
+        wait_results = iter([True, frame, True, confirm_btn, '最终得分：100'])
         with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
                 patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True), \
-                patch('UnipusAI_Helper.WebDriverWait') as wait_cls:
+                patch('UnipusAI_Helper.WebDriverWait') as wait_cls, \
+                patch.object(solver.stop_requested, 'wait', return_value=False) as wait_progress:
             ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             wait_cls.return_value.until.side_effect = lambda pred: next(wait_results)
             result = solver._publish_process_quiz()
 
         self.assertTrue(result)
+        self.assertEqual(solver._quiz_result_score, 100.0)
+        details, _ = task['_question_progress']
+        self.assertEqual([detail['status'] for detail in details], ['done'] * 6)
+        self.assertEqual(details[-1]['label'], '第 5 组 · 第 1 题')
+        wait_progress.assert_called_once_with(0.25)
         # 5 question groups asked; passage 1 scoped to choice, passage 2 to fill/dd/tf, none to translation
         self.assertEqual(
             passages_per_ask,
@@ -514,7 +643,7 @@ class PublishQuizFlowTests(QuietQuizTests):
         solver.publish_parser.group_direction.return_value = 'Match items'
         solver.ai_client.ask.return_value = '1.A'
 
-        wait_results = iter([True, frame, True, confirm_btn, True])
+        wait_results = iter([True, frame, True, confirm_btn, '最终得分：100'])
         with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
                 patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True), \
                 patch('UnipusAI_Helper.WebDriverWait') as wait_cls:
@@ -524,6 +653,85 @@ class PublishQuizFlowTests(QuietQuizTests):
 
         self.assertTrue(result)
         solver.publish_executor.execute.assert_called_once_with(q_link, '1.A')
+
+    def test_progress_timeout_never_looks_for_submit_button(self):
+        for progress_text, expected_detail in (
+            ('正在更新', '未能识别已答题数和总题数'),
+            ('答题卡共计 2 题 1/2', '最后识别到已答 1/2'),
+            ('答题卡共计 2 题 1/1', '答题卡共计 2 题'),
+            ('答题卡共计 0 题 0/0', '最后识别到已答 0/0'),
+        ):
+            with self.subTest(progress_text=progress_text):
+                solver = self._build_solver()
+                task = {}
+                solver._question_progress = QuestionProgress(task)
+                frame, _ = self._setup_quiz_entry_mocks(solver, ['未作答', progress_text])
+                group = MagicMock()
+                question = Question(number=1, text='Q1', q_type=QuestionType.SINGLE_CHOICE,
+                                    element=MagicMock(), options=[Option('A', 'optA', MagicMock())])
+                solver.publish_parser.collect_groups.return_value = [
+                    {'type': 'single_choice_group', 'kind': 'choice', 'element': group}
+                ]
+                solver.publish_parser.parse_group.return_value = [question]
+                solver.publish_parser._question_nodes.return_value = [question.element]
+                solver.publish_parser.group_direction.return_value = 'Choose one'
+                solver.ai_client.ask.return_value = 'A'
+                output = io.StringIO()
+
+                with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                        patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True) as safe_click, \
+                        patch('UnipusAI_Helper.WebDriverWait') as wait_cls, \
+                        patch.object(solver, '_publish_wait_quiz_progress',
+                                     side_effect=lambda: AISolver._publish_wait_quiz_progress(solver, timeout=0)), \
+                        contextlib.redirect_stdout(output):
+                    ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+                    wait_cls.return_value.until.side_effect = [True, frame, True]
+                    result = solver._publish_process_quiz()
+
+                self.assertFalse(result)
+                details, coverage = task['_question_progress']
+                self.assertEqual([detail['status'] for detail in details], ['filled'])
+                self.assertIn('测试未提交', coverage)
+                solver.publish_executor.execute.assert_called_once_with(question, 'A')
+                safe_click.assert_called_once()
+                self.assertNotIn("//span[normalize-space(.)='提交']",
+                                 [call.args[1] for call in solver.driver.find_elements.call_args_list])
+                self.assertIn('等待答题卡更新超时', output.getvalue())
+                self.assertIn(expected_detail, output.getvalue())
+
+    def test_progress_retries_stale_page_text(self):
+        solver = self._build_solver()
+        solver.driver.find_element.side_effect = [
+            StaleElementReferenceException(), SimpleNamespace(text='答题卡共计 2 题\n2 / 2'),
+        ]
+        output = io.StringIO()
+        with patch.object(solver.stop_requested, 'wait', return_value=False), contextlib.redirect_stdout(output):
+            self.assertTrue(solver._publish_wait_quiz_progress())
+        self.assertEqual(solver.driver.find_element.call_count, 2)
+        self.assertIn('答题卡确认已答 2/2', output.getvalue())
+
+    def test_progress_wait_stops_without_reading_again(self):
+        solver = self._build_solver()
+        solver.driver.find_element.return_value = SimpleNamespace(text='答题卡共计 5 题 4 / 5')
+
+        def request_stop(_delay):
+            solver.stop_requested.set()
+            return True
+
+        output = io.StringIO()
+        with patch.object(solver.stop_requested, 'wait', side_effect=request_stop), contextlib.redirect_stdout(output):
+            self.assertFalse(solver._publish_wait_quiz_progress())
+        solver.driver.find_element.assert_called_once()
+        self.assertIn('已停止检查', output.getvalue())
+
+    def test_progress_invalid_session_is_not_retried(self):
+        solver = self._build_solver()
+        solver.driver.find_element.side_effect = InvalidSessionIdException()
+        with patch.object(solver.stop_requested, 'wait') as wait_progress:
+            with self.assertRaises(InvalidSessionIdException):
+                solver._publish_wait_quiz_progress()
+        solver.driver.find_element.assert_called_once()
+        wait_progress.assert_not_called()
 
 
 if __name__ == '__main__':

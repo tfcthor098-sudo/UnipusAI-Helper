@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import queue
 import re
 import subprocess
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 
 from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
-from .task_grading import selectable_task
+from .task_grading import selectable_task, task_score_diagnostic
 
 
 def log_level(message):
@@ -54,6 +55,10 @@ class WorkbenchController(CourseCatalogMixin):
         self._exclude_ungraded = False
         self._completed = 0
         self._total = 0
+        self._newly_completed = 0
+        self._redone_completed = 0
+        self._already_completed = 0
+        self._skipped = 0
         self._api_testing = False
         self._api_status, self._api_ok, self._api_fail = (
             ("未检测", False, False) if self._has_ai_config() else ("未配置 API", False, False)
@@ -167,14 +172,24 @@ class WorkbenchController(CourseCatalogMixin):
 
     def snapshot(self):
         with self._lock:
+            redo_threshold = getattr(getattr(self.solver, "config", None), "score_threshold", 80)
+            if type(redo_threshold) not in (int, float):
+                redo_threshold = 80
             tasks = [{"id": t["id"], "title": t.get("l1_title") or t.get("display", ""),
                       "unit": t.get("unit_label") or "当前单元", "unitName": t.get("unit_name", ""),
                       "section": t.get("section") or t.get("l2_title") or "课程任务",
                       "required": bool(t.get("is_compulsory")),
                       "scored": t.get("is_scored"), "score": t.get("score"),
-                      "score_abnormal": bool(t.get("score_abnormal")),
+                      "scoreSource": t.get("score_source"), "scoreState": t.get("score_state"),
+                      "scoreReason": task_score_diagnostic(t)[1],
+                      "score_abnormal": self._is_low_score_task(t, redo_threshold),
+                      "redo_selectable": self._is_redo_candidate(t, redo_threshold),
+                      "redo_unavailable": bool(t.get("redo_unavailable")),
                       "progress": t.get("progress"), "status": t.get("status", "unknown"),
-                      "selected": t["id"] in self._selected} for t in self._tasks]
+                      "selected": t["id"] in self._selected, "questionDetails": details,
+                      "questionCoverage": coverage}
+                     for t in self._tasks
+                     for details, coverage in (t.get("_question_progress", ([], "")),)]
             config = getattr(self.bot, "config", SimpleNamespace(username="", model=""))
             username = str(getattr(config, "username", ""))
             account = f"{username[:3]}••••{username[-4:]}" if len(username) > 7 else "已连接账号" if username else "未连接账号"
@@ -186,36 +201,83 @@ class WorkbenchController(CourseCatalogMixin):
                 "tasks": tasks, "logs": self._logs, "account": account,
                 "model": getattr(config, "model", "") or "未配置",
                 "apiConfigured": self._has_ai_config(),
+                "answerApiEnabled": bool(getattr(config, "answer_api_enabled", False)),
                 "apiTesting": self._api_testing,
                 "apiStatus": self._api_status, "apiOk": self._api_ok, "apiFail": self._api_fail,
-                "progress": {"completed": self._completed, "total": self._total},
+                "progress": {"completed": self._completed, "total": self._total,
+                             "newlyCompleted": self._newly_completed,
+                             "redoneCompleted": self._redone_completed,
+                             "alreadyCompleted": self._already_completed,
+                             "skipped": self._skipped},
             })
 
     def set_selection(self, ids, selected):
         with self._lock:
             if self._operation:
                 return {"ok": False, "error": "请先停止当前操作，再调整任务。"}
-            valid = {t["id"] for t in self._tasks
-                     if not selected or selectable_task(t, self._exclude_ungraded)}
+            redo_threshold = getattr(getattr(self.solver, "config", None), "score_threshold", 80)
             if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
                 return {"ok": False, "error": "任务选择无效。"}
+            valid = {t["id"] for t in self._tasks if selectable_task(t, self._exclude_ungraded)
+                     and (not selected or t.get("status") != "done"
+                          or self._is_redo_candidate(t, redo_threshold))}
             chosen = set(ids) & valid
             self._selected.update(chosen) if selected else self._selected.difference_update(chosen)
+            for task in self._tasks:
+                if task["id"] in chosen and task.get("status") == "done":
+                    task["redo_requested"] = True
+                elif task["id"] in ids and not selected:
+                    task.pop("redo_requested", None)
+            return {"ok": True}
+
+    def toggle_selection(self, ids):
+        with self._lock:
+            if self._operation:
+                return {"ok": False, "error": "请先停止当前操作，再调整任务。"}
+            valid_ids = {task["id"] for task in self._tasks
+                         if task["id"] in ids and selectable_task(task, self._exclude_ungraded)
+                         and (task.get("status") != "done"
+                              or self._is_redo_candidate(
+                                  task, getattr(getattr(self.solver, "config", None), "score_threshold", 80)))}
+            should_select = not valid_ids.issubset(self._selected)
+            if should_select:
+                self._selected.update(valid_ids)
+            else:
+                self._selected.difference_update(valid_ids)
+            for task in self._tasks:
+                if task["id"] not in valid_ids:
+                    continue
+                if should_select and task.get("status") == "done":
+                    task["redo_requested"] = True
+                elif not should_select:
+                    task.pop("redo_requested", None)
             return {"ok": True}
 
     def select_tasks(self, mode, ids):
-        if mode not in ("all", "required", "pending", "none") or not isinstance(ids, list):
+        if mode not in ("all", "required", "pending", "redo", "none") or not isinstance(ids, list):
             return {"ok": False, "error": "选择方式无效。"}
         with self._lock:
             if self._operation:
                 return {"ok": False, "error": "当前操作进行中。"}
+            redo_threshold = getattr(getattr(self.solver, "config", None), "score_threshold", 80)
             scope = {item for item in ids if isinstance(item, str)}
             self._selected.difference_update(scope)
+            for task in self._tasks:
+                if task["id"] in scope:
+                    task.pop("redo_requested", None)
             if mode != "none":
-                self._selected.update(t["id"] for t in self._tasks if t["id"] in scope
+                chosen = {t["id"] for t in self._tasks if t["id"] in scope
                                       and selectable_task(t, self._exclude_ungraded)
-                                      and (mode == "all" or t.get("is_compulsory"))
-                                      and (mode != "pending" or t.get("status") != "done"))
+                                      and (t.get("status") != "done"
+                                           or mode in ("redo", "all")
+                                           and self._is_redo_candidate(t, redo_threshold))
+                                      and (mode != "redo" or self._is_redo_candidate(t, redo_threshold))
+                                      and (mode in ("redo", "all") or t.get("is_compulsory"))
+                                      and (mode != "pending" or t.get("status") != "done")}
+                self._selected.update(chosen)
+                for task in self._tasks:
+                    if task["id"] in chosen and task.get("status") == "done":
+                        task["redo_requested"] = True
             return {"ok": True}
 
     def set_exclude_ungraded(self, enabled):
@@ -239,6 +301,9 @@ class WorkbenchController(CourseCatalogMixin):
             self._error = ""
             self._completed = 0
             self._total = len(self._selected) if action == "run" else 0
+            self._newly_completed = 0
+            self._already_completed = 0
+            self._skipped = 0
             self._stop_requested.clear()
             if self.solver:
                 self.solver.clear_stop()
@@ -257,23 +322,44 @@ class WorkbenchController(CourseCatalogMixin):
                     raise RuntimeError("没有找到课程任务。请先在浏览器中打开课程目录，再重新扫描。")
                 if tasks:
                     with self._lock:
+                        self._retain_scanned_scores(self._tasks, tasks)
+                        redo_threshold = getattr(getattr(self.solver, "config", None), "score_threshold", 80)
                         for index, task in enumerate(tasks):
                             task["id"] = f"task-{index}"
+                            task["score_abnormal"] = self._is_redo_candidate(task, redo_threshold)
                         self._tasks = tasks
                         self._selected = {t["id"] for t in tasks if t.get("is_compulsory")
-                                          and t.get("status") != "done" and selectable_task(t, self._exclude_ungraded)}
+                                          and t.get("status") != "done"
+                                          and selectable_task(t, self._exclude_ungraded)}
+                        for task in tasks:
+                            task.pop("redo_requested", None)
                     self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success")
+                    for task in tasks:
+                        self._log_missing_score(task, "扫描")
                 else:
                     self._add_log("扫描已停止。", "warning")
             else:
                 if action == "run":
                     with self._lock:
                         selected = [t for t in self._tasks if t["id"] in self._selected]
-                    self.solver.process_selected_tabs(
-                        selected, on_task_done=self._task_done, on_task_skipped=self._task_skipped)
+                        for task in selected:
+                            task["_batch_initially_completed"] = task.get("status") == "done"
+                    batch_result = self.solver.process_selected_tabs(
+                        selected, on_task_done=self._task_done, on_task_skipped=self._task_skipped,
+                        on_task_skip_finished=self._task_skip_finished)
+                    if batch_result is False:
+                        raise RuntimeError("浏览器连接异常，批量处理已中断，当前和剩余任务保留勾选。"
+                                           "请检查浏览器，必要时点击「重启浏览器」，核对页面进度后再继续。")
+                    self._refresh_task_grades(selected_tasks=selected)
+                    for task in selected:
+                        task.pop("redo_requested", None)
+                        task.pop("_batch_initially_completed", None)
                 else:
                     self.solver.processed_hashes.clear()
-                    if not self.solver.solve_current_page() and not self.solver._should_stop():
+                    page_complete = self.solver.solve_current_page()
+                    if page_complete:
+                        self._refresh_task_grades()
+                    elif not self.solver._should_stop():
                         raise RuntimeError("当前页面未处理完成，请查看运行日志。")
             with self._lock:
                 stopped = self._stop_requested.is_set() or (self.solver is not None and self.solver._should_stop())
@@ -291,25 +377,132 @@ class WorkbenchController(CourseCatalogMixin):
             with self._lock:
                 self._operation = None
 
+    def _refresh_task_grades(self, *, selected_tasks=()):
+        if self._closed.is_set() or self._stop_requested.is_set() or self.solver._should_stop():
+            return
+        with self._lock:
+            tasks = list(self._tasks)
+        selected_ids = {task['id'] for task in selected_tasks}
+        confirmed = 0
+        not_scored = 0
+        missing = 0
+        unavailable = 0
+        try:
+            for task, updates in self._course_task_record_updates(tasks):
+                if self._closed.is_set() or self._stop_requested.is_set() or self.solver._should_stop():
+                    return
+                with self._lock:
+                    previous_score = task.get('score')
+                    task.update(updates)
+                selected = task['id'] in selected_ids
+                if 'score' in updates:
+                    confirmed += 1
+                    if selected and updates['score'] != previous_score:
+                        self._add_log(f"补查成绩更新：{self._score_task_location(task)}，{updates['score']:g} 分。",
+                                      'success')
+                    continue
+                self._log_missing_score(task, '补查', in_ui=selected and task.get('is_scored') is not False,
+                                        retained_score=previous_score)
+                if updates.get('score_state') == 'unavailable':
+                    unavailable += 1
+                elif task.get('is_scored') is False:
+                    not_scored += 1
+                else:
+                    missing += 1
+        except Exception:
+            unavailable = max(unavailable, 1)
+        if confirmed or not_scored or missing or unavailable:
+            self._add_log(f"学习记录补查：确认分数 {confirmed} 项，不计分 {not_scored} 项，"
+                          f"缺少数字成绩 {missing} 项，暂未读取成功 {unavailable} 项。")
+        if unavailable:
+            self._add_log("部分学习记录暂未读取成功，已保留已有成绩。可稍后重新扫描课程。", "warning")
+
+    @staticmethod
+    def _score_task_location(task):
+        location = " / ".join(str(part) for part in (
+            task.get("unit_label") or task.get("unit_name") or task.get("_unit_id"),
+            task.get("section") or task.get("l2_title"),
+            task.get("l1_title") or task.get("display"),
+        ) if part)
+        return location or '未命名任务'
+
+    def _log_missing_score(self, task, stage, *, in_ui=False, retained_score=None):
+        current_record = dict(task, score=None) if retained_score is not None else task
+        code, reason = task_score_diagnostic(current_record)
+        if not code:
+            return
+        message = f"[{code}] {stage}未取得数字成绩：{self._score_task_location(task)}。{reason}"
+        if type(retained_score) in (int, float):
+            message += f"已保留此前的 {retained_score:g} 分。"
+        message = self._redact(message)
+        if in_ui:
+            self._add_log(message, 'warning' if task.get('score_state') == 'unavailable' else 'info')
+        if self.logger:
+            self.logger.log(logging.DEBUG, "%s", message, extra={"score_diagnostic": True})
+
     def _task_done(self, task):
         with self._lock:
             task["status"] = "done"
             self._selected.discard(task["id"])
             self._completed += 1
+            if task.get("_batch_initially_completed"):
+                self._redone_completed += 1
+            if task.get("redo_unavailable"):
+                self._already_completed += 1
+            else:
+                self._newly_completed += 1
         score = task.get("session_score")
-        suffix = f"，得分 {score:g}" if isinstance(score, (int, float)) else "，本次未读到成绩"
+        if task.get("_batch_initially_completed"):
+            self._add_log(f"已重新处理此前完成的任务：{task.get('l1_title', '')}", "success")
+            return
+        elif type(score) in (int, float):
+            suffix = f"，得分 {score:g}"
+        elif task.get("is_scored") is False:
+            suffix = "，不计分"
+        else:
+            suffix = "，本次未读到成绩"
         self._add_log(f"已完成：{task.get('l1_title', '')}{suffix}", "success")
 
     def _task_skipped(self, task):
         with self._lock:
             self._selected.discard(task["id"])
             self._completed += 1
+            if task.get("skip_reason") == "already_completed":
+                self._already_completed += 1
+            else:
+                self._skipped += 1
         if task.get("skip_reason") == "record":
             self._add_log(f"已跳过（跟读/录音任务，保留未完成）：{task.get('l1_title', '')}", "warning")
         elif task.get("skip_reason") == "no_ai":
             self._add_log(f"已跳过（未配置 AI 接口，保留未完成）：{task.get('l1_title', '')}", "warning")
+        elif task.get("skip_reason") == "already_completed":
+            self._add_log(f"已跳过（任务此前已完成）：{task.get('l1_title', '')}", "info")
         else:
             self._add_log(f"已跳过（无需作答）：{task.get('l1_title', '')}", "info")
+
+    def _task_skip_finished(self, task):
+        with self._lock:
+            task["status"] = "done"
+            self._selected.discard(task["id"])
+            self._completed += 1
+            if task.get("_batch_initially_completed"):
+                self._already_completed += 1
+            else:
+                self._newly_completed += 1
+        self._add_log(f"任务无法重做，已结束并继续后续任务：{task.get('l1_title', '')}", "warning")
+
+    @staticmethod
+    def _is_redo_candidate(task, threshold):
+        return (WorkbenchController._is_low_score_task(task, threshold)
+                and not task.get("redo_unavailable"))
+
+    @staticmethod
+    def _is_low_score_task(task, threshold):
+        if type(threshold) not in (int, float):
+            threshold = 80
+        score = task.get("score")
+        return (task.get("status") == "done" and task.get("is_scored") is not False
+                and type(score) in (int, float) and score < threshold)
 
     def stop(self):
         self._stop_requested.set()
@@ -347,6 +540,8 @@ class WorkbenchController(CourseCatalogMixin):
                 self.solver = solver
                 self._tasks = []
                 self._selected = set()
+            for task in self._tasks:
+                task.pop("redo_requested", None)
             self._add_log("课程浏览器已重新启动，正在重新登录…")
             if solver is not None and not self.bot._login():
                 raise RuntimeError("浏览器已重启，但重新登录没有完成。")
@@ -378,12 +573,14 @@ class WorkbenchController(CourseCatalogMixin):
             self._closed.set()
         if self.bot and hasattr(self.bot, "request_shutdown"):
             self.bot.request_shutdown()
+        if self.bot and hasattr(self.bot, "wait_for_shutdown"):
+            self.bot.wait_for_shutdown()
         self.stop()
         if self._log_worker is not threading.current_thread():
             self._log_worker.join(timeout=.6)
         if self._worker and self._worker is not threading.current_thread():
             self._worker.join(timeout=.8)
-        if self.driver:
+        if self.driver and not getattr(self.bot, "_browser_starting", False):
             driver, self.driver = self.driver, None
             def quit_driver():
                 try:

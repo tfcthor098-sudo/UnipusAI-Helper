@@ -1,0 +1,94 @@
+# 项目代码导读与问题定位
+
+这份说明面向后续维护：先按用户看到的现象定位模块，再沿函数调用链确认问题，不必一开始通读整个仓库。代码结构会变化，函数名比行号更适合作为长期搜索入口。
+
+## 项目概览
+
+UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，以 Selenium 控制 Edge 或 Chrome 中的 U 校园页面，可调用 OpenAI 兼容模型，也可尝试获取平台官方答案。课程扫描、界面、配置、浏览器适配等职责已拆到 `unipus_helper/`；登录、题目识别与执行、媒体处理和批量求解大多仍集中在根目录的 `UnipusAI_Helper.py`。
+
+## 从启动到提交
+
+```text
+UnipusAI_Helper.py (__main__)
+  -> Config.from_json() / UCampusBot
+  -> 环境检查、创建浏览器、登录
+  -> AISolver + NativeModernGUI
+  -> QML 操作 -> NativeBridge -> WorkbenchController
+  -> CourseCatalogMixin.scan_tasks() 扫描任务
+  -> AISolver.process_selected_tabs() 批量处理
+  -> QuestionParser -> Question / PromptBuilder -> AI 或官方答案
+  -> AnswerExecutor -> 填答、提交、确认完成
+```
+
+发布型（ipublish / 新版）页面有单独处理链：`PublishQuestionParser` 解析题组，`PublishAnswerExecutor` 填答和提交，`AISolver._process_publish_content()` / `_publish_process_quiz()` 驱动流程。一般播放器和发布型播放器的 DOM、题目分组与提交方式不同；排查时先确认当前页面类型，不要把一条路径的修复直接套到另一条。
+
+## 目录与模块
+
+| 位置 | 主要职责 | 常见修改场景 |
+| --- | --- | --- |
+| `UnipusAI_Helper.py` | 主程序入口；配置模型；Selenium 登录；题目模型、解析策略、提示构造、答案执行；音视频/讨论等处理器；批量求解；发布型播放器适配 | 登录、题型识别、答案生成/填入、提交确认、重做、媒体处理 |
+| `unipus_helper/native_ui.py` | 配置读写与校验、Qt 模型、Python/QML 桥接、原生窗口启动 | 配置保存、界面状态与后端不同步、Qt 启动问题 |
+| `unipus_helper/workbench_controller.py` | 工作台状态、任务选择、异步扫描/执行、停止/重启、日志与脱敏 | 任务调度、停止后续跑、状态/日志不一致、浏览器重启 |
+| `unipus_helper/course_catalog.py` | 扫描课程目录、单元切换、任务状态和目录 DOM 读取 | 扫描不到课/任务、单元切换错误、课程目录结构变化 |
+| `unipus_helper/task_grading.py` | 将学习记录匹配到扫描任务，汇总计分、得分、进度及筛选条件 | 计分/得分/进度显示不正确，计分任务筛选异常 |
+| `unipus_helper/browser.py` | Edge/Chrome 规格、安装路径探测、Selenium 后端选择和退出 | 浏览器选择、路径探测或后端切换 |
+| `unipus_helper/environment_checker.py` | 操作系统、浏览器和 FFmpeg 检测及安装引导 | 启动前检查或 FFmpeg 检测问题 |
+| `unipus_helper/answer_api.py` | 官方答案接口、答案解密与结构化、缓存、请求及输入校验 | 官方答案未命中、接口错误、缓存或答案结构问题 |
+| `unipus_helper/transcript_fill.py` | 新版普通音视频填空的逐空原文核验 | 模型引文不匹配、词数限制、待人工确认 |
+| `scripts/simulate_score.py` | 独立的离线单选题分数模拟 | 目标分不可达、夹具分值有误；不参与正式作答 |
+| `unipus_helper/record_skip.py` | 跟读与录音任务跳过规则 | 跳过模式判断不符合预期 |
+| `unipus_helper/study_pacing.py` | 阅读用时估算与输入速度换算 | 阅读等待/文本输入节奏测试 |
+| `unipus_helper/audio_recognizer.py` | Whisper 本地模型加载、音频下载和转写缓存 | 听力转写失败或缓存异常 |
+| `unipus_helper/paths.py` | 源码/打包运行时的项目和 QML 路径 | 打包后资源路径异常 |
+| `unipus_helper/qml/` | QML 主工作台、任务列表、日志、配置窗口、主题与图标 | 布局、文字、交互、样式问题；主窗口看 `Main.qml`，配置窗口看 `ConfigEditor.qml` |
+| `tests/` | 离线单元测试、回归测试和 QML 冒烟测试 | 新行为的回归验证；按对应功能选择测试文件 |
+
+## 主程序中的核心边界
+
+`UnipusAI_Helper.py` 是体量最大的模块，常见核心符号如下：
+
+- 配置与浏览器生命周期：`Config`、`UCampusBot._ensure_environment()`、`_create_driver()`、`_login()`、`start()`。
+- 题目数据结构：`QuestionType`、`Option`、`Question`。解析器产出 `Question`，执行器根据 `q_type` 分派；改题型时应同时检查解析、提示/答案来源、执行和提交。
+- 一般播放器：`QuestionParser.strategies` 定义解析策略的优先顺序；各策略实现 `can_parse()` / `parse()`。`PromptBuilder` 组织发给模型的内容，`OpenAICompatibleClient.ask()` 发起模型请求，`AnswerExecutor.execute()` 和对应 `_fill_*()` 实际操作 DOM。
+- 发布型播放器：`PublishPlayer` / `PublishFrameContext` 管 iframe；`PublishQuestionParser` 解析题组；`PublishAnswerExecutor` 处理选择、填空、匹配、录音与提交。
+- 特殊内容：`ContentHandler` 及 `AudioHandler`、`VideoHandler`、`DiscussionBoardHandler`、`SelfCheckHandler`、`FlashcardHandler` 负责不适合一般问答流程的页面。
+- 总调度：`AISolver.process_selected_tabs()` 处理批量任务和低分重做；`_process_selected_tab()` 导航到单个任务；`_process_current_tab_content()` 处理一般播放器当前内容；`_process_publish_content()` / `_publish_process_quiz()` 处理发布型内容；`solve_current_page()` 是当前页快捷处理入口。
+
+官方答案不是独立的 UI 流程：`AISolver` 持有 `OfficialAnswerProvider`，并在一般页面或发布型题组处理中尝试匹配；覆盖不到或失败时，符合条件的题再回退到 AI。若答案来源切换异常，需一起检查答案接口接入、题目对齐和 AI 回退逻辑。
+
+## 按问题现象定位
+
+| 现象 | 建议检查顺序 |
+| --- | --- |
+| 程序打不开、配置未生效 | `UnipusAI_Helper.py` 的入口与 `Config.from_json()` -> `UCampusBot` 初始化 -> `unipus_helper/native_ui.py` 的 `ConfigEditor.save()`；确认改的是本地 `config.json` 还是模板 `config.example.json` |
+| 浏览器打不开、登录失败、登录后未就绪 | `UCampusBot._ensure_environment()` / `_create_driver()` / `_login()` -> `unipus_helper/browser.py` -> 环境检查；再看日志里的 Selenium 错误 |
+| 扫描不到课程、漏任务、重复任务 | `unipus_helper/course_catalog.py` 的 `scan_tasks()`、`_scan_course_directory()`、单元选择逻辑 -> 页面路由与 DOM 选择器 -> `unipus_helper/workbench_controller.py` 的扫描结果装载 |
+| 任务状态、计分、成绩显示错误 | `unipus_helper/task_grading.py` 的记录匹配与汇总 -> `course_catalog.py` 的数据采集 -> `WorkbenchController.snapshot()` -> `NativeBridge.refresh()` |
+| 某题识别错类型、漏识别或识别出重复题 | 先确定播放器类型；一般页面检查 `QuestionParser.strategies` 顺序及对应策略的 `can_parse()` / `parse()`，再看 `parse_all()` 的容器筛选；发布型页面检查 `PublishQuestionParser` 的题组和题型解析 |
+| AI 答案内容不对或缺少材料上下文 | `PromptBuilder` 的题型构造 -> `OpenAICompatibleClient.ask()` -> `AISolver` 的阅读/音视频上下文准备与官方答案回退选择 |
+| 答案正确但网页没有正确填入 | 一般页面看 `AnswerExecutor.execute()` 和对应 `_fill_*()`；发布型页面看 `PublishAnswerExecutor` 对应填答方法；重点确认 `Question` 中的 DOM 元素、选项字母与空位顺序 |
+| 已填答但提交失败/未确认完成 | 对应播放器执行器的提交方法 -> `AISolver._wait_for_submit_complete()`、页面变化/提交确认逻辑；结合日志确认是按钮、异步评分还是网络状态问题 |
+| 录音、跟读、口语、TTS 或音视频异常 | `AnswerExecutor` 的录音方法与主程序 `TTSEngine` / `VideoHandler` -> `unipus_helper/audio_recognizer.py` -> `unipus_helper/record_skip.py` |
+| 任务被错误标记完成、未完成或反复重做 | `AISolver.process_selected_tabs()` 的返回状态与回调 -> `AISolver._score_is_abnormal()` / `_read_task_score()` -> `WorkbenchController._task_done()` / `_task_skipped()` |
+| 界面按钮、列表、筛选或日志异常 | `unipus_helper/qml/Main.qml` 和相关 QML 组件 -> `NativeBridge` -> `WorkbenchController`；确认界面桥接传入的 action、ID、状态字段一致 |
+| 官方答案接口异常 | `unipus_helper/answer_api.py` 的 `OfficialAnswerProvider.prepare()`、答案结构转换/缓存 -> `AISolver._answer_api_*()` 的页面对齐和回退 |
+
+## 调试与验证建议
+
+1. 先记录复现页面属于一般播放器还是发布型播放器、题型、操作步骤和完整相关日志；不要只根据“答案错了”判断是模型问题。
+2. 用调用链把问题分层：页面/DOM 采集 -> 题型与题目数据 -> 答案来源/提示 -> DOM 执行 -> 提交确认 -> UI 状态。找出最早偏离预期的一层再改。
+3. 改解析规则时优先补充对应的离线回归测试；改提交或任务完成条件时同时覆盖成功、失败和超时，避免误标记完成。
+4. 运行测试：`.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"`。CI 还会编译 Python 源码并执行 QML 离线冒烟测试（见 `.github/workflows/ci.yml`）。
+5. 变更前先检查 `git status`。`config.json`、日志、缓存、`_debug/` 和根目录探针脚本属于本地配置或排查材料，不要把它们当成正式模块，也不要在修复时覆盖或提交其中的用户数据。
+
+## 主要测试分布
+
+- `tests/test_core_modules.py`：课程扫描、任务计分、浏览器、工作台和 UI 桥接辅助逻辑。
+- `tests/test_task_safety.py`：任务执行状态、停止/失败、提交确认等安全边界。
+- `tests/test_answer_parsing_and_config.py`：配置、认证解析、答案格式与执行器解析。
+- `tests/test_answer_api_ci.py`、`tests/test_pr83_answer_api_hardening.py`：官方答案接口、缓存、请求和防护逻辑。
+- `tests/test_publish_quiz.py`：发布型播放器题组范围、答案准备、填答和提交流程。
+- `tests/test_pr84_parser_executor_fixes.py`、`tests/test_issue75_fixes.py`：解析器/执行器及已修复边界的回归测试。
+- `tests/test_qml_smoke.py`：Python 编译与 QML 组件加载冒烟测试。
+
+测试文件名带有历史 PR 或 Issue 编号；新增测试可按职责归到现有文件，不必沿用历史编号命名。

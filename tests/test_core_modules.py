@@ -19,6 +19,19 @@ from unipus_helper.workbench_controller import WorkbenchController, log_level
 
 
 class TaskGradingTests(unittest.TestCase):
+    def test_normalize_scores_preserves_real_zero_without_guessing(self):
+        for raw, expected in ((0, 0.0), (' 0 ', 0.0), ('85.5', 85.5), (None, None),
+                              ('', None), (False, None), ('90/100', None), ('101', None)):
+            with self.subTest(raw=raw):
+                self.assertEqual(tg.normalize_score(raw), expected)
+
+    def test_missing_scored_child_does_not_report_partial_average(self):
+        children = [{'name': 'Part 1', 'scoreTaskFlag': True, 'score': '90'},
+                    {'name': 'Part 2', 'scoreTaskFlag': True, 'score': None}]
+        self.assertIsNone(tg._aggregate_leaf_children(children)['score'])
+        children[1]['score'] = '0'
+        self.assertEqual(tg._aggregate_leaf_children(children)['score'], 45.0)
+
     def test_build_record_index_leaf_and_container_aggregation(self):
         units = [
             {
@@ -316,6 +329,7 @@ class NativeConfigHelpersTests(unittest.TestCase):
             cfg_path = Path(tmp) / "config.json"
             defaults = ui.load_config(str(cfg_path))
             self.assertEqual(defaults["browser"], "edge")
+            self.assertFalse(defaults["answer_api_enabled"])
 
             ui.save_config(str(cfg_path), {"username": "alice", "token_full": " 'tok123' "})
             saved = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -324,6 +338,12 @@ class NativeConfigHelpersTests(unittest.TestCase):
             loaded = ui.load_config(str(cfg_path))
             self.assertEqual(loaded["username"], "alice")
             self.assertEqual(loaded["score_threshold"], 80)
+            self.assertFalse(loaded["answer_api_enabled"])
+
+            for value, expected in (("false", False), ("true", True)):
+                with self.subTest(value=value):
+                    ui.save_config(str(cfg_path), {"answer_api_enabled": value})
+                    self.assertIs(ui.load_config(str(cfg_path))["answer_api_enabled"], expected)
 
 
 if __name__ == "__main__":  # pragma: no cover

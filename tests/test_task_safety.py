@@ -9,7 +9,6 @@ from unittest.mock import MagicMock, patch
 from selenium.common.exceptions import InvalidSessionIdException, NoSuchElementException, TimeoutException
 
 import UnipusAI_Helper as m
-from unipus_helper.accuracy_control import AccuracyController
 from unipus_helper.course_catalog import CourseCatalogMixin, select_course_unit
 from unipus_helper.workbench_controller import WorkbenchController
 
@@ -27,7 +26,6 @@ def solver_stub():
     solver._is_skipped_record_only_page.return_value = False
     solver._ai_available.return_value = True
     solver._skip_record_mode.return_value = 'off'
-    solver._accuracy_controller.return_value = AccuracyController(100.0, 100.0)
     solver._answer_api_covers_current_page.return_value = False
     solver._answer_api_page_answers.return_value = None
     solver._answer_api_publish_answers.return_value = None
@@ -217,6 +215,11 @@ class TaskCompletionTests(QuietTests):
     def test_batch_continues_after_skipped_and_failed_tasks_and_unchecks_sample(self):
         solver = solver_stub()
         solver.driver.current_url = 'https://example.test/course'
+        solver._run_tracked_tab.side_effect = lambda tab, *args: m.AISolver._run_tracked_tab(
+            solver, tab, *args)
+        solver._last_question_types = set()
+        solver._read_task_score.return_value = None
+        solver._score_is_abnormal.return_value = False
         solver._read_task_score.return_value = None
         solver._score_is_abnormal.return_value = False
         solver._last_question_types = set()
@@ -236,6 +239,87 @@ class TaskCompletionTests(QuietTests):
         self.assertEqual(done_ids, ['task-2'])
         self.assertEqual(solver._process_selected_tab.call_count, 3)
 
+    def test_low_score_retry_reads_answer_analysis_independent_of_answer_api(self):
+        for enabled in (False, True):
+            with self.subTest(answer_api_enabled=enabled):
+                solver = solver_stub()
+                solver.config = SimpleNamespace(answer_api_enabled=enabled)
+                solver._last_question_types = {m.QuestionType.SINGLE_CHOICE}
+                solver._read_task_score.side_effect = [20, 85]
+                solver._read_current_attempt_score.side_effect = [20, 85]
+                solver._score_is_abnormal.side_effect = lambda score: score < 80
+                solver._read_answer_analysis.return_value = 'Platform hint'
+                tab = {'id': 'task-0', 'l1_title': 'Quiz', 'display': 'Quiz'}
+                hints = []
+
+                def complete_attempt(*_args):
+                    if not m.AISolver._prepare_selected_low_score_redo(solver, 'Quiz'):
+                        return m.AISolver._tab_failure_status(solver)
+                    if solver._redo_current_attempt:
+                        solver._retry_hint = solver._read_answer_analysis()
+                    hints.append(solver._retry_hint)
+                    return 'done'
+
+                solver._process_selected_tab.side_effect = complete_attempt
+                with self.assertLogs(m.logger, level='WARNING'):
+                    self.assertTrue(m.AISolver.process_selected_tabs(solver, [tab]))
+
+                self.assertEqual(solver._read_answer_analysis.call_count, 1)
+                self.assertEqual(hints, ['', 'Platform hint'])
+                self.assertEqual(tab['score'], 85)
+
+    def test_completed_low_score_task_uses_redo_button_and_finishes_if_unavailable(self):
+        solver = solver_stub()
+        solver.config = SimpleNamespace(answer_api_enabled=False)
+        solver._last_question_types = {m.QuestionType.SINGLE_CHOICE}
+        solver._read_task_score.side_effect = [20]
+        solver._read_current_attempt_score.side_effect = [20]
+        solver._score_is_abnormal.side_effect = lambda score: score < 80
+        solver._prepare_completed_task_redo.return_value = False
+        solver._run_tracked_tab.side_effect = lambda tab, *_args: m.AISolver._run_tracked_tab(solver, tab, *_args)
+        tab = {'id': 'task-0', 'l1_title': 'Completed quiz', 'display': 'Completed quiz', 'status': 'done',
+               'redo_requested': True}
+        solver._process_selected_tab.side_effect = lambda *_args: (
+            'done' if m.AISolver._prepare_selected_low_score_redo(solver, 'Completed quiz')
+            else m.AISolver._tab_failure_status(solver))
+        completed, skipped = [], []
+        self.assertTrue(m.AISolver.process_selected_tabs(
+            solver, [tab], on_task_done=lambda task: completed.append(task['id']),
+            on_task_skip_finished=lambda task: skipped.append(task['id'])))
+        self.assertEqual(solver._prepare_completed_task_redo.call_count, 1)
+        self.assertEqual(completed, [])
+        self.assertEqual(skipped, ['task-0'])
+        self.assertEqual(tab['status'], 'done')
+        self.assertTrue(tab['score_abnormal'])
+
+    def test_completed_low_score_task_with_redo_entry_is_reprocessed(self):
+        solver = solver_stub()
+        solver.config = SimpleNamespace(answer_api_enabled=False)
+        solver._last_question_types = {m.QuestionType.SINGLE_CHOICE}
+        solver._read_task_score.side_effect = [20, 85]
+        solver._read_current_attempt_score.side_effect = [20, 85]
+        solver._score_is_abnormal.side_effect = lambda score: score < 80
+        solver._prepare_completed_task_redo.side_effect = lambda *_args, **_kwargs: (
+            setattr(solver, '_retry_hint', solver._read_answer_analysis()) or True)
+        solver._read_answer_analysis.return_value = 'Correct answer: B'
+        solver._run_tracked_tab.side_effect = lambda tab, *args: m.AISolver._run_tracked_tab(
+            solver, tab, *args)
+        tab = {'id': 'task-0', 'l1_title': 'Completed quiz', 'display': 'Completed quiz', 'status': 'done',
+               'redo_requested': True}
+        seen_hints = []
+
+        def process(*_args):
+            if not m.AISolver._prepare_selected_low_score_redo(solver, 'Completed quiz'):
+                return m.AISolver._tab_failure_status(solver)
+            seen_hints.append(solver._retry_hint)
+            return 'done'
+
+        solver._process_selected_tab.side_effect = process
+        self.assertTrue(m.AISolver.process_selected_tabs(solver, [tab]))
+        self.assertEqual(solver._prepare_completed_task_redo.call_count, 1)
+        self.assertEqual(seen_hints, ['Correct answer: B'])
+        self.assertEqual(tab['score'], 85)
+
     def test_batch_aborts_on_fatal_driver_session_error(self):
         solver = solver_stub()
         solver.driver.current_url = 'https://example.test/course'
@@ -248,11 +332,58 @@ class TaskCompletionTests(QuietTests):
             m.AISolver.process_selected_tabs(solver, tabs)
         self.assertEqual(solver._process_selected_tab.call_count, 1)
 
+    def test_completed_tasks_are_skipped_before_opening_unless_redo_is_explicit(self):
+        solver = solver_stub()
+        solver.driver.current_url = 'https://example.test/course'
+        solver._run_tracked_tab.side_effect = lambda tab, *args: m.AISolver._run_tracked_tab(
+            solver, tab, *args)
+        solver._last_question_types = set()
+        solver._read_task_score.return_value = None
+        solver._score_is_abnormal.return_value = False
+        completed = {'id': 'done', 'l1_title': 'Already done', 'display': 'Already done', 'status': 'done'}
+        todo = {'id': 'todo', 'l1_title': 'To do', 'display': 'To do'}
+        solver._process_selected_tab.return_value = 'done'
+        skipped = []
+        completed_count = []
+
+        m.AISolver.process_selected_tabs(
+            solver, [completed, todo],
+            on_task_done=lambda task: completed_count.append(task['id']),
+            on_task_skipped=lambda task: skipped.append(task['id']))
+
+        self.assertEqual(skipped, ['done'])
+        self.assertEqual(completed_count, ['todo'])
+        self.assertEqual(solver._process_selected_tab.call_count, 1)
+        self.assertEqual(solver._process_selected_tab.call_args.args[0], todo)
+
+    def test_workbench_selection_defaults_to_pending_and_allows_explicit_single_redo(self):
+        controller = object.__new__(WorkbenchController)
+        controller._lock = threading.RLock()
+        controller._operation = None
+        controller._tasks = [
+            {'id': 'done', 'status': 'done', 'is_compulsory': True, 'score': 95},
+            {'id': 'pending', 'status': 'todo', 'is_compulsory': True},
+        ]
+        controller._selected = set()
+        controller._exclude_ungraded = False
+        controller.solver = SimpleNamespace(config=SimpleNamespace(score_threshold=80))
+        controller._redone_completed = 0
+        controller._already_completed = 0
+        controller._skipped = 0
+
+        controller.select_tasks('all', ['done', 'pending'])
+        self.assertEqual(controller._selected, {'pending'})
+        self.assertTrue(controller.set_selection(['done'], True)['ok'])
+        self.assertEqual(controller._selected, {'pending'})
+        self.assertFalse(controller._tasks[0].get('redo_requested', False))
+
     def test_workbench_task_skipped_unchecks_without_marking_done(self):
         controller = object.__new__(WorkbenchController)
         controller._lock = threading.RLock()
         controller._selected = {'task-0', 'task-1'}
         controller._completed = 0
+        controller._skipped = 0
+        controller._already_completed = 0
         controller._add_log = MagicMock()
         task = {'id': 'task-0', 'l1_title': 'Sample', 'status': 'todo'}
         controller._task_skipped(task)
@@ -260,6 +391,26 @@ class TaskCompletionTests(QuietTests):
         self.assertIn('task-1', controller._selected)
         self.assertEqual(controller._completed, 1)
         self.assertEqual(task['status'], 'todo')
+
+    def test_workbench_selects_completed_low_scores_for_retry(self):
+        controller = object.__new__(WorkbenchController)
+        controller._lock = threading.RLock()
+        controller._operation = None
+        controller._tasks = [
+            {'id': 'low', 'status': 'done', 'score': 20},
+            {'id': 'high', 'status': 'done', 'score': 92},
+            {'id': 'pending', 'status': 'todo', 'score': None},
+        ]
+        controller._selected = set()
+        controller._exclude_ungraded = False
+        controller.solver = SimpleNamespace(config=SimpleNamespace(score_threshold=80))
+
+        result = controller.select_tasks('redo', ['low', 'high', 'pending'])
+
+        self.assertTrue(result['ok'])
+        self.assertEqual(controller._selected, {'low'})
+        self.assertTrue(controller.set_selection(['high'], True)['ok'])
+        self.assertEqual(controller._selected, {'low'})
 
     def test_high_scores_use_existing_retry_thresholds(self):
         solver = solver_stub()
@@ -502,6 +653,94 @@ class VideoPlaybackTests(QuietTests):
         handler.driver.find_element.side_effect = NoSuchElementException('video missing')
         self.assertFalse(handler._play_video(10))
 
+    def test_publish_media_logs_identify_short_clips_and_playback_results(self):
+        solver = solver_stub()
+        solver._publish_scope = None
+        solver._publish_media_durations = {}
+        solver.publish_parser = MagicMock()
+        solver.publish_parser.group_submitted.return_value = True
+        solver._publish_scoped_groups.side_effect = lambda states: states
+        solver._should_stop.return_value = False
+        solver.stop_requested.wait.return_value = False
+
+        wrappers = []
+        media_items = []
+        for index, duration in enumerate((1.004, 1.108), 1):
+            media = MagicMock()
+            media.get_property.return_value = 'https://media.invalid/shared.mp4?token=secret'
+            wrapper = MagicMock(id=f'wrapper-{index}')
+            wrapper.get_attribute.side_effect = {
+                'data-lexical-node-type': 'insert-video',
+            }.get
+            wrapper.find_elements.return_value = [media]
+            wrappers.append(wrapper)
+            media_items.append((media, duration))
+
+        solver.driver.find_elements.return_value = wrappers
+        script_results = []
+        for media, duration in media_items:
+            script_results.extend([None, None, None, duration, {'ended': True, 'error': False}, None])
+        solver.driver.execute_script.side_effect = script_results
+
+        class ImmediateWait:
+            def __init__(self, driver, timeout):
+                self.driver = driver
+
+            def until(self, predicate):
+                return predicate(self.driver)
+
+        with patch('UnipusAI_Helper.PublishFrameContext') as context, \
+                patch('UnipusAI_Helper.WebDriverWait', ImmediateWait), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            context.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            result = m.AISolver._publish_play_task_media(solver)
+
+        self.assertEqual(result, 2)
+        log = output.getvalue()
+        self.assertIn('媒体 1/2 (视频)', log)
+        self.assertIn('媒体 2/2 (视频)', log)
+        self.assertIn('时长 1.004 秒', log)
+        self.assertIn('时长 1.108 秒', log)
+        self.assertEqual(log.count('播放完成'), 2)
+        self.assertIn('来源标识', log)
+        self.assertNotIn('token=secret', log)
+
+    def test_publish_media_logs_player_error_before_returning_failure(self):
+        solver = solver_stub()
+        solver._publish_scope = None
+        solver._publish_media_durations = {}
+        solver.publish_parser = MagicMock()
+        solver.publish_parser.group_submitted.return_value = True
+        solver._publish_scoped_groups.side_effect = lambda states: states
+        solver._should_stop.return_value = False
+        media = MagicMock()
+        media.get_property.return_value = ''
+        media.get_attribute.return_value = ''
+        wrapper = MagicMock(id='wrapper-1')
+        wrapper.get_attribute.side_effect = {'data-lexical-node-type': 'insert-audio'}.get
+        wrapper.find_elements.return_value = [media]
+        solver.driver.find_elements.return_value = [wrapper]
+        solver.driver.execute_script.side_effect = [
+            None, None, None, 1.0, {'ended': False, 'error': True}, None,
+        ]
+
+        class ImmediateWait:
+            def __init__(self, driver, timeout):
+                self.driver = driver
+
+            def until(self, predicate):
+                return predicate(self.driver)
+
+        with patch('UnipusAI_Helper.PublishFrameContext') as context, \
+                patch('UnipusAI_Helper.WebDriverWait', ImmediateWait), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            context.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            result = m.AISolver._publish_play_task_media(solver)
+
+        self.assertIsNone(result)
+        self.assertIn('媒体 1/1 (音频)', output.getvalue())
+        self.assertIn('播放失败，播放器报告错误', output.getvalue())
+
     def test_only_ended_playback_returns_success(self):
         handler = self.handler()
         handler.driver.execute_script.side_effect = [{'current': 10, 'ended': True, 'duration': 10}]
@@ -636,6 +875,9 @@ class PublishImageTests(QuietTests):
         solver.publish_executor = MagicMock()
         solver.publish_executor.execute.return_value = False
         solver._publish_fill_format_hint.return_value = ''
+        solver._publish_prepare_ai_items.side_effect = (
+            lambda *args, **kwargs: m.AISolver._publish_prepare_ai_items(solver, *args, **kwargs)
+        )
         solver._requires_image_context = lambda questions: m.AISolver._requires_image_context(solver, questions)
         solver._question_screenshot.return_value = b'image'
         self.assertFalse(m.AISolver._publish_answer_group(solver, node, 'single_choice_group', 'key'))

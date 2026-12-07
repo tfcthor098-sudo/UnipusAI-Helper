@@ -15,9 +15,17 @@ Item {
     required property string sectionHeader
     required property bool selectable
     required property string scoreText
+    required property string scoreHint
+    required property bool hasScore
     required property bool scoreAbnormal
+    required property var questionDetails
     property bool editable: true
-    height: sectionHeader ? 84 : 48
+    signal questionDetailsRequested(string taskId)
+    readonly property int questionCount: questionDetails ? questionDetails.length : 0
+    readonly property int completedQuestionCount: questionCount ? questionDetails.filter(question => question.status === "done").length : 0
+    readonly property int sectionHeight: sectionHeader ? 36 : 0
+    readonly property int bodyHeight: questionCount ? 58 : 48
+    height: sectionHeight + bodyHeight
 
     function toggleSelection(keyboard) {
         if (!row.editable || !row.selectable) return
@@ -56,13 +64,13 @@ Item {
     ItemDelegate {
         id: taskControl
         objectName: "task_" + row.taskId
-        anchors.fill: parent; anchors.topMargin: row.sectionHeader ? 36 : 0
+        anchors.fill: parent; anchors.topMargin: row.sectionHeight
         enabled: row.editable; hoverEnabled: true
         checkable: false; checked: row.chosen
         focusPolicy: Qt.StrongFocus
         leftPadding: 24; rightPadding: 24; topPadding: 0; bottomPadding: 0
         Accessible.role: Accessible.CheckBox
-        Accessible.name: row.title + "，" + (row.isRequired ? "必修" : "选修") + "，" + row.statusName
+        Accessible.name: row.title + "，" + (row.isRequired ? "必修" : "选修") + "，" + row.statusName + "，" + row.scoreText
         Accessible.checkable: true
         Accessible.checked: row.chosen
         Accessible.onPressAction: row.toggleSelection(false)
@@ -99,10 +107,19 @@ Item {
                 opacity: row.selectable ? 1 : 0.45
                 highlighted: row.selectable && (taskControl.hovered || taskControl.visualFocus)
             }
-            UiText {
-                id: taskTitle
-                text: row.title; Layout.fillWidth: true; Layout.minimumWidth: 0
-                font.pixelSize: 15; font.weight: row.status === "doing" ? Font.DemiBold : Font.Normal
+            ColumnLayout {
+                Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 2
+                UiText {
+                    id: taskTitle
+                    text: row.title; Layout.fillWidth: true; Layout.minimumWidth: 0; textFormat: Text.PlainText
+                    font.pixelSize: 15; font.weight: row.status === "doing" ? Font.DemiBold : Font.Normal
+                }
+                UiText {
+                    objectName: "questionSummary_" + row.taskId
+                    visible: row.questionCount > 0; Layout.fillWidth: true; Layout.minimumWidth: 0
+                    text: "已完成 " + row.completedQuestionCount + " / 已识别 " + row.questionCount + " 题"
+                    color: Theme.secondary; font.pixelSize: 12
+                }
             }
             Rectangle {
                 objectName: "requirement_" + row.taskId
@@ -111,17 +128,19 @@ Item {
                 UiText { anchors.centerIn: parent; text: row.isRequired ? "必修" : "选修"; color: row.isRequired ? Theme.requiredInk : Theme.secondary; font.pixelSize: 13 }
             }
             UiText { text: row.scored === false ? "不计分" : row.scored === null ? "待确认" : "计分"; color: Theme.secondary; font.pixelSize: 13; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignHCenter }
-            Item {
-                Layout.preferredWidth: 64; Layout.preferredHeight: 24
-                Rectangle {
-                    objectName: "score_" + row.taskId
-                    anchors.fill: parent; visible: row.scoreText !== ""; radius: 6
-                    color: row.scoreAbnormal ? "#5c1f1f" : Theme.successSurface
-                    UiText {
-                        anchors.centerIn: parent; text: row.scoreText; font.pixelSize: 13
-                        color: row.scoreAbnormal ? Theme.error : Theme.success
-                    }
+            Rectangle {
+                objectName: "score_" + row.taskId
+                Layout.preferredWidth: 64; Layout.preferredHeight: 24; radius: 6
+                color: !row.hasScore ? "transparent" : row.scoreAbnormal ? "#5c1f1f" : Theme.successSurface
+                UiText {
+                    objectName: "scoreLabel_" + row.taskId
+                    anchors.centerIn: parent; text: row.scoreText; font.pixelSize: 13
+                    color: !row.hasScore ? Theme.muted : row.scoreAbnormal ? Theme.error : Theme.success
                 }
+                HoverHandler { id: scoreHover; cursorShape: Qt.WhatsThisCursor }
+                ToolTip.visible: scoreHover.hovered
+                ToolTip.text: row.scoreHint
+                ToolTip.delay: 650
             }
             Rectangle {
                 Layout.preferredWidth: 72; Layout.preferredHeight: 24; radius: 6
@@ -132,9 +151,20 @@ Item {
                     color: row.status === "done" ? Theme.success : row.status === "doing" ? Theme.accent : Theme.secondary
                 }
             }
+            Item { Layout.preferredWidth: 78; Layout.preferredHeight: 30 }
         }
-        ToolTip.visible: hovered && (!row.selectable || taskTitle.truncated)
+        ToolTip.visible: hovered && !scoreHover.hovered && (!row.selectable || taskTitle.truncated)
         ToolTip.text: row.selectable ? row.title : "已排除不计分题目，关闭底部选项后可勾选"
         ToolTip.delay: 650
+    }
+    ActionButton {
+        id: questionButton
+        objectName: "questionDetails_" + row.taskId
+        width: 78; height: 30; x: row.width - width - 24
+        y: row.sectionHeight + (row.bodyHeight - height) / 2
+        text: "题目详情"; quiet: true; accented: true
+        focusPolicy: Qt.StrongFocus
+        Accessible.name: row.title + "，查看题目详情"
+        onClicked: row.questionDetailsRequested(row.taskId)
     }
 }

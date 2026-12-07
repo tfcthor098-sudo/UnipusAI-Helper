@@ -260,7 +260,7 @@ class FetchAndProviderTests(AnswerApiCiBase):
         session = FakeSession([self._ok_resp()])
         cache = a.AnswerCache(self.cache_path)
         provider = a.OfficialAnswerProvider(
-            SimpleNamespace(answer_api_open_id=OPEN_ID),
+            SimpleNamespace(answer_api_enabled=True, answer_api_open_id=OPEN_ID),
             cache=cache,
             session=session,
             log=self.logs.append,
@@ -278,6 +278,7 @@ class FetchAndProviderTests(AnswerApiCiBase):
 
         # cookie 与 placeholder 优先级
         p_cookie = a.OfficialAnswerProvider(
+            SimpleNamespace(answer_api_enabled=True),
             cache=a.AnswerCache(self.tmpdir / "c2.json", enabled=False),
             session=FakeSession([self._ok_resp()]),
             log=self.logs.append,
@@ -297,6 +298,7 @@ class FetchAndProviderTests(AnswerApiCiBase):
 
         # 节流测试
         p_throttle = a.OfficialAnswerProvider(
+            SimpleNamespace(answer_api_enabled=True),
             cache=a.AnswerCache(self.tmpdir / "c3.json", enabled=False),
             session=FakeSession([self._ok_resp(), self._ok_resp()]),
             log=self.logs.append,

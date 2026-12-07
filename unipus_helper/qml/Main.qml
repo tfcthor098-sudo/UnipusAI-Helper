@@ -179,6 +179,7 @@ ApplicationWindow {
                     Layout.minimumWidth: 296; Layout.maximumWidth: Layout.preferredWidth
                     account: window.appState.account; model: window.appState.model; status: window.appState.status
                     apiConfigured: !!window.appState.apiConfigured; apiTesting: !!window.appState.apiTesting
+                    answerApiEnabled: !!window.appState.answerApiEnabled
                     apiStatus: window.appState.apiStatus || ""; apiOk: !!window.appState.apiOk; apiFail: !!window.appState.apiFail
                     busy: window.busy; ready: !!window.appState.ready; hasError: !!window.appState.error
                     onTestApiRequested: workbench.testApi()
@@ -236,7 +237,7 @@ ApplicationWindow {
                             RowLayout {
                                 spacing: 8
                                 Repeater {
-                                    model: [{key:"all",title:"全部"},{key:"pending",title:"未完成"},{key:"required",title:"必修"},{key:"done",title:"已完成"}]
+                                    model: [{key:"all",title:"全部"},{key:"pending",title:"未完成"},{key:"required",title:"必修"},{key:"redo",title:"低分重做"},{key:"done",title:"已完成"}]
                                     Button {
                                         id: filterButton
                                         required property var modelData
@@ -282,6 +283,7 @@ ApplicationWindow {
                             }
                             Item { Layout.fillWidth: true }
                             ActionButton { objectName: "selectPending"; text: "选择未完成必修"; accented: true; quiet: true; implicitHeight: 32; hint: "只调整当前列表，不影响隐藏任务的选择"; enabled: !window.busy && summary.selectableVisible > 0; onClicked: workbench.selectVisible("pending") }
+                            ActionButton { objectName: "selectLowScore"; text: "选择低分重做"; quiet: true; implicitHeight: 32; hint: "选择本次运行后分数低于达标线的已完成任务"; enabled: !window.busy && summary.counts.redo > 0; onClicked: workbench.selectVisible("redo") }
                             Rectangle { width: 1; height: 16; color: Theme.line }
                             ActionButton { objectName: "clearSelection"; text: "清空全部选择"; hint: "清空所有单元的选择，包括筛选隐藏的任务"; quiet: true; implicitHeight: 32; enabled: !window.busy && summary.selected > 0; onClicked: workbench.clearSelection() }
                         }
@@ -296,6 +298,7 @@ ApplicationWindow {
                             UiText { text: "计分"; color: Theme.muted; font.pixelSize: 13; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignHCenter }
                             UiText { text: "分数"; color: Theme.muted; font.pixelSize: 13; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignHCenter }
                             UiText { text: "状态"; color: Theme.muted; font.pixelSize: 13; Layout.preferredWidth: 72; horizontalAlignment: Text.AlignHCenter }
+                            Item { Layout.preferredWidth: 78; Layout.preferredHeight: 1 }
                         }
                     }
                     ListView {
@@ -303,7 +306,13 @@ ApplicationWindow {
                         Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0; Layout.bottomMargin: 8
                         clip: true; model: taskModel; currentIndex: -1
                         boundsBehavior: Flickable.StopAtBounds
-                        delegate: TaskRow { width: taskList.width; editable: !window.busy }
+                        delegate: TaskRow {
+                            width: taskList.width; editable: !window.busy
+                            onQuestionDetailsRequested: function(taskId) {
+                                questionDialog.taskId = taskId
+                                questionDialog.open()
+                            }
+                        }
                         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                         ColumnLayout {
                             anchors.centerIn: parent; width: Math.min(400, parent.width - 64); spacing: 12
@@ -344,13 +353,14 @@ ApplicationWindow {
                     ColumnLayout {
                         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
                         UiText {
-                            text: window.busy ? (window.appState.progress.total > 0 ? "已完成 " + window.appState.progress.completed + " / " + window.appState.progress.total + " 项" : window.appState.status) : summary.selected ? "已选择 " + summary.selected + " 项任务" : "选择需要处理的任务"
+                            text: window.busy ? (window.appState.progress.total > 0 ? "本次新完成 " + window.appState.progress.newlyCompleted + " · 已完成任务重跑 " + window.appState.progress.redoneCompleted + " · 已完成任务跳过 " + window.appState.progress.alreadyCompleted + " · 其他跳过 " + window.appState.progress.skipped + " / 共 " + window.appState.progress.total + " 项" : window.appState.status) : summary.selected ? "已选择 " + summary.selected + " 项任务" : "选择需要处理的任务"
                             font.pixelSize: 16; font.weight: Font.DemiBold; Layout.fillWidth: true
                         }
                         UiText {
                             objectName: "selectionDetails"
                             visible: !window.busy
-                            text: summary.selectedHidden > 0 ? "当前列表 " + summary.selectedVisible + " 项，另有 " + summary.selectedHidden + " 项已选"
+                            text: summary.selectedCompleted > 0 ? "包含 " + summary.selectedCompleted + " 项已完成任务，将重新处理" + (summary.selectedHidden > 0 ? " · 另有 " + summary.selectedHidden + " 项隐藏" : "")
+                                  : summary.selectedHidden > 0 ? "当前列表 " + summary.selectedVisible + " 项，另有 " + summary.selectedHidden + " 项已选"
                                   : summary.selectedUnits > 1 ? "来自 " + summary.selectedUnits + " 个单元" : "点击整行勾选 · 空格切换"
                             font.pixelSize: 13; color: summary.selectedHidden > 0 ? Theme.secondary : Theme.muted; Layout.fillWidth: true
                             HoverHandler { id: selectionHint }
@@ -377,6 +387,13 @@ ApplicationWindow {
             }
             Item { visible: window.currentPage === 1 && !window.busy; Layout.preferredHeight: 24 }
         }
+    }
+    TaskQuestionDialog {
+        id: questionDialog
+        task: taskId ? (window.appState.tasks || []).find(item => item.id === taskId) || null : null
+        anchors.centerIn: parent
+        width: Math.min(650, window.width - 56)
+        height: Math.min(570, window.height - 56)
     }
     Dialog {
         id: quickDialog; objectName: "quickDialog"; modal: true

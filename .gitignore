@@ -29,3 +29,6 @@ unipus-workbench-*/
 .cache/
 # 本地分析文档，不进版本库
 docs/answer-api.md
+
+# 浏览器固定配置目录（保存 U校园 登录会话，含 cookie）
+browser_profile/

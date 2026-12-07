@@ -23,6 +23,9 @@ ApplicationWindow {
         let values = {"token_full": tokenInput.text, "debug_mode": debugCheck.checked,
                       "screenshot": screenshotCheck.checked,
                       "answer_api_enabled": answerApiCheck.checked,
+                      "study_pacing_enabled": studyPacingCheck.checked,
+                      "reading_speed_wpm": readingSpeedInput.text,
+                      "typing_speed_cpm": typingSpeedInput.text,
                       "skip_record_mode": skipRecordCombo.currentValue || "off"}
         for (let i = 0; i < fields.count; ++i) {
             let row = fields.itemAt(i)
@@ -73,14 +76,13 @@ ApplicationWindow {
                                 { key: "username", label: "账号 *", hint: "输入 U校园AI版账号" },
                                 { key: "password", label: "密码 *", hint: "输入 U校园AI版密码" },
                                 { key: "url", label: "登录地址", hint: "U校园登录地址" },
-                                { key: "api_key", label: "API Key", hint: "可选，留空时仅用官方答案（需 AI 的题将跳过）" },
-                                { key: "base_url", label: "API 地址", hint: "可选，兼容 OpenAI 的接口地址" },
-                                { key: "model", label: "模型名称", hint: "可选，对应接口的模型名称" },
+                                { key: "api_key", label: "API Key", hint: "AI 作答需要填写 API Key" },
+                                { key: "base_url", label: "API 地址", hint: "兼容 OpenAI 的接口地址" },
+                                { key: "model", label: "模型名称", hint: "填写接口提供的模型名称" },
                                 { key: "max_tokens", label: "最大 Token 数", hint: "32768" },
                                 { key: "temperature", label: "温度（0–2）", hint: "0.3" },
                                 { key: "record_score_threshold", label: "录音、朗读达标分", hint: "70（0–100）" },
                                 { key: "score_threshold", label: "其余题型达标分", hint: "80（0–100）" },
-                                { key: "target_accuracy", label: "目标正确率（实验性）", hint: "100（关闭），或填 85 / 80-90" },
                                 { key: "tts_engine", label: "录音题 TTS 引擎", hint: "auto / edge / sapi / off" },
                                 { key: "tts_voice", label: "TTS 音色", hint: "留空使用默认英语音色" },
                                 { key: "tts_proxy", label: "TTS 代理", hint: "可选，例如 http://127.0.0.1:7890" },
@@ -114,6 +116,45 @@ ApplicationWindow {
                                         border.color: input.activeFocus ? Theme.accent : Theme.line
                                     }
                                 }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; Layout.alignment: Qt.AlignTop
+                            spacing: 16
+                            UiText { Layout.preferredWidth: 150; text: "分数设置说明"; color: Theme.secondary; font.pixelSize: 13 }
+                            UiText { text: "达标分只用于检查平台已给出的成绩，不保证得分。正式作答不会故意改错；旧版「目标正确率」不再生效。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; Layout.alignment: Qt.AlignTop
+                            spacing: 16
+                            UiText { Layout.preferredWidth: 150; Layout.alignment: Qt.AlignTop; Layout.topMargin: 8; text: "学习节奏测试"; color: Theme.secondary; font.pixelSize: 13 }
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 8
+                                UiCheck { id: studyPacingCheck; objectName: "field_study_pacing_enabled"; text: "启用阅读等待与逐字输入"; checked: !!configEditor.values.study_pacing_enabled; Layout.fillWidth: true }
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 12
+                                    UiText { text: "阅读词/字每分钟"; color: Theme.muted; font.pixelSize: 12 }
+                                    TextField {
+                                        id: readingSpeedInput
+                                        objectName: "field_reading_speed_wpm"
+                                        Layout.preferredWidth: 82
+                                        implicitHeight: 34
+                                        text: String(configEditor.values.reading_speed_wpm || 220)
+                                        validator: IntValidator { bottom: 30; top: 600 }
+                                        Accessible.name: "英文阅读词每分钟"
+                                    }
+                                    UiText { text: "文本输入字/分钟"; color: Theme.muted; font.pixelSize: 12 }
+                                    TextField {
+                                        id: typingSpeedInput
+                                        objectName: "field_typing_speed_cpm"
+                                        Layout.preferredWidth: 82
+                                        implicitHeight: 34
+                                        text: String(configEditor.values.typing_speed_cpm || 180)
+                                        validator: IntValidator { bottom: 30; top: 600 }
+                                        Accessible.name: "文本输入字每分钟"
+                                    }
+                                }
+                                UiText { text: "仅用于测试作答节奏；中文阅读按字数估算。速度设为 30–600，保存后重启生效。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             }
                         }
                         RowLayout {
@@ -183,7 +224,7 @@ ApplicationWindow {
                                         }
                                     }
                                 }
-                                UiText { text: "实验性功能（默认关闭，尚未覆盖所有教材实测）：目标正确率仅作用于客观题，开启后自动联动放宽重做下限并守住新版 60% 最低提交线；开启跟读跳过后纯跟读任务将保留未完成状态。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                UiText { text: "实验性功能（默认关闭）：开启跟读跳过后，纯跟读任务将保留未完成状态。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             }
                         }
                         RowLayout {
@@ -226,8 +267,8 @@ ApplicationWindow {
                             UiText { Layout.preferredWidth: 150; text: "官方答案接口"; color: Theme.secondary; font.pixelSize: 13 }
                             ColumnLayout {
                                 Layout.fillWidth: true; spacing: 4
-                                UiCheck { id: answerApiCheck; objectName: "field_answer_api_enabled"; text: "启用官方答案接口（实验性）"; checked: configEditor.values.answer_api_enabled !== false; Layout.fillWidth: true }
-                                UiText { text: "默认开启。客观题优先使用平台官方答案，主观题仍由 AI 作答，未命中或异常时自动回落。可与「目标正确率」配合使用，控分更准确。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                UiCheck { id: answerApiCheck; objectName: "field_answer_api_enabled"; text: "启用官方答案接口（实验性）"; checked: configEditor.values.answer_api_enabled === true; Layout.fillWidth: true }
+                                UiText { text: "默认由 AI 作答。开启后，客观题优先使用题库答案，未命中时由 AI 作答。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             }
                         }
                     }

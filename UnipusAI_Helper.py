@@ -10,6 +10,7 @@ except ImportError:
             except Exception:
                 pass
     winsound = _MockWinsound()
+import contextlib
 import shutil
 import subprocess
 import urllib.request
@@ -20,12 +21,32 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, auto
 from glob import glob
+from logging.handlers import RotatingFileHandler
 from typing import List, Optional, Dict, Any, Tuple, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from unipus_helper.paths import PROJECT_ROOT
+from unipus_helper.question_progress import QuestionProgress
 
 BASE_DIR = str(PROJECT_ROOT)
+
+
+def _prepare_frozen_stdio() -> None:
+    global _FROZEN_NULL_STREAMS
+    _FROZEN_NULL_STREAMS = ()
+    if not getattr(sys, "frozen", False):
+        return
+    null_streams = []
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name, None) is None:
+            stream = open(os.devnull, "w", encoding="utf-8")
+            setattr(sys, name, stream)
+            null_streams.append(stream)
+    _FROZEN_NULL_STREAMS = tuple(null_streams)
+
+
+_FROZEN_NULL_STREAMS = ()
+_prepare_frozen_stdio()
 
 
 def ensure_writable_temp_dir() -> str:
@@ -68,12 +89,29 @@ def ensure_writable_temp_dir() -> str:
     return ''
 
 
+_SELENIUM_ENV_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _selenium_offline_env():
+    """临时让 Selenium Manager 只用本地缓存解析 driver（SE_OFFLINE），退出时恢复原环境变量。"""
+    with _SELENIUM_ENV_LOCK:
+        previous = os.environ.get('SE_OFFLINE')
+        os.environ['SE_OFFLINE'] = 'true'
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop('SE_OFFLINE', None)
+            else:
+                os.environ['SE_OFFLINE'] = previous
+
+
 # 必须先确保临时目录可写，再导入 whisper/torch：
 # 系统 temp 不可写时 torch 的 DLL 初始化会直接抛出 WinError 1114。
 ensure_writable_temp_dir()
 
-from unipus_helper.accuracy_control import (AccuracyController, _normalize_tf as _normalize_tf_answer,
-                                            effective_score_threshold, parse_target_accuracy)
+from unipus_helper.true_false import normalize_true_false as _normalize_tf_answer
 from unipus_helper.answer_api import OfficialAnswerProvider
 from unipus_helper.audio_recognizer import AudioTranscriber
 from unipus_helper.browser import DEFAULT_BROWSER, driver_api, get_spec, normalize_browser, quit_driver
@@ -82,8 +120,10 @@ from unipus_helper.course_catalog import describe_directory_page_state, select_c
 from unipus_helper.record_skip import (normalize_skip_record_mode,
                                        should_skip_publish_group_fast,
                                        should_skip_record_question)
+from unipus_helper.study_pacing import estimate_reading_seconds
+from unipus_helper.transcript_fill import build_evidence_prompt, requires_media, verify_evidence_response
 from openai import OpenAI
-from selenium.common.exceptions import (InvalidSessionIdException, NoSuchDriverException,
+from selenium.common.exceptions import (InvalidSessionIdException, JavascriptException, NoSuchDriverException,
                                         NoSuchElementException, NoSuchWindowException,
                                         TimeoutException, StaleElementReferenceException,
                                         SessionNotCreatedException, WebDriverException)
@@ -139,6 +179,15 @@ def setup_logging():
     )
     file_handler.setFormatter(file_formatter)
     logger.addHandler(file_handler)
+
+    try:
+        grade_handler = RotatingFileHandler(os.path.join(log_dir, 'score_diagnostics.log'),
+                                            maxBytes=1024 * 1024, backupCount=2, encoding='utf-8')
+        grade_handler.setFormatter(file_formatter)
+        grade_handler.addFilter(lambda record: getattr(record, 'score_diagnostic', False))
+        logger.addHandler(grade_handler)
+    except OSError:
+        logger.warning('无法打开缺分核查日志，原因仍会写入运行日志。')
 
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(logging.INFO)
@@ -209,16 +258,16 @@ class Config:
     browser: str = DEFAULT_BROWSER
     record_score_threshold: float = 70
     score_threshold: float = 80
-    target_accuracy: str = "100"
-    target_accuracy_min: float = 100.0
-    target_accuracy_max: float = 100.0
     skip_record_mode: str = "off"
-    answer_api_enabled: bool = True
+    answer_api_enabled: bool = False
     answer_api_cache: bool = True
     answer_api_open_id: str = ""
     answer_api_secret: str = ""
     answer_api_host: str = ""
     answer_api_timeout: float = 30.0
+    study_pacing_enabled: bool = False
+    reading_speed_wpm: int = 220
+    typing_speed_cpm: int = 180
 
     @property
     def ai_configured(self) -> bool:
@@ -239,13 +288,19 @@ class Config:
                     raise ValueError
             except (ValueError, TypeError):
                 raise ValueError(f"{key} 必须是 0–100 之间的分数") from None
-        acc_low, acc_high, acc_text = parse_target_accuracy(data.get("target_accuracy", 100))
         skip_record_mode = normalize_skip_record_mode(data.get("skip_record_mode", "off"))
         try:
             answer_api_timeout = float(data.get("answer_api_timeout") or 30)
         except (ValueError, TypeError):
             answer_api_timeout = 30.0
         answer_api_timeout = min(120.0, max(5.0, answer_api_timeout))
+        try:
+            reading_speed_wpm = int(data.get("reading_speed_wpm", 220))
+            typing_speed_cpm = int(data.get("typing_speed_cpm", 180))
+        except (ValueError, TypeError):
+            raise ValueError("阅读速度和输入速度必须是 30–600 之间的整数") from None
+        if not 30 <= reading_speed_wpm <= 600 or not 30 <= typing_speed_cpm <= 600:
+            raise ValueError("阅读速度和输入速度必须是 30–600 之间的整数")
         global DEBUG_MODE
         DEBUG_MODE = data.get("debug_mode", False)
         return cls(
@@ -265,16 +320,16 @@ class Config:
             browser=normalize_browser(data.get("browser")),
             record_score_threshold=data["record_score_threshold"],
             score_threshold=data["score_threshold"],
-            target_accuracy=acc_text,
-            target_accuracy_min=acc_low,
-            target_accuracy_max=acc_high,
             skip_record_mode=skip_record_mode,
-            answer_api_enabled=_as_bool(data.get("answer_api_enabled"), True),
+            answer_api_enabled=_as_bool(data.get("answer_api_enabled")),
             answer_api_cache=_as_bool(data.get("answer_api_cache"), True),
             answer_api_open_id=(data.get("answer_api_open_id") or "").strip(),
             answer_api_secret=(data.get("answer_api_secret") or "").strip(),
             answer_api_host=(data.get("answer_api_host") or "").strip(),
             answer_api_timeout=answer_api_timeout,
+            study_pacing_enabled=_as_bool(data.get("study_pacing_enabled"), False),
+            reading_speed_wpm=reading_speed_wpm,
+            typing_speed_cpm=typing_speed_cpm,
         )
 
 
@@ -370,6 +425,7 @@ class Question:
     record_items: List[Dict] = field(default_factory=list)
     link_items: List[Dict] = field(default_factory=list)
     is_evaluation: bool = False
+    visual_context: Any = None
 
     @property
     def answer_count(self) -> int:
@@ -808,26 +864,37 @@ class WebDriverHelper:
         return not current
 
     @staticmethod
-    def simulate_typing(driver, element, text: str) -> None:
+    def simulate_typing(driver, element, text: str, *, char_interval: float = 0.0,
+                        stop_requested=None) -> bool:
         WebDriverHelper.ensure_focused(driver, element)
         WebDriverHelper.human_like_delay(0.1)
         WebDriverHelper.clear_input_verified(driver, element)
         if not WebDriverHelper._is_element_focused(driver, element):
             WebDriverHelper.ensure_focused(driver, element, retries=2)
         WebDriverHelper.human_like_delay(0.1)
-        if len(text) > WebDriverHelper.LONG_TEXT_JS_THRESHOLD:
+        if char_interval <= 0 and len(text) > WebDriverHelper.LONG_TEXT_JS_THRESHOLD:
             WebDriverHelper.set_value_via_js(driver, element, text, dispatch_blur=True)
             WebDriverHelper.human_like_delay(0.1)
-            return
-        for char in text:
+            return True
+        for index, char in enumerate(text):
+            if stop_requested is not None and stop_requested.is_set():
+                return False
             element.send_keys(char)
-            time.sleep(random.uniform(0.01, 0.05))
+            if char_interval > 0:
+                if stop_requested is not None:
+                    if stop_requested.wait(char_interval):
+                        return False
+                else:
+                    time.sleep(char_interval)
+            else:
+                time.sleep(random.uniform(0.01, 0.05))
         driver.execute_script("""
             arguments[0].dispatchEvent(new Event('input', {bubbles: true}));
             arguments[0].dispatchEvent(new Event('change', {bubbles: true}));
             arguments[0].dispatchEvent(new Event('blur', {bubbles: true}));
         """, element)
         WebDriverHelper.human_like_delay(0.1)
+        return True
 
     @staticmethod
     def safe_click(driver, element, retries: int = 3) -> bool:
@@ -913,6 +980,11 @@ class OpenAICompatibleClient:
             print(f"    {ack_label}已存在，跳过")
             return False
 
+        if label == '阅读材料':
+            pause = getattr(self, 'reading_pause', None)
+            if pause is not None and not pause(content):
+                return False
+
         self.accumulated_passages.add(passage_hash)
         material_index = len(self.accumulated_passages)
 
@@ -989,7 +1061,13 @@ class OpenAICompatibleClient:
                     print("=" * 60 + "\n")
 
                 shot = f"，附截图 {len(screenshot) // 1024} KB" if screenshot else ""
-                print(f"【请求】已向 AI 发送请求（{len(ask_prompt)} 字{shot}，max_tokens={max_tokens}，"
+                material_characters = sum(
+                    len(msg.get('content', '')) for msg in getattr(self, 'material_messages', [])
+                    if isinstance(msg.get('content'), str)
+                )
+                print(f"【请求】已向 AI 发送请求（题目提示 {len(ask_prompt)} 字，"
+                      f"阅读/音视频材料 {material_characters} 字，消息 {len(messages)} 条{shot}，"
+                      f"max_tokens={max_tokens}，"
                       f"第 {attempt + 1}/{retry_count} 次），等待 {self.config.model} 返回...")
                 request_started = time.time()
 
@@ -5127,10 +5205,17 @@ class AnswerExecutor:
     ANSWER_LABEL_PATTERN = r'(?:My voice文字作答|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)'
     NUMBER_PREFIX_PATTERN = r'(?:空\s*)?\d+\s*[.、:：\)\]]|Blank\s*\d+\s*[.、:：\)\]]'
 
-    def __init__(self, driver, tts: Optional["TTSEngine"] = None, stop_requested=None):
+    def __init__(self, driver, tts: Optional["TTSEngine"] = None, stop_requested=None,
+                 config=None):
         self.driver = driver
         self.tts = tts
         self.stop_requested = stop_requested if stop_requested is not None else threading.Event()
+        self.config = config
+        self.typing_interval = 0.0
+        if getattr(config, 'study_pacing_enabled', False):
+            from unipus_helper.study_pacing import typing_interval_seconds
+            self.typing_interval = typing_interval_seconds(
+                getattr(config, 'typing_speed_cpm', 180))
 
     def execute(self, question: Question, answer: str) -> bool:
         executors = {
@@ -6321,10 +6406,20 @@ class AnswerExecutor:
         return False
 
     def _fill_text_input_verified(self, inp, ans: str) -> bool:
-        WebDriverHelper.simulate_typing(self.driver, inp, ans)
+        if self.typing_interval > 0:
+            typed = WebDriverHelper.simulate_typing(
+                self.driver, inp, ans, char_interval=self.typing_interval,
+                stop_requested=self.stop_requested)
+            if not typed:
+                return False
+        else:
+            WebDriverHelper.simulate_typing(self.driver, inp, ans)
         time.sleep(0.15)
         if self._input_value_matches(inp, ans):
             return True
+
+        if self.typing_interval > 0:
+            return False
 
         if len(ans) > WebDriverHelper.LONG_TEXT_JS_THRESHOLD:
             try:
@@ -6375,12 +6470,14 @@ class AnswerExecutor:
         return False
 
     @staticmethod
-    def _input_value_matches(inp, ans: str) -> bool:
+    def _input_value_matches(inp, ans: str, *, raise_on_read_error: bool = False) -> bool:
         try:
             current = (inp.get_attribute('value') or '').replace('\r\n', '\n')
             expected = (ans or '').replace('\r\n', '\n')
             return current.strip() == expected.strip()
-        except:
+        except Exception:
+            if raise_on_read_error:
+                raise
             return False
 
     def _upload_my_voice_answer_file(self, q: Question, answer: str) -> bool:
@@ -7379,10 +7476,13 @@ class PublishFrameContext:
         self.entered = self.enter()
         return self
 
-    def __exit__(self, *_exc):
+    def __exit__(self, exc_type, exc, traceback):
         depth = _get_publish_iframe_depth(self.driver)
         if self._nested:
             _set_publish_iframe_depth(self.driver, max(0, depth - 1))
+            return False
+        if exc is not None and AISolver._is_fatal_driver_error(exc) and not AISolver._is_window_closed_error(exc):
+            _set_publish_iframe_depth(self.driver, 0)
             return False
         if self.entered:
             new_depth = max(0, depth - 1)
@@ -8013,8 +8113,19 @@ class PublishQuestionParser:
                 banked_options=self._banked_options(node),
                 group=group,
                 blank_count=len(node.find_elements(By.CSS_SELECTOR, 'span[data-dig-empty-id]')),
+                visual_context=self._question_visual_context(node, group),
             ))
         return questions
+
+    def _question_visual_context(self, node, group):
+        try:
+            return self.driver.execute_script(
+                'return arguments[0] && arguments[0].closest('
+                '[data-lexical-node-type="question-block"]) || arguments[1];',
+                node, group,
+            ) or group
+        except Exception:
+            return group
 
     def _numbered_stem_text(self, node) -> str:
         return self._dom_text(node, numbered=True, limit=None)
@@ -8152,8 +8263,8 @@ class PublishAnswerExecutor(AnswerExecutor):
     RULE_POPUP_TEXTS = ('我知道了', '知道了', '确定')
     last_rejection = ''
 
-    def __init__(self, driver, tts=None, stop_requested=None):
-        super().__init__(driver, tts=tts, stop_requested=stop_requested)
+    def __init__(self, driver, tts=None, stop_requested=None, config=None):
+        super().__init__(driver, tts=tts, stop_requested=stop_requested, config=config)
 
     def _fill_single_choice(self, q: Question, answer: str) -> bool:
         if q.options and q.element.find_elements(By.CSS_SELECTOR, '[data-ipublish-question-type="evaluation"]'):
@@ -8523,6 +8634,7 @@ class PublishAnswerExecutor(AnswerExecutor):
         return after >= len(prompts)
 
     def _fill_required_inputs(self, inputs: List[Any], answers: List[str]) -> bool:
+        self._verified_input_count = 0
         if not inputs or len(answers) != len(inputs) or not all(answers):
             print("\t答案不完整，不填写该题")
             return False
@@ -8531,6 +8643,7 @@ class PublishAnswerExecutor(AnswerExecutor):
             if not self._fill_text_input_verified(inp, answer):
                 print(f"\t空{index}: 写入后校验失败")
                 return False
+            self._verified_input_count = index
         return True
 
     def _fill_text_input_verified(self, inp, ans: str) -> bool:
@@ -8538,13 +8651,15 @@ class PublishAnswerExecutor(AnswerExecutor):
             self.driver.execute_script(
                 "arguments[0].scrollIntoView({block: 'center', inline: 'nearest'});", inp)
             time.sleep(0.2)
-        except Exception:
-            pass
+        except Exception as exc:
+            if AISolver._is_fatal_driver_error(exc) or AISolver._is_window_closed_error(exc):
+                raise
 
         for _ in range(2):
+            if self.stop_requested.is_set():
+                return False
             if self._type_by_keyboard(inp, ans):
                 return True
-        print("\t真实键盘输入失败，不提交该题目组")
         return False
 
     def _type_by_keyboard(self, inp, ans: str) -> bool:
@@ -8556,11 +8671,25 @@ class PublishAnswerExecutor(AnswerExecutor):
             current = inp.get_attribute('value') or ''
             for _ in range(len(current)):
                 inp.send_keys(Keys.BACKSPACE)
-            inp.send_keys(ans)
+            if self.typing_interval > 0:
+                for character in ans:
+                    if self.stop_requested.is_set():
+                        return False
+                    inp.send_keys(character)
+                    if self.stop_requested.wait(self.typing_interval):
+                        return False
+            else:
+                inp.send_keys(ans)
             inp.send_keys(Keys.TAB)
             time.sleep(0.2)
-            return self._input_value_matches(inp, ans)
-        except Exception:
+            if self._input_value_matches(inp, ans, raise_on_read_error=True):
+                return True
+            print("\t输入框回读值与预期不一致")
+            return False
+        except Exception as exc:
+            if AISolver._is_fatal_driver_error(exc) or AISolver._is_window_closed_error(exc):
+                raise
+            print(f"\t输入框操作失败（{type(exc).__name__}）")
             return False
 
     @staticmethod
@@ -10572,10 +10701,10 @@ class AISolver:
         )
         self.prompt_builder = PromptBuilder(self.ai_client, vocab_store=self.vocab_store)
         self.executor = AnswerExecutor(driver, tts=self.tts_engine,
-                                       stop_requested=self.stop_requested)
+                                       stop_requested=self.stop_requested, config=config)
         self.publish_parser = PublishQuestionParser(driver)
-        self.publish_executor = PublishAnswerExecutor(driver, tts=self.tts_engine,
-                                                      stop_requested=self.stop_requested)
+        self.publish_executor = PublishAnswerExecutor(
+            driver, tts=self.tts_engine, stop_requested=self.stop_requested, config=config)
         self.video_handler = VideoHandler(driver, self.config, self.stop_requested)
         self.content_handlers: List[ContentHandler] = [
             AudioHandler(driver, self.stop_requested),
@@ -10593,15 +10722,31 @@ class AISolver:
         self._publish_processed_groups: set = set()
         self._publish_scope: Optional[PublishTaskScope] = None
         self._publish_scope_url: str = ''
+        self._paced_passages: set = set()
         self._retry_hint: str = ''
         self._last_question_types: set = set()
         self._last_tab_outcome: str = ''
-        self.accuracy_controller = AccuracyController(
-            getattr(config, 'target_accuracy_min', 100.0),
-            getattr(config, 'target_accuracy_max', 100.0),
-        )
         # 官方答案接口：命中则客观题直接用平台真值，未命中/失败一律回落 AI。
         self.answer_api = OfficialAnswerProvider(config, log=print)
+        if getattr(config, 'study_pacing_enabled', False):
+            self.ai_client.reading_pause = self._wait_for_reading_passage
+
+    def _wait_for_reading_passage(self, passage: str) -> bool:
+        passage_hash = hashlib.md5((passage or '').encode()).hexdigest()
+        if passage_hash in self._paced_passages:
+            return not self._should_stop()
+        speed = getattr(self.config, 'reading_speed_wpm', 220)
+        duration = min(300.0, estimate_reading_seconds(passage, speed))
+        if duration <= 0:
+            return not self._should_stop()
+        units = len(re.findall(r"[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*|[\u3400-\u4dbf\u4e00-\u9fff]", passage or ""))
+        print(f"    阅读节奏测试：{units} 个词/字，按 {speed} 词/分钟等待 {duration:.1f} 秒")
+        stopped = self.stop_requested.wait(duration)
+        if stopped:
+            print("    阅读等待已因停止请求中断")
+        else:
+            self._paced_passages.add(passage_hash)
+        return not stopped
 
     def _skip_record_mode(self) -> str:
         config = getattr(self, 'config', None)
@@ -10609,21 +10754,6 @@ class AISolver:
             return normalize_skip_record_mode(getattr(config, 'skip_record_mode', 'off'))
         except ValueError:
             return 'off'
-
-    def _accuracy_controller(self) -> AccuracyController:
-        controller = getattr(self, 'accuracy_controller', None)
-        if controller is None:
-            config = getattr(self, 'config', None)
-            if config is not None and hasattr(config, 'target_accuracy_min'):
-                low = getattr(config, 'target_accuracy_min', 100.0)
-                high = getattr(config, 'target_accuracy_max', 100.0)
-                controller = AccuracyController(low, high)
-            elif config is not None and hasattr(config, 'target_accuracy'):
-                controller = AccuracyController.from_config_value(getattr(config, 'target_accuracy', 100))
-            else:
-                controller = AccuracyController(100.0, 100.0)
-            self.accuracy_controller = controller
-        return controller
 
     def _ai_available(self) -> bool:
         ai_client = getattr(self, 'ai_client', None)
@@ -10640,6 +10770,8 @@ class AISolver:
 
     def _tab_failure_status(self) -> str:
         outcome = getattr(self, '_last_tab_outcome', '')
+        if outcome in ('redo_unavailable', 'already_completed'):
+            return outcome
         if outcome == 'skipped_record':
             return 'skipped_record'
         if outcome == 'skipped_no_ai':
@@ -10659,7 +10791,7 @@ class AISolver:
 
     @staticmethod
     def _is_fatal_driver_error(exc: Exception) -> bool:
-        if isinstance(exc, InvalidSessionIdException):
+        if isinstance(exc, (InvalidSessionIdException, ConnectionRefusedError, ConnectionResetError)):
             return True
         if isinstance(exc, WebDriverException):
             msg = str(exc).lower()
@@ -10711,9 +10843,77 @@ class AISolver:
                 continue
         return False
 
+    def _run_tracked_tab(self, tab, task_idx, total, chapter_name, course_home_url):
+        self._quiz_result_score = None
+        self._retry_hint = ''
+        self._redo_current_attempt = bool(tab.get('redo_requested') or tab.get('_low_score_retry'))
+        self._redo_prepared_for_attempt = False
+        self._redo_original_score = (
+            tab.get('_low_score_retry_score', tab.get('score')) if self._redo_current_attempt else None
+        )
+        self._last_tab_outcome = ''
+        self._question_progress = QuestionProgress(tab)
+        try:
+            return self._process_selected_tab(tab, task_idx, total, chapter_name, course_home_url)
+        finally:
+            self._question_progress = None
+            self._retry_hint = ''
+            self._redo_current_attempt = False
+            self._redo_prepared_for_attempt = False
+            self._redo_original_score = None
+            self._retry_hint = ''
+            self._redo_current_attempt = False
+
+    def _track_questions(self, questions, location, *, coverage=None):
+        progress = getattr(self, '_question_progress', None)
+        return progress.register(questions, location, coverage) if progress is not None else [None] * len(questions)
+
+    def _track_question(self, key, status, detail=''):
+        progress = getattr(self, '_question_progress', None)
+        if progress is not None and key is not None:
+            progress.set_status(key, status, detail)
+
+    def _track_question_coverage(self, detail):
+        progress = getattr(self, '_question_progress', None)
+        if progress is not None:
+            progress.add_note(detail)
+
+    def _track_pending_questions(self, keys, detail):
+        progress = getattr(self, '_question_progress', None)
+        if progress is not None:
+            progress.set_pending_reason(keys, detail)
+
+    def _execute_publish_question(self, question, answer, progress_key):
+        if progress_key is None:
+            return self.publish_executor.execute(question, answer)
+        self.publish_executor._verified_input_count = 0
+        try:
+            filled = self.publish_executor.execute(question, answer)
+        except Exception as exc:
+            if self._is_fatal_driver_error(exc) or self._is_window_closed_error(exc):
+                self._record_unconfirmed_publish_question(question, progress_key, '浏览器连接中断')
+            else:
+                self._record_unconfirmed_publish_question(question, progress_key, '填写时发生异常')
+            raise
+        if filled:
+            self._track_question(progress_key, 'filled', '已填写，尚未确认提交')
+        else:
+            self._record_unconfirmed_publish_question(question, progress_key, '填写未通过校验')
+        return filled
+
+    def _record_unconfirmed_publish_question(self, question, key, reason):
+        count = self.publish_executor._verified_input_count
+        total = question.answer_count
+        if isinstance(count, int) and 0 < count < total:
+            self._track_question(key, 'partial', f'{reason}；当时已验证 {count}/{total} 个空，下一个未确认的是第 {count + 1} 空')
+        else:
+            self._track_question(key, 'unknown', reason)
+
     def process_selected_tabs(self, selected_tabs: List[Dict], chapter_name: str = "",
                               on_task_done: Optional[Callable[[Dict], None]] = None,
-                              on_task_skipped: Optional[Callable[[Dict], None]] = None):
+                              on_task_skipped: Optional[Callable[[Dict], None]] = None,
+                              on_task_skip_finished: Optional[Callable[[Dict], None]] = None) -> bool:
+        """返回 False 表示批次因浏览器异常中断，普通任务未完成不影响后续任务。"""
         if not chapter_name:
             chapter_name = "selected_chapter"
 
@@ -10724,7 +10924,6 @@ class AISolver:
         self.ai_client.start_new_chapter(chapter_name)
         self.processed_hashes.clear()
         self._publish_processed_groups = set()
-        self._accuracy_controller().reset()
 
         course_home_url = selected_tabs[0].get('_directory_url') if selected_tabs else ''
         if not course_home_url:
@@ -10735,6 +10934,8 @@ class AISolver:
                 course_home_url = ''
 
         done_count = 0
+        redone_completed_count = 0
+        already_completed_count = 0
         skipped_tasks: List[str] = []
         failed_tasks: List[str] = []
         aborted = False
@@ -10746,9 +10947,22 @@ class AISolver:
                 break
 
             task_label = tab.get('display') or tab.get('l1_title', '')
+            was_completed = tab.get('status') == 'done'
             print(f"\n  [{task_idx + 1}/{len(selected_tabs)}] {task_label}")
+
+            if was_completed and not tab.get('redo_requested'):
+                already_completed_count += 1
+                tab['skip_reason'] = 'already_completed'
+                print("  任务此前已完成，跳过重复处理")
+                if on_task_skipped:
+                    try:
+                        on_task_skipped(tab)
+                    except Exception as exc:
+                        print(f"  跳过回调异常: {str(exc)[:60]}")
+                continue
             try:
-                status = self._process_selected_tab(tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
+                status = AISolver._run_tracked_tab(
+                    self, tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
             except Exception as exc:
                 if AISolver._is_window_closed_error(exc):
                     recovered = False
@@ -10761,12 +10975,11 @@ class AISolver:
                         logger.warning(f"任务执行中途断窗已自愈: {exc}", exc_info=True)
                         status = 'error'
                     else:
-                        print(f"  浏览器连接异常，已中断批量处理；剩余勾选保持原样（请点击「重启浏览器」后继续）: {str(exc)[:120]}")
                         logger.error(f"浏览器连接中断: {exc}", exc_info=True)
                         aborted = True
                         break
                 elif AISolver._is_fatal_driver_error(exc):
-                    print(f"  浏览器连接异常，已中断批量处理；剩余勾选保持原样（请点击「重启浏览器」后继续）: {str(exc)[:120]}")
+                    print(f"  浏览器会话失效，不再重试当前任务: {type(exc).__name__}")
                     logger.error(f"浏览器连接中断: {exc}", exc_info=True)
                     aborted = True
                     break
@@ -10787,7 +11000,6 @@ class AISolver:
 
             if status == 'done':
                 consecutive_driver_timeouts = 0
-                self._retry_hint = ''
                 non_graded_types = {
                     QuestionType.VIDEO, QuestionType.AUDIO,
                     QuestionType.VOCABULARY_FLASHCARD, QuestionType.DISCUSSION_BOARD,
@@ -10800,7 +11012,7 @@ class AISolver:
                         and bool(last_types)
                         and last_types <= non_graded_types)
                 )
-                score = None if skip_score_check else self._read_task_score()
+                score = None if skip_score_check else AISolver._read_current_attempt_score(self)
                 if not skip_score_check and score is None and last_types & {
                         QuestionType.RECORD, QuestionType.ORAL_ALOUD,
                         QuestionType.MY_VOICE_TEXT}:
@@ -10811,22 +11023,23 @@ class AISolver:
                         if score is not None:
                             print(f"  朗读评分已返回: {score:g}")
                             break
-                retries = 0
+                retries = int(was_completed)
                 retry_status = status
+                retry_failed = False
                 while score is not None and self._score_is_abnormal(score) and retries < 3:
+                    if self._should_stop():
+                        break
                     retries += 1
-                    hint = self._read_answer_analysis()
-                    self._retry_hint = hint
-                    print(f"  本次得分 {score:g} 偏低，"
-                          f"{'使用答案解析' if hint else '用 AI 重做'}（第 {retries}/3 次）")
-                    logger.warning("分数异常重试 %s: %.1f -> %s", tab.get('display'), score,
-                                   '答案解析' if hint else 'AI 重做')
+                    print(f"  本次得分 {score:g} 偏低，检查平台重做入口（第 {retries}/3 次）")
+                    logger.warning("分数异常重试 %s: %.1f", tab.get('display'), score)
                     self.processed_hashes.clear()
                     if hasattr(self, '_publish_processed_groups'):
                         self._publish_processed_groups.clear()
+                    tab['_low_score_retry'] = True
+                    tab['_low_score_retry_score'] = score
                     try:
-                        retry_status = self._process_selected_tab(
-                            tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
+                        retry_status = AISolver._run_tracked_tab(
+                            self, tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
                     except Exception as exc:
                         logger.error(f"重做任务异常: {exc}", exc_info=True)
                         if AISolver._is_window_closed_error(exc):
@@ -10840,57 +11053,89 @@ class AISolver:
                             retry_status = 'error'
                             break
                         if AISolver._is_fatal_driver_error(exc):
+                            print(f"  重做过程中浏览器会话失效，不再重试当前任务: {type(exc).__name__}")
                             aborted = True
                             retry_status = 'error'
                             break
                         if AISolver._is_driver_timeout_error(exc):
                             consecutive_driver_timeouts += 1
                         retry_status = 'error'
+                    finally:
+                        tab.pop('_low_score_retry', None)
+                        tab.pop('_low_score_retry_score', None)
                     if retry_status != 'done':
+                        if retry_status == 'redo_unavailable':
+                            status = retry_status
                         break
                     consecutive_driver_timeouts = 0
-                    score = self._read_task_score()
+                    score = AISolver._read_current_attempt_score(self)
 
                 if retry_status != 'done':
-                    print(f"  重做未完成（{retry_status}），保留任务状态，不标记完成")
+                    print(f"  重做未完成（{retry_status}）")
                     logger.warning("分数异常重做未完成 %s: status=%s",
                                    tab.get('display'), retry_status)
                     if aborted:
-                        print("  浏览器连接异常，已中断批量处理；剩余勾选保持原样")
                         break
                     if retry_status == 'stopped':
                         break
-                    if retry_status == 'error':
-                        self._retry_hint = ''
-                        tab['status'] = 'error'
-                        tab['status_text'] = '重做失败'
-                        tab['score_abnormal'] = True
-                        failed_tasks.append(task_label)
-                        print("  重做未完成，已保留勾选，继续处理剩余任务")
-                else:
-                    done_count += 1
+                    if retry_status == 'redo_unavailable':
+                        status = retry_status
+                        if score is not None:
+                            tab.update(score=score, score_source='player', session_score=score)
+                    else:
+                        retry_failed = True
+                if status == 'done':
+                    if was_completed:
+                        redone_completed_count += 1
+                    else:
+                        done_count += 1
                     tab['status'] = 'done'
-                    tab['status_text'] = '已完成'
+                    tab['status_text'] = '已完成（低分，重做未确认）' if retry_failed else '已完成'
+                    tab.pop('redo_unavailable', None)
                     tab['session_score'] = score
                     if score is not None:
                         tab['score'] = score
-                        print(f"  本次得分 {score:g}")
+                        tab['score_source'] = 'player'
+                        print(f"  本次得分 {score:g}（播放器）")
+                    elif was_completed and type(tab.get('score')) in (int, float):
+                        print(f"  本次未刷新成绩，保留已确认的 {tab['score']:g} 分")
                     if score is not None and self._score_is_abnormal(score):
                         tab['score_abnormal'] = True
                         logger.error("任务分数仍异常 %s: %.1f（已重试 %d 次）",
                                      tab.get('display'), score, retries)
                         print(f"  分数仍异常，标记红色并跳到下一题")
-                    else:
+                    elif score is not None or not was_completed:
                         tab['score_abnormal'] = False
                     if on_task_done:
                         try:
                             on_task_done(tab)
                         except Exception as exc:
                             print(f"  完成回调异常: {str(exc)[:60]}")
-            elif status == 'skipped_no_answer':
+            if status == 'skipped_no_answer':
                 tab['skip_reason'] = 'no_answer'
                 skipped_tasks.append(task_label)
                 print("  已跳过无需作答页面并取消勾选，继续处理剩余任务")
+                if on_task_skipped:
+                    try:
+                        on_task_skipped(tab)
+                    except Exception as exc:
+                        print(f"  跳过回调异常: {str(exc)[:60]}")
+            elif status == 'redo_unavailable':
+                tab['status'] = 'done'
+                tab['status_text'] = '已完成（低分，无法重做）'
+                tab['score_abnormal'] = True
+                tab['redo_unavailable'] = True
+                already_completed_count += 1
+                print("  无法重新作答，已结束该任务并继续处理后续任务")
+                finish = on_task_skip_finished or on_task_done
+                if finish:
+                    try:
+                        finish(tab)
+                    except Exception as exc:
+                        print(f"  结束任务回调异常: {str(exc)[:60]}")
+            elif status == 'already_completed':
+                already_completed_count += 1
+                tab['skip_reason'] = 'already_completed'
                 if on_task_skipped:
                     try:
                         on_task_skipped(tab)
@@ -10929,13 +11174,16 @@ class AISolver:
         self._release_transcriber()
 
         print(f"\n{'=' * 60}")
-        if self._should_stop():
+        if aborted:
+            print("浏览器连接异常，已中断批量处理；当前和剩余任务保留勾选。"
+                  "请检查浏览器，必要时点击「重启浏览器」，核对当前任务页面的进度后再继续。")
+        elif self._should_stop():
             print("批量处理已停止")
-        elif aborted:
-            print("已中断批量处理；剩余勾选保持原样，可直接从这里继续")
         else:
             print(f"全部 {len(selected_tabs)} 个任务处理完毕"
-                  f"（完成 {done_count} / 跳过 {len(skipped_tasks)} / 未确认 {len(failed_tasks)}）")
+                  f"（本次新完成 {done_count} / 已完成任务重跑 {redone_completed_count} / "
+                  f"此前已完成跳过 {already_completed_count} / 其他跳过 {len(skipped_tasks)} / "
+                  f"未确认 {len(failed_tasks)}）")
         if skipped_tasks:
             print(f"  已跳过 {len(skipped_tasks)} 项: {'；'.join(skipped_tasks[:8])}"
                   f"{' …' if len(skipped_tasks) > 8 else ''}")
@@ -10943,27 +11191,45 @@ class AISolver:
             print(f"  未确认完成 {len(failed_tasks)} 项（已保留勾选）: {'；'.join(failed_tasks[:8])}"
                   f"{' …' if len(failed_tasks) > 8 else ''}")
         print(f"{'=' * 60}")
+        return not aborted
 
     def _score_is_abnormal(self, score: float) -> bool:
         types = getattr(self, '_last_question_types', set())
         record_types = {QuestionType.RECORD, QuestionType.ORAL_ALOUD,
                         QuestionType.MY_VOICE_TEXT}
-        controller = self._accuracy_controller()
-        threshold = effective_score_threshold(
-            self.config.score_threshold,
-            controller.target_range,
-            is_record_or_subjective=bool(types & record_types),
-            record_score_threshold=self.config.record_score_threshold,
-        )
+        threshold = (self.config.record_score_threshold if types & record_types
+                     else self.config.score_threshold)
         return score < threshold
+
+    def _read_current_attempt_score(self) -> Optional[float]:
+        result_score = getattr(self, '_quiz_result_score', None)
+        if type(result_score) in (int, float) and 0 <= result_score <= 100:
+            return round(float(result_score), 1)
+        return self._read_task_score()
+
+    def _with_retry_answers(self, prompt: str) -> str:
+        hint = getattr(self, '_retry_hint', '')
+        if not hint or not prompt:
+            return prompt
+        return (prompt + "\n\n【本任务上次平台显示的答案】\n" + hint[:2000] +
+                "\n只在题号及题干明确对应时参考这些答案；不要将其他题组的答案套用到本题。")
 
     def _read_answer_analysis(self) -> str:
         js = """
-        const nodes = Array.from(document.querySelectorAll(
-            '[class*="analysis"], [class*="answer-detail"], [class*="correct-answer"], .answer-content'));
-        const text = nodes.filter(n => n.offsetParent !== null).map(n => n.innerText || '').join('\\n');
-        const match = text.match(/(正确答案|参考答案|答案解析)[\\s\\S]{0,1500}/);
-        return match ? match[0].slice(0, 1500) : '';
+        const visible = node => node && (node.offsetParent !== null || node.getClientRects().length);
+        const selectors = [
+            '[class*="analysis"]', '[class*="answer-detail"]', '[class*="answerDetail"]',
+            '[class*="correct-answer"]', '[class*="correctAnswer"]',
+            '[class*="answer-content"]', '[class*="answerContent"]',
+            '[class*="right-answer"]', '[class*="rightAnswer"]',
+            '[class*="answerPreview"]', '[class*="result"] [class*="answer"]',
+            '.answer-content'
+        ];
+        const nodes = Array.from(document.querySelectorAll(selectors.join(','))).filter(visible);
+        const text = nodes.map(node => node.innerText || node.textContent || '')
+            .filter(value => value.trim()).join('\\n').slice(0, 5000);
+        const match = text.match(/(?:正确答案|参考答案|标准答案|正确选项|答案解析|correct answer|answer key)[\\s\\S]{0,1800}/i);
+        return match ? match[0].slice(0, 1800) : '';
         """
         try:
             value = self.driver.execute_script(js)
@@ -10971,14 +11237,83 @@ class AISolver:
         except Exception:
             return ''
 
+    def _prepare_completed_task_redo(self, roots=None) -> bool:
+        js = """
+        const visible = node => node && (node.offsetParent !== null || node.getClientRects().length);
+        const answerSelectors = [
+            '[class*="analysis"]', '[class*="answer-detail"]', '[class*="answerDetail"]',
+            '[class*="correct-answer"]', '[class*="correctAnswer"]',
+            '[class*="answer-content"]', '[class*="answerContent"]',
+            '[class*="right-answer"]', '[class*="rightAnswer"]', '[class*="answerPreview"]'
+        ];
+        const scopes = arguments[0] && arguments[0].length ? arguments[0] : [document];
+        const answers = scopes.flatMap(root => Array.from(root.querySelectorAll(answerSelectors.join(','))))
+            .filter(visible).map(node => node.innerText || node.textContent || '')
+            .filter(text => text.trim()).join('\\n').slice(0, 1800);
+        const answerMatch = answers.match(/(?:正确答案|参考答案|标准答案|正确选项|答案解析|correct answer|answer key)[\\s\\S]{0,1500}/i);
+        const labels = /重做|重新作答|再次作答|重新答题|再试一次|redo|retake|try again|retry/i;
+        const excluded = /无法重做|不可重做|不能重做|not available|cannot retry/i;
+        const buttons = scopes.flatMap(root => Array.from(root.querySelectorAll('button, [role="button"], a')))
+            .filter(node => visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true')
+            .filter(node => !excluded.test(node.innerText || node.getAttribute('aria-label') || node.title || ''))
+            .filter(node => labels.test(node.innerText || node.getAttribute('aria-label') || node.title || ''));
+        const button = buttons.length === 1 ? buttons[0] : null;
+        if (button) button.click();
+        return {hint: answerMatch ? answerMatch[0].slice(0, 1500) : '', clicked: !!button};
+        """
+        try:
+            result = self.driver.execute_script(js, roots or [])
+        except Exception:
+            return False
+        hint = result.get('hint', '') if isinstance(result, dict) else ''
+        clicked = bool(result.get('clicked')) if isinstance(result, dict) else False
+        if hint:
+            self._retry_hint = hint
+            print("  已扫描上次作答结果，识别到平台答案，将提供给 AI 参考")
+        if clicked:
+            print("  已打开平台重新作答入口")
+            self.stop_requested.wait(1.0)
+        return clicked
+
+    def _prepare_selected_low_score_redo(self, tab_name: str = '') -> bool:
+        if not getattr(self, '_redo_current_attempt', False):
+            return True
+        if getattr(self, '_redo_prepared_for_attempt', False):
+            return True
+        score = getattr(self, '_redo_original_score', None)
+        if type(score) not in (int, float):
+            score = self._read_task_score()
+        if score is not None and not self._score_is_abnormal(score):
+            self._last_tab_outcome = 'already_completed'
+            return False
+        print(f"    已确认低分任务“{tab_name or '已完成任务'}”，扫描结果并查找重做入口")
+        if not self._prepare_completed_task_redo():
+            self._last_tab_outcome = 'redo_unavailable'
+            return False
+        self._redo_prepared_for_attempt = True
+        return True
+
     def _read_task_score(self) -> Optional[float]:
         try:
             value = self.driver.execute_script(PAGE_SCORE_JS)
         except Exception:
             return None
-        if isinstance(value, (int, float)) and 0 <= value <= 100:
+        if type(value) in (int, float) and 0 <= value <= 100:
             return round(float(value), 1)
         return None
+
+    @staticmethod
+    def _parse_quiz_result_score(text: str) -> Optional[float]:
+        match = re.search(r'最终得分\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)(?![\d.])', text)
+        if match is None:
+            return None
+        suffix = text[match.end():].lstrip()
+        if suffix[:1] in ('分', '%', '％'):
+            suffix = suffix[1:].lstrip()
+        if suffix.startswith(('/', '／')):
+            return None
+        value = float(match.group(1))
+        return round(value, 1) if 0 <= value <= 100 else None
 
     def _process_selected_tab(self, tab: Dict, task_idx: int, total: int,
                               chapter_name: str, course_home_url: str) -> str:
@@ -11086,6 +11421,8 @@ class AISolver:
                 return 'skipped'
             if self.stop_requested.wait(3):
                 return 'stopped'
+            if not self._prepare_selected_low_score_redo(tab_name):
+                return self._tab_failure_status()
             success = self._process_tab_with_accumulation(tab_name, task_idx, 0)
             if self._should_stop():
                 return 'stopped'
@@ -11112,6 +11449,8 @@ class AISolver:
         if self.stop_requested.wait(1.5):
             return 'stopped'
         if l2_idx < 0:
+            if not self._prepare_selected_low_score_redo(l1_tab['title']):
+                return self._tab_failure_status()
             success = self._process_tab_with_accumulation(l1_tab['title'], l1_idx, 0)
             if self._should_stop():
                 return 'stopped'
@@ -11135,6 +11474,8 @@ class AISolver:
         if self.stop_requested.wait(1.5):
             return 'stopped'
         combined_name = f"{l1_tab['title']}_{l2_tab['title']}"
+        if not self._prepare_selected_low_score_redo(combined_name):
+            return self._tab_failure_status()
         success = self._process_tab_with_accumulation(combined_name, l1_idx, l2_idx)
         if self._should_stop():
             return 'stopped'
@@ -11142,7 +11483,8 @@ class AISolver:
             return 'done'
         return self._tab_failure_status()
 
-    def _answer_chunked_fill(self, q: Question, directions: str = "", chunk_size: int = 8) -> bool:
+    def _answer_chunked_fill(self, q: Question, directions: str = "", chunk_size: int = 8,
+                             *, on_progress: Optional[Callable[[int, int], None]] = None) -> bool:
         total = len(q.inputs)
         if not total:
             return False
@@ -11221,26 +11563,19 @@ class AISolver:
                 hint = sub_blanks[offset].get('hint', '') if offset < len(sub_blanks) else ''
                 chunk_answers.append(ans)
                 chunk_hints.append(hint)
-            original_answers = list(chunk_answers)
-            adjusted_answers, _ = self._accuracy_controller().apply_to_blank_list(
-                chunk_answers,
-                hints=chunk_hints,
-                banked_options=q.banked_options,
-                enforce_submit_floor=False,
-            )
             for offset, inp in enumerate(sub.inputs):
                 global_no = start + offset + 1
-                ans = adjusted_answers[offset]
-                orig_ans = original_answers[offset]
+                ans = chunk_answers[offset]
                 if not ans:
                     continue
                 hint = chunk_hints[offset]
                 ans = self.executor._strip_given_prefix(hint, ans)
-                orig_clean = self.executor._strip_given_prefix(hint, orig_ans) if orig_ans else ans
                 try:
                     if self.executor._fill_text_input_verified(inp, ans):
                         filled += 1
-                        used_answers.append(orig_clean)
+                        used_answers.append(ans)
+                        if on_progress is not None:
+                            on_progress(filled, total)
                 except Exception as exc:
                     print(f"    空{global_no} 写入失败: {str(exc)[:50]}")
             print(f"    第 {start + 1}-{end} 空已处理（累计 {filled}/{total}）")
@@ -11686,7 +12021,8 @@ class AISolver:
         value = re.sub(r'[*_`#>]+', ' ', value)
         return re.sub(r'\s+', ' ', value).strip()
 
-    def _repair_questions(self, questions: List[Question], directions: str = "") -> int:
+    def _repair_questions(self, questions: List[Question], directions: str = "",
+                          *, on_repaired: Optional[Callable[[Question], None]] = None) -> int:
         if not questions or self._should_stop():
             return 0
         prompt = self.prompt_builder.build(questions, directions)
@@ -11717,6 +12053,8 @@ class AISolver:
             try:
                 if ans and self.executor.execute(q, ans):
                     repaired += 1
+                    if on_repaired is not None:
+                        on_repaired(q)
             except Exception as exc:
                 print(f"    修正题目 {q.number} 失败: {str(exc)[:60]}")
         return repaired
@@ -11737,6 +12075,8 @@ class AISolver:
 
         if self._should_stop():
             return False
+        if not getattr(self, '_redo_current_attempt', False):
+            self._retry_hint = ''
         tab_key = f"{tab_name}|{l1_idx}|{l2_idx}"
         video_handler = getattr(self, 'video_handler', None)
         if video_handler is not None:
@@ -12312,6 +12652,9 @@ class AISolver:
         if not api_prepared:
             self._answer_api_reset_tab()
 
+        if not self._prepare_selected_low_score_redo(tab_name):
+            return False
+
         page_num = 1
         total_answered = 0
         total_record_skipped = 0
@@ -12344,10 +12687,15 @@ class AISolver:
                     if self._should_stop():
                         return False
             questions, directions = self.parser.parse_all()
+            location = f"第{page_num}页"
             if self.parser.incomplete:
+                self._track_questions(questions, location, coverage="本页有题目未能识别，列表不完整。")
                 print("    本页有交互题未能解析，停止当前任务")
                 return False
             if self._should_stop():
+                return False
+            visible_passage = self._extract_passage()
+            if visible_passage and not self._wait_for_reading_passage(visible_passage):
                 return False
             self._harvest_vocabulary()
             self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
@@ -12357,10 +12705,34 @@ class AISolver:
             current_signature = self._generate_questions_signature(questions)
 
             if current_signature == last_questions_signature and page_num > 1:
+                self._track_question_coverage("未确认翻页，列表仅包含已读取的页面。")
                 print(f"    题目内容与上次相同，无法确认翻页完成")
                 return False
 
             last_questions_signature = current_signature
+            page_keys = dict(zip(map(id, questions), self._track_questions(questions, location)))
+            filled_keys = set()
+
+            def note(question, status, detail):
+                key = page_keys.get(id(question))
+                if key is not None:
+                    if status == 'filled':
+                        filled_keys.add(key)
+                    elif status != 'pending':
+                        filled_keys.discard(key)
+                    if status != 'pending' or key not in filled_keys:
+                        self._track_question(key, status, detail)
+
+            def update_submit_state(status, detail):
+                for key in filled_keys:
+                    self._track_question(key, status, detail)
+                if status == 'done':
+                    filled_keys.clear()
+
+            def refresh_page_keys():
+                page_keys.clear()
+                page_keys.update(zip(map(id, questions), self._track_questions(questions, location)))
+                filled_keys.intersection_update(page_keys.values())
 
             special_handled = False
             self_check_handled = False
@@ -12372,6 +12744,7 @@ class AISolver:
                         return False
                     if handler.can_handle(q):
                         if q.q_type == QuestionType.DISCUSSION_BOARD and not self._ai_available():
+                            note(q, 'pending', '未配置 AI，未处理讨论题。')
                             print("    讨论区发帖需要 AI 作答，但未配置 AI 接口，跳过该任务")
                             self._last_tab_outcome = 'skipped_no_ai'
                             return False
@@ -12380,8 +12753,10 @@ class AISolver:
                         print(f"     使用 {handler.__class__.__name__} 处理")
                         handled = handler.handle(q)
                         if not handled or self._should_stop():
+                            note(q, 'unknown', '未确认这项内容处理完成。')
                             return False
                         if q.q_type == QuestionType.AUDIO:
+                            note(q, 'done', '音频播放完成（不需要答题提交）。')
                             special_handled = True
                             break
                         if self._should_stop():
@@ -12389,11 +12764,14 @@ class AISolver:
                         special_handled = True
                         if q.q_type == QuestionType.SELF_CHECK:
                             self_check_handled = True
+                            note(q, 'filled', '已执行勾选，等待提交确认。')
                         if q.q_type in [QuestionType.VOCABULARY_FLASHCARD, QuestionType.VIDEO]:
+                            note(q, 'done', '学习内容处理完成（不需要答题提交）。')
                             print(f"    特殊内容处理完成")
                             self.processed_hashes.add(content_hash)
                             return True
                         if q.q_type == QuestionType.DISCUSSION_BOARD:
+                            note(q, 'done', '已确认讨论发布。')
                             print(f"    讨论区已处理")
                             self.processed_hashes.add(content_hash)
                             return True
@@ -12416,6 +12794,8 @@ class AISolver:
             if skipped_records:
                 total_record_skipped += len(skipped_records)
                 print(f"    本页 {len(skipped_records)} 道跟读/录音题，已按配置（{skip_mode}）自动跳过")
+                for question in skipped_records:
+                    note(question, 'pending', '按设置跳过录音。')
                 normal_questions = [q for q in normal_questions if q not in skipped_records]
 
             total_questions = len(normal_questions)
@@ -12434,7 +12814,10 @@ class AISolver:
                     if switched:
                         questions, directions = self.parser.parse_all()
                         if self.parser.incomplete or self._should_stop():
+                            if self.parser.incomplete:
+                                self._track_question_coverage("重新读取时有题目未能识别，列表不完整。")
                             return False
+                        refresh_page_keys()
                         normal_questions = [q for q in questions if q.q_type not in [
                             QuestionType.VOCABULARY_FLASHCARD,
                             QuestionType.VIDEO,
@@ -12456,19 +12839,28 @@ class AISolver:
                         return False
                     needs_tts = q.needs_speech_script or q.q_type == QuestionType.ORAL_ALOUD
                     if needs_tts and not self._tts().enabled:
+                        note(q, 'pending', '录音题缺少原声，且语音合成已关闭。')
                         print("    录音题没有原声，TTS 已关闭，跳过该题")
                         continue
                     script = ""
                     if q.q_type == QuestionType.RECORD and q.needs_speech_script:
                         if not self._ai_available():
+                            note(q, 'pending', '未配置 AI，未生成口语稿。')
                             print("    主观口语题需要 AI 写稿，但未配置 AI 接口，跳过该任务")
                             self._last_tab_outcome = 'skipped_no_ai'
                             return False
                         script = self._speaking_script_for(q, directions)
                         if not script:
+                            note(q, 'pending', '没有获得口语稿。')
                             continue
                     if self.executor.execute(q, script):
                         record_answered += 1
+                        if q.is_self_submitting_record:
+                            note(q, 'done', '已确认录音上传或评分。')
+                        else:
+                            note(q, 'filled', '已录制，等待提交确认。')
+                    else:
+                        note(q, 'unknown', '未确认录音完成。')
                 print(f"    录音题完成 {record_answered}/{len(active_records)}")
                 if record_answered < len(active_records):
                     print("    录音题未完成，停止当前页")
@@ -12484,25 +12876,24 @@ class AISolver:
                 print(f"    共 {total_questions} 道题目需要回答")
                 success_count = record_answered
 
-                # 官方答案接口命中时跳过 AI，并接入目标正确率控分（以官方答案为基准）
+                # 官方答案接口命中时跳过 AI。
                 official_answers = None
                 api_provider = getattr(self, 'answer_api', None)
                 if api_provider is not None and getattr(api_provider, 'enabled', False) \
                         and not getattr(api_provider, 'abandoned', False):
                     official_answers = self._answer_api_page_answers(normal_questions)
                 if official_answers is not None:
-                    adjusted_official, _ = self._accuracy_controller().apply_to_items(
-                        list(zip(normal_questions, official_answers)),
-                        enforce_submit_floor=False,
-                    )
                     filled_official = 0
                     self.executor._exact_official_mode = True
                     try:
-                        for question, answer in zip(normal_questions, adjusted_official):
+                        for question, answer in zip(normal_questions, official_answers):
                             if self._should_stop():
                                 return False
                             if answer and self.executor.execute(question, answer):
                                 filled_official += 1
+                                note(question, 'filled', '已填写，等待提交确认。')
+                            elif answer:
+                                note(question, 'unknown', '未确认写入成功。')
                     finally:
                         self.executor._exact_official_mode = False
                     if filled_official == len(normal_questions):
@@ -12517,7 +12908,9 @@ class AISolver:
                 # 仅在未命中官方答案、确实要走 AI 流程时，才补抓隔壁原文 / 词汇表 / 音视频转写
                 if normal_questions:
                     if not self._ai_available():
-                        print("    本页未能通过官方答案完成且未配置 AI 接口，跳过该任务")
+                        for question in normal_questions:
+                            note(question, 'pending', '未配置 AI，未继续作答。')
+                        print("    本页需要 AI 作答，但未配置 AI 接口，跳过该任务")
                         self._last_tab_outcome = 'skipped_no_ai'
                         return False
                     dom_refreshed = False
@@ -12534,10 +12927,12 @@ class AISolver:
                     if dom_refreshed:
                         questions, directions = self.parser.parse_all()
                         if self.parser.incomplete:
+                            self._track_question_coverage("重新读取时有题目未能识别，列表不完整。")
                             print("    本页有交互题未能解析，停止当前任务")
                             return False
                         if self._should_stop():
                             return False
+                        refresh_page_keys()
                         normal_questions = [q for q in questions if q.q_type not in [
                             QuestionType.VOCABULARY_FLASHCARD,
                             QuestionType.VIDEO,
@@ -12573,8 +12968,12 @@ class AISolver:
                 for q in large_fills:
                     if self._should_stop():
                         return False
-                    if self._answer_chunked_fill(q, directions):
+                    def track_blank_progress(filled, total, question=q):
+                        note(question, 'filled' if filled == total else 'partial', f'已校验 {filled}/{total} 空。')
+
+                    if self._answer_chunked_fill(q, directions, on_progress=track_blank_progress):
                         success_count += 1
+                        note(q, 'filled', '所有空已填写，等待提交确认。')
                 normal_questions = [q for q in normal_questions if q not in large_fills]
 
                 ai_response = None
@@ -12593,13 +12992,14 @@ class AISolver:
                 if not ai_response:
                     prompt = self.prompt_builder.build(normal_questions, directions) if normal_questions else ""
                     if prompt and self._retry_hint:
-                        prompt += "\n\n【平台答案解析】\n" + self._retry_hint[:2000]
+                        prompt = AISolver._with_retry_answers(self, prompt)
                     if self._should_stop():
                         return False
                     shot = self._question_screenshot(normal_questions)
                     ai_response = self.ai_client.ask(
                         prompt, stop_requested=self.stop_requested, screenshot=shot,
-                        require_image=self._requires_image_context(normal_questions)
+                        require_image=self._requires_image_context(normal_questions),
+                        **({'remember': False} if self._retry_hint else {})
                     ) if normal_questions else None
                 if self._should_stop():
                     return False
@@ -12630,24 +13030,25 @@ class AISolver:
                                 ans = ' '.join(corrected)
                         prepared_items.append((q, ans or ""))
 
-                    adjusted_answers, _ = self._accuracy_controller().apply_to_items(
-                        prepared_items, enforce_submit_floor=False
-                    )
-
-                    for (q, _), ans in zip(prepared_items, adjusted_answers):
+                    for q, ans in prepared_items:
                         if self._should_stop():
                             return False
                         if ans:
                             if self.executor.execute(q, ans):
                                 success_count += 1
+                                note(q, 'filled', '已填写，等待提交确认。')
                             else:
+                                note(q, 'unknown', '未确认写入成功。')
                                 failed_questions.append(q)
                         else:
+                            note(q, 'pending', '未获取到这道题的答案。')
                             print(f"    题目 {q.number} 无答案")
                             failed_questions.append(q)
 
                     if failed_questions:
-                        repaired = self._repair_questions(failed_questions, directions)
+                        repaired = self._repair_questions(failed_questions, directions, on_repaired=(
+                            lambda question: note(question, 'filled', '重试填写成功，等待提交确认。')
+                        ))
                         success_count += repaired
                         print(f"    二次修正成功 {repaired}/{len(failed_questions)} 题")
 
@@ -12657,6 +13058,8 @@ class AISolver:
                         print("    本页未完整填写，停止当前任务，请检查答案和选项状态")
                         return False
                 elif normal_questions:
+                    for question in normal_questions:
+                        note(question, 'pending', 'AI 未返回答案。')
                     print("    AI 未返回答案，停止当前任务")
                     return False
                 else:
@@ -12672,11 +13075,15 @@ class AISolver:
                 _dismiss_known_info_overlays(self.driver)
                 _install_submit_network_hook(self.driver)
                 if not self.executor.submit() or not self._wait_for_submit_complete():
+                    update_submit_state('filled', '已填写，未确认提交。')
                     return False
+                update_submit_state('done', '已确认本页提交。')
                 if self._should_stop():
                     return False
             next_btn = self._find_next_question_button()
             if next_btn:
+                self._track_question_coverage("只显示已读取的页面；翻页不代表已确认提交。")
+                update_submit_state('filled', '已填写；翻页前未确认本页提交。')
                 print(f"    点击下一题...")
                 pre_click_signature = current_signature
 
@@ -12706,14 +13113,17 @@ class AISolver:
                 _install_submit_network_hook(self.driver)
             if total_questions and self.executor.submit():
                 if not self._wait_for_submit_complete():
+                    update_submit_state('filled', '已填写，未确认提交。')
                     self._last_tab_outcome = 'error'
                     return False
+                update_submit_state('done', '已确认本页提交。')
                 if self._should_stop():
                     return False
                 print(f"    已自动提交")
             elif total_questions and all_self_submitting:
                 print(f"    本页录音已逐条上传/评分，无需点击页面提交按钮")
             elif total_questions:
+                update_submit_state('filled', '已填写，未找到可用的提交按钮。')
                 print(f"    没找到可点击的提交按钮，请手动提交")
                 self._last_tab_outcome = 'error'
                 return False
@@ -12735,6 +13145,10 @@ class AISolver:
                 self._last_tab_outcome = 'error'
                 return False
             print(f"    没有更多题目了")
+            self._track_question_coverage(
+                "已读取到最后一页；之前页面的提交状态以各题记录为准。" if page_num > 1
+                else "明细显示本次在页面中识别到的题目。"
+            )
             break
         print(f"    总共回答 {total_answered} 题")
         self._answer_api_report()
@@ -12753,6 +13167,8 @@ class AISolver:
 
     def _process_publish_content(self, task_name: str = '') -> bool:
         print("    检测到新版 ipublish 播放器（course-v3），启用专用适配流程")
+        self._publish_media_durations = {}
+        self._publish_redo_group_key = None
         self.publish_executor.dismiss_rules_popup()
         if not self._publish_prepare_scope(task_name):
             return False
@@ -12778,6 +13194,45 @@ class AISolver:
         quiz_result = self._publish_process_quiz()
         if quiz_result is not None:
             return quiz_result
+        if getattr(self, '_redo_current_attempt', False) is True:
+            with PublishFrameContext(self.driver) as context:
+                if not context.entered:
+                    return False
+                scoped_groups = self._publish_scoped_groups(self.publish_parser.collect_groups())
+                submitted = [state['element'] for state in scoped_groups
+                             if state['kind'] != 'skip' and self.publish_parser.group_submitted(state['element'])]
+                if len(submitted) > 1:
+                    print('    当前任务含多个已提交题组，无法安全确定重做范围')
+                    self._last_tab_outcome = 'redo_unavailable'
+                    return False
+                if submitted:
+                    target = submitted[0]
+                    target_key = self.publish_parser.group_key(target)
+                    if not self._prepare_completed_task_redo(roots=[target]):
+                        self._last_tab_outcome = 'redo_unavailable'
+                        return False
+
+                    def reopened_group(_driver):
+                        if self._should_stop():
+                            return True
+                        group = self._publish_find_group_by_key(target_key)
+                        return (group is not None and not self.publish_parser.group_submitted(group)
+                                and self.publish_parser.submit_button(group) is not None)
+
+                    try:
+                        WebDriverWait(self.driver, 10, ignored_exceptions=(StaleElementReferenceException,)).until(
+                            reopened_group)
+                    except TimeoutException:
+                        self._last_tab_outcome = 'redo_unavailable'
+                        return False
+                    if self._should_stop():
+                        return False
+                    self._publish_redo_group_key = target_key
+                elif not any(state['kind'] != 'skip'
+                             and self.publish_parser.submit_button(state['element']) is not None
+                             for state in scoped_groups):
+                    self._last_tab_outcome = 'redo_unavailable'
+                    return False
         videos = self._publish_play_task_media()
         if videos is None:
             return False
@@ -12872,44 +13327,59 @@ class AISolver:
                 count += 1
             return count
 
+    PUBLISH_MEDIA_SELECTOR = '[data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]'
+
     def _publish_play_task_media(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
-            wrappers = self.driver.find_elements(By.CSS_SELECTOR,
-                '[data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]')
+            wrappers = self.driver.find_elements(By.CSS_SELECTOR, self.PUBLISH_MEDIA_SELECTOR)
             scoped = self._publish_scoped_groups([{'element': wrapper} for wrapper in wrappers])
             played = 0
-            for state in scoped:
+            for media_index, state in enumerate(scoped, 1):
                 wrapper = state['element']
                 if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', wrapper):
                     group = self.driver.execute_script('return arguments[0].closest("[data-ipublish-question-group-type]")', wrapper)
                     if not self.publish_parser.group_submitted(group):
                         continue
                 video = None
+                media_label = f'媒体 {media_index}/{len(scoped)}'
                 try:
                     self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', wrapper)
-                    tag = 'audio' if wrapper.get_attribute('data-lexical-node-type') == 'insert-audio' else 'video'
+                    media_type = wrapper.get_attribute('data-lexical-node-type') or ''
+                    tag = 'audio' if media_type == 'insert-audio' else 'video'
+                    media_label += f' ({"音频" if tag == "audio" else "视频"})'
                     video = WebDriverWait(self.driver, 15).until(
                         lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
                     self.driver.execute_script('arguments[0].muted=true; arguments[0].playbackRate=2; arguments[0].play();', video)
                     duration = WebDriverWait(self.driver, 15).until(
                         lambda d: d.execute_script('return Number.isFinite(arguments[0].duration) && arguments[0].duration || 0', video))
-                    print(f'    播放当前任务音视频（{int(duration)} 秒）')
+                    self._publish_media_durations[wrapper.id] = duration
+                    media_src = video.get_property('currentSrc') or video.get_attribute('src') or ''
+                    source_id = hashlib.sha256(media_src.split('#')[0].encode('utf-8')).hexdigest()[:10] \
+                        if media_src else '无媒体地址'
+                    media_label += f'，来源标识 {source_id}'
+                    print(f'    播放当前任务{media_label}（时长 {float(duration):.3f} 秒）')
                     deadline = time.monotonic() + duration + 60
                     while not self._should_stop() and time.monotonic() < deadline:
                         progress = self.driver.execute_script(
                             'return {ended:arguments[0].ended, error:!!arguments[0].error}', video)
                         if progress['ended']:
+                            print(f'    {media_label}播放完成')
                             break
-                        if progress['error'] or self.stop_requested.wait(0.5):
+                        if progress['error']:
+                            print(f'    {media_label}播放失败，播放器报告错误')
+                            return None
+                        if self.stop_requested.wait(0.5):
+                            print(f'    {media_label}播放已停止')
                             return None
                     else:
-                        print('    视频未播放完成')
+                        reason = '任务已停止' if self._should_stop() else '等待播放完成超时'
+                        print(f'    {media_label}未播放完成（{reason}）')
                         return None
                     played += 1
                 except Exception as exc:
-                    print(f'    视频播放失败: {str(exc)[:100]}')
+                    print(f'    {media_label}播放失败: {str(exc)[:100]}')
                     return None
                 finally:
                     try:
@@ -12967,6 +13437,34 @@ class AISolver:
                         continue
         return False
 
+    def _publish_wait_quiz_progress(self, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        last_progress = None
+        while not self._should_stop():
+            try:
+                text = self.driver.find_element(By.TAG_NAME, 'body').text
+            except (NoSuchElementException, StaleElementReferenceException):
+                text = ''
+            progress = re.search(r'答题卡共计\s*(\d+)\s*题\s*(\d+)\s*/\s*(\d+)', text)
+            if progress:
+                total, answered, progress_total = map(int, progress.groups())
+                last_progress = (total, answered, progress_total)
+                if 0 < total == answered == progress_total and not self._should_stop():
+                    print(f'    答题卡确认已答 {answered}/{progress_total}')
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self.stop_requested.wait(min(0.25, remaining)):
+                break
+
+        reason = '已停止检查' if self._should_stop() else '等待答题卡更新超时'
+        if last_progress is None:
+            detail = '未能识别已答题数和总题数'
+        else:
+            total, answered, progress_total = last_progress
+            detail = f'最后识别到已答 {answered}/{progress_total}，答题卡共计 {total} 题'
+        print(f'    无法确认测试全部答完，不提交（{reason}；{detail}）')
+        return False
+
     def _publish_process_quiz(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
@@ -12994,11 +13492,41 @@ class AISolver:
                 frame = WebDriverWait(self.driver, 15).until(EC.presence_of_element_located(
                     (By.CSS_SELECTOR, 'iframe[src*="/learner/testing/"]')))
                 self.driver.switch_to.frame(frame)
-                WebDriverWait(self.driver, 20).until(lambda d: d.find_elements(By.CSS_SELECTOR, '[data-ipublish-question-group-type]'))
-                text = self.driver.find_element(By.TAG_NAME, 'body').text
-                if '最终得分' in text or '再次作答' in text:
-                    print('    单元测试已有成绩，保留现有结果')
-                    return True
+                def is_quiz_result(text):
+                    return '最终得分' in text or '再次作答' in text
+
+                def quiz_ready(driver):
+                    text = driver.find_element(By.TAG_NAME, 'body').text
+                    if is_quiz_result(text):
+                        return text
+                    return bool(driver.find_elements(By.CSS_SELECTOR, PublishPlayer.GROUP_CSS))
+
+                ready = WebDriverWait(self.driver, 20).until(quiz_ready)
+                text = ready if isinstance(ready, str) else self.driver.find_element(By.TAG_NAME, 'body').text
+                if is_quiz_result(text):
+                    self._quiz_result_score = self._parse_quiz_result_score(text)
+                    if getattr(self, '_redo_current_attempt', False) is not True:
+                        print('    单元测试已有成绩，保留现有结果')
+                        self._track_question_coverage('平台已有测试成绩，但当前流程未读取历史答卷。')
+                        return True
+                    if not self._prepare_completed_task_redo():
+                        self._last_tab_outcome = 'redo_unavailable'
+                        return False
+                    self._quiz_result_score = None
+
+                    def editable_quiz(driver):
+                        if self._should_stop():
+                            return True
+                        return quiz_ready(driver) is True
+
+                    try:
+                        WebDriverWait(self.driver, 20, ignored_exceptions=(StaleElementReferenceException,)).until(
+                            editable_quiz)
+                    except TimeoutException:
+                        self._last_tab_outcome = 'redo_unavailable'
+                        return False
+                    if self._should_stop():
+                        return False
                 groups = self.publish_parser.collect_groups()
                 parsed = []
                 active_passages: List[str] = []
@@ -13019,8 +13547,10 @@ class AISolver:
                         continue
                     if kind not in self.QUIZ_SUPPORTED_KINDS:
                         print(f"    单元测试暂不支持题型: {state['type']}")
+                        self._track_question_coverage('测试中有不支持的题型，未列出全部题目。')
                         return False
                     questions = self.publish_parser.parse_group(state['element'], state['type'], 1)
+                    progress_keys = self._track_questions(questions, f'第 {len(parsed) + 1} 组')
                     nodes = self.publish_parser._question_nodes(state['element'])
                     mismatch_fill = any(
                         q.q_type == QuestionType.FILL_IN and q.blank_count and q.blank_count != len(q.inputs)
@@ -13031,45 +13561,35 @@ class AISolver:
                             or mismatch_fill
                             or self._publish_quiz_has_existing_answer(questions)):
                         print('    测试已有作答或题目解析失败，保留当前进度')
+                        for progress_key in progress_keys:
+                            self._track_question(progress_key, 'unknown', '有既有作答或解析不完整，未核对本题')
+                        self._track_question_coverage('测试未完成预读，后续题目可能未列出。')
                         return False
                     group_passages = [] if state['type'] == 'translation_group' else list(active_passages)
                     seen_question_since_passage = True
                     self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
-                    parsed.append((state, kind, questions, group_passages))
+                    parsed.append((state, kind, questions, group_passages, progress_keys))
                 if not parsed:
                     return False
-                for state, kind, questions, group_passages in parsed:
+                for state, kind, questions, group_passages, progress_keys in parsed:
                     self.ai_client.force_reset('单元测试题组')
                     for passage in group_passages:
                         self.ai_client.add_passage_if_new(passage)
-                    if not self._publish_prepare_media(state['element']):
-                        return False
                     direction = self.publish_parser.group_direction(state['element'])
-                    prompt = self._publish_build_group_prompt(
-                        questions, direction, group_type=state['type'], kind=kind
+                    prepared_items = self._publish_prepare_ai_items(
+                        state['element'], questions, direction, progress_keys,
+                        group_type=state['type'], kind=kind, use_task_media=False,
                     )
-                    response = self.ai_client.ask(
-                        prompt,
-                        stop_requested=self.stop_requested,
-                        screenshot=self._question_screenshot(questions),
-                        require_image=self._requires_image_context(questions),
-                    )
-                    if not response or self._should_stop():
-                        return False
-                    prepared_items = self._publish_prepare_answers(questions, response)
                     if prepared_items is None:
                         return False
-                    adjusted_answers, _ = self._accuracy_controller().apply_to_items(
-                        prepared_items, enforce_submit_floor=False
-                    )
-                    for (question, _), answer in zip(prepared_items, adjusted_answers):
-                        if not answer or not self.publish_executor.execute(question, answer):
+                    for (question, answer), progress_key in zip(prepared_items, progress_keys):
+                        if not answer:
+                            self._track_question(progress_key, 'pending', '本题没有可填写的答案')
+                        if not answer or not self._execute_publish_question(question, answer, progress_key):
                             print('    测试未完整填写，保留当前进度')
                             return False
-                text = self.driver.find_element(By.TAG_NAME, 'body').text
-                progress = re.search(r'答题卡共计\s*(\d+)\s*题\s*(\d+)\s*/\s*(\d+)', text)
-                if not progress or int(progress.group(1)) == 0 or len(set(progress.groups())) != 1:
-                    print('    无法确认测试全部答完，不提交')
+                if not self._publish_wait_quiz_progress() or self._should_stop():
+                    self._track_question_coverage('未确认答题卡全部答完，测试未提交。')
                     return False
                 submit = self.driver.find_elements(By.XPATH, "//span[normalize-space(.)='提交']")
                 if not submit or not WebDriverHelper.safe_click(self.driver, submit[-1]):
@@ -13080,10 +13600,20 @@ class AISolver:
                 if not WebDriverHelper.safe_click(self.driver, confirm):
                     return False
                 self.driver.switch_to.frame(frame)
-                WebDriverWait(self.driver, 30).until(lambda d: '最终得分' in d.find_element(By.TAG_NAME, 'body').text)
+                def result_text(driver):
+                    text = driver.find_element(By.TAG_NAME, 'body').text
+                    return text if '最终得分' in text else ''
+
+                text = WebDriverWait(self.driver, 30).until(result_text)
+                self._quiz_result_score = self._parse_quiz_result_score(text)
+                for _, _, _, _, progress_keys in parsed:
+                    for progress_key in progress_keys:
+                        self._track_question(progress_key, 'done', '测试提交已确认')
                 print('    单元测试已提交并生成成绩')
                 return True
             except Exception as exc:
+                if AISolver._is_fatal_driver_error(exc) or AISolver._is_window_closed_error(exc):
+                    raise
                 print(f'    单元测试处理失败: {str(exc)[:100]}')
                 return False
 
@@ -13185,39 +13715,46 @@ class AISolver:
 
             pending = None
             answer_index = -1
+            group_number = 0
             for state in scoped_groups:
                 if state['kind'] in self.ANSWER_API_ITEM_KINDS:
                     answer_index += 1
                 if state['kind'] == 'skip':
                     continue
+                group_number += 1
+                location = f'第 {group_number} 组'
                 if parser.group_submitted(state['element']):
+                    self._track_previously_submitted_group(parser, state, location)
                     continue
                 key = parser.group_key(state['element'])
                 if key in self._publish_processed_groups:
                     continue
                 if state['kind'] == 'upload':
                     print(f"    需要手动上传附件的题目组: {state['type']}")
+                    self._track_question_coverage(f'{location}需要手动上传，未读取题目明细。')
                     self._publish_processed_groups.add(key)
                     return 'skipped'
                 if state['kind'] == 'ai_oral':
                     print('    AI 口语对话需要在平台内完成')
+                    self._track_question_coverage(f'{location}需要在平台内完成口语对话，未读取题目明细。')
                     self._publish_processed_groups.add(key)
                     return 'skipped'
                 if state['kind'] == 'record':
                     fast_skip = should_skip_publish_group_fast(state['type'], self._skip_record_mode())
                     if fast_skip is True:
                         print(f"    已按配置（{self._skip_record_mode()}）跳过跟读/录音题目组: {state['type']}")
+                        self._track_question_coverage(f'{location}录音题按配置跳过，未读取题目明细。')
                         self._publish_processed_groups.add(key)
                         return 'skipped_record'
-                pending = (state, key, answer_index)
+                pending = (state, key, answer_index, location)
                 break
 
             if pending is None:
                 return 'done'
 
-            state, key, answer_index = pending
+            state, key, answer_index, location = pending
             outcome = self._publish_answer_group(state['element'], state['type'], key,
-                                                 answer_index=answer_index)
+                                                 answer_index=answer_index, location=location)
             if outcome == 'submitted':
                 return 'answered'
             if outcome == 'rejected':
@@ -13230,14 +13767,35 @@ class AISolver:
                 return 'skipped'
             return 'error'
 
+    def _track_previously_submitted_group(self, parser, state, location):
+        progress = getattr(self, '_question_progress', None)
+        if progress is None or location in progress.submitted_locations:
+            return
+        unsupported_count = len(parser.unsupported)
+        try:
+            questions = parser.parse_group(state['element'], state['type'], 1)
+            nodes = parser._question_nodes(state['element'])
+            for progress_key in self._track_questions(questions, location):
+                self._track_question(progress_key, 'done', '平台已有提交记录')
+            if not questions or (nodes and len(nodes) != len(questions)):
+                self._track_question_coverage(f'{location}已提交，但未能读取全部题目明细。')
+        except Exception as exc:
+            if self._is_fatal_driver_error(exc) or self._is_window_closed_error(exc):
+                raise
+            self._track_question_coverage(f'{location}已提交，但未能读取题目明细。')
+        finally:
+            del parser.unsupported[unsupported_count:]
+        progress.submitted_locations.add(location)
+
     def _publish_answer_group(self, group, group_type: str, key: str,
-                              answer_index: Optional[int] = None):
+                              answer_index: Optional[int] = None, location: str = '第 1 组'):
         parser = self.publish_parser
         if not self._publish_group_in_scope(group):
             print("    题目组不在当前勾选任务内，不作答")
             return False
         if not self.publish_executor.reveal_group(group, self.stop_requested):
             print("    未能展开题目所在的折叠面板，停止当前任务")
+            self._track_question_coverage(f'{location}未展开，未能读取题目。')
             return False
         try:
             self.driver.execute_script(
@@ -13248,30 +13806,35 @@ class AISolver:
 
         if not self._publish_wait_group_rendered(group):
             print("    题目组滚动后仍未渲染，跳过该组（下次再处理）")
+            self._track_question_coverage(f'{location}未加载，未能读取题目。')
             self._publish_processed_groups.add(key)
             return 'skipped'
 
         direction = parser.group_direction(group)
         unsupported_before = len(parser.unsupported)
         questions = parser.parse_group(group, group_type, 1)
+        progress_keys = self._track_questions(questions, location)
         if len(parser.unsupported) > unsupported_before:
             print(f"    暂不支持自动作答的题型: {parser.unsupported[-1]}")
 
         print(f"\n    题目组 {group_type}：{len(questions)} 道题")
         if not questions:
             print("    该题目组没有可解析的题目，跳过")
+            self._track_question_coverage(f'{location}未识别出可列出的题目。')
             self._publish_processed_groups.add(key)
             return 'skipped'
         self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
         nodes = parser._question_nodes(group)
         if nodes and len(questions) != len(nodes):
             print("    本组有小题未能解析，不提交，请检查页面结构")
+            self._track_question_coverage(f'{location}有部分小题未能识别。')
             return False
 
         skip_mode = self._skip_record_mode()
         if questions and all(should_skip_record_question(question, skip_mode)
                              for question in questions):
             print(f"    题目组 {group_type} 为跟读/录音题，已按配置（{skip_mode}）跳过")
+            self._track_pending_questions(progress_keys, '按设置跳过跟读或录音')
             self._publish_processed_groups.add(key)
             return 'skipped_record'
 
@@ -13279,11 +13842,12 @@ class AISolver:
         if all(question.q_type == QuestionType.RECORD for question in questions):
             if any(question.needs_speech_script for question in questions) and not self._ai_available():
                 print(f"    题目组 {group_type} 含主观口语题但未配置 AI 接口，跳过该组")
+                self._track_pending_questions(progress_keys, '未配置 AI 接口，未填写')
                 self._publish_processed_groups.add(key)
                 return 'skipped_no_ai'
             if not self._publish_prepare_media(group):
                 return False
-            for question in questions:
+            for question, progress_key in zip(questions, progress_keys):
                 if self._should_stop() or not self._publish_group_in_scope(group):
                     return False
                 if not self._publish_select_record_question(group, question):
@@ -13291,6 +13855,7 @@ class AISolver:
                     return False
                 if self.publish_executor.publish_record_uploaded(question):
                     print("    本题已有上传录音，保留现有结果")
+                    self._track_question(progress_key, 'filled', '平台已有录音，尚未确认整组提交')
                     filled += 1
                     continue
                 answer = ''
@@ -13307,7 +13872,7 @@ class AISolver:
                     if not answer or self._should_stop():
                         print("    AI 未返回口语稿")
                         return False
-                if self.publish_executor.execute(question, answer):
+                if self._execute_publish_question(question, answer, progress_key):
                     filled += 1
         else:
             official_answers = None
@@ -13318,52 +13883,36 @@ class AISolver:
             if official_answers is not None:
                 if not self._publish_prepare_media(group, skip_transcription=True):
                     return False
-                adjusted_official, _ = self._accuracy_controller().apply_to_items(
-                    list(zip(questions, official_answers)),
-                    enforce_submit_floor=True,
-                )
-                print(f"    本组 {len(adjusted_official)} 题已使用官方答案填写，跳过 AI")
+                print(f"    本组 {len(official_answers)} 题已使用官方答案填写，跳过 AI")
                 self.publish_executor._exact_official_mode = True
                 try:
-                    for question, answer in zip(questions, adjusted_official):
+                    for question, answer, progress_key in zip(questions, official_answers, progress_keys):
                         if self._should_stop() or not self._publish_group_in_scope(group):
                             return False
-                        if answer and self.publish_executor.execute(question, answer):
+                        if not answer:
+                            self._track_question(progress_key, 'pending', '本题没有可填写的答案')
+                        if answer and self._execute_publish_question(question, answer, progress_key):
                             filled += 1
                 finally:
                     self.publish_executor._exact_official_mode = False
             else:
                 if not self._ai_available():
-                    print(f"    题目组 {group_type} 未能通过官方答案完成且未配置 AI 接口，跳过该组")
+                    print(f"    题目组 {group_type} 需要 AI 作答，但未配置 AI 接口，跳过该组")
+                    self._track_pending_questions(progress_keys, '未配置 AI 接口，未填写')
                     self._publish_processed_groups.add(key)
                     return 'skipped_no_ai'
-                if not self._publish_prepare_media(group, skip_transcription=False):
-                    return False
-                prompt = self._publish_build_group_prompt(
-                    questions, direction, group_type=group_type
-                )
-                ai_response = self.ai_client.ask(
-                    prompt, stop_requested=self.stop_requested,
-                    screenshot=self._question_screenshot(questions),
-                    require_image=self._requires_image_context(questions))
-                if self._should_stop():
-                    return False
-                if not ai_response:
-                    print("    AI 未返回答案")
-                    return False
-                prepared_items = self._publish_prepare_answers(
-                    questions, ai_response, group=group
+                prepared_items = self._publish_prepare_ai_items(
+                    group, questions, direction, progress_keys, group_type=group_type,
                 )
                 if prepared_items is None:
                     return False
 
-                adjusted_answers, _ = self._accuracy_controller().apply_to_items(
-                    prepared_items, enforce_submit_floor=True
-                )
-                for (question, _), answer in zip(prepared_items, adjusted_answers):
+                for (question, answer), progress_key in zip(prepared_items, progress_keys):
                     if self._should_stop() or not self._publish_group_in_scope(group):
                         return False
-                    if answer and self.publish_executor.execute(question, answer):
+                    if not answer:
+                        self._track_question(progress_key, 'pending', '本题没有可填写的答案')
+                    if answer and self._execute_publish_question(question, answer, progress_key):
                         filled += 1
         print(f"    本组填写 {filled}/{len(questions)} 题")
 
@@ -13411,6 +13960,8 @@ class AISolver:
                 rejection = getattr(self.publish_executor, 'last_rejection', '')
                 if rejection:
                     print(f"    平台拒绝提交（{rejection}），该组保持未提交状态并继续后面题目")
+                    for progress_key in progress_keys:
+                        self._track_question(progress_key, 'filled', '已填写，但平台拒绝提交')
                     self._publish_processed_groups.add(key)
                     return 'rejected'
                 if self._publish_submitted_count() > submitted_before:
@@ -13422,9 +13973,16 @@ class AISolver:
                     print("    重新进入播放器后确认已批改")
             if not submitted_ok:
                 print("    提交失败或未进入已批改状态")
+                for progress_key in progress_keys:
+                    self._track_question(progress_key, 'filled', '已填写，但未确认平台收到提交')
                 return False
 
         self._publish_processed_groups.add(key)
+        progress = getattr(self, '_question_progress', None)
+        if progress is not None:
+            progress.submitted_locations.add(location)
+        for progress_key in progress_keys:
+            self._track_question(progress_key, 'done', '题目组提交已确认')
         print("    本组已提交")
         return 'submitted'
 
@@ -13513,12 +14071,194 @@ class AISolver:
                 return False
         return False
 
+    PUBLISH_CAPTIONS_SCRIPT = r"""
+            const [media, done] = arguments;
+            const tracks = [...(media.textTracks || [])].filter(track =>
+                ['subtitles', 'captions'].includes(track.kind) && (!track.language || /^en(?:[-_]|$)/i.test(track.language)))
+                .sort((left, right) => Number(!!right.language) - Number(!!left.language));
+            if (!tracks.length) return done('');
+            const modes = tracks.map(track => track.mode);
+            tracks.forEach(track => { if (track.mode === 'disabled') track.mode = 'hidden'; });
+            const deadline = Date.now() + 2000;
+            const finish = text => {
+                tracks.forEach((track, index) => { track.mode = modes[index]; });
+                done(text);
+            };
+            const read = () => {
+                const track = tracks.find(item => item.cues && item.cues.length);
+                if (track) {
+                    const texts = [...track.cues].map(cue => cue.text?.replace(/<[^>]*>/g, '').trim()).filter(Boolean);
+                    return finish(texts.filter((text, index) => index === 0 || texts[index - 1] !== text).join('\n'));
+                }
+                if (Date.now() >= deadline) return finish('');
+                setTimeout(read, 100);
+            };
+            read();
+    """
+
+    def _publish_media_transcript(self, wrapper, media, is_video) -> str:
+        try:
+            captions = self.driver.execute_async_script(self.PUBLISH_CAPTIONS_SCRIPT, media)
+        except (JavascriptException, TimeoutException) as exc:
+            if self._is_fatal_driver_error(exc) or self._is_driver_timeout_error(exc):
+                raise
+            captions = ''
+        if isinstance(captions, str) and captions.strip():
+            print(f"    读取当前音视频字幕（{len(captions)} 字符）")
+            return captions.strip()
+        if self._should_stop():
+            return ''
+        current_src = media.get_property('currentSrc') or media.get_attribute('src')
+        wrapper_src = wrapper.get_attribute('data-video-url') if is_video else None
+        url = next((src for src in (wrapper_src, current_src)
+                    if isinstance(src, str) and urlsplit(src).scheme in ('http', 'https')), '')
+        if not url:
+            return ''
+        transcript = self.video_handler.transcriber.transcribe(url.split('#')[0], language='en')
+        return (transcript or '').strip()
+
+    def _publish_task_fill_media(self, group):
+        scope = getattr(self, '_publish_scope', None)
+        if scope is None or scope.block_only or not scope.start_anchor:
+            return [], False
+        states = self._publish_scoped_groups([
+            {'element': wrapper} for wrapper in self.driver.find_elements(By.CSS_SELECTOR, self.PUBLISH_MEDIA_SELECTOR)
+        ])
+        candidates = [state['element'] for state in states if self.driver.execute_script("""
+            const [wrapper, group] = arguments;
+            return !wrapper.closest('[data-ipublish-question-group-type]') &&
+                !!(wrapper.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING);
+        """, state['element'], group)]
+        durations = getattr(self, '_publish_media_durations', {})
+        substantive = [wrapper for wrapper in candidates if durations.get(wrapper.id, 3) > 2]
+        return substantive, bool(candidates)
+
+    def _publish_fill_source(self, group, direction, use_task_media):
+        wrappers = list(group.find_elements(By.CSS_SELECTOR, self.PUBLISH_MEDIA_SELECTOR))
+        inline = bool(wrappers)
+        if not inline:
+            scope = getattr(self, '_publish_scope', None) if use_task_media else None
+            wrappers, found = self._publish_task_fill_media(group) if use_task_media else ([], False)
+            task_title = scope.title if scope else ''
+            media_required = requires_media(direction) or re.search(r'\b(?:viewing|listening)\b', task_title, re.I)
+            if not media_required and not found:
+                return '', ''
+            if len(wrappers) > 1:
+                return '', '同一任务内有多个候选媒体，无法确认本题组对应哪一个'
+            if not wrappers:
+                return '', '找不到可明确关联到本题组的音视频'
+        transcripts = []
+        for wrapper in wrappers:
+            is_video = wrapper.get_attribute('data-lexical-node-type') == 'insert-video'
+            media = wrapper.find_elements(By.TAG_NAME, 'video' if is_video else 'audio')
+            if not media or (inline and not self.publish_executor.play_material(media[0])):
+                return '', '未能读取本题组音视频'
+            text = self._publish_media_transcript(wrapper, media[0], is_video)
+            if not text:
+                return '', '没有可用字幕，且音视频转写未成功'
+            transcripts.append(text)
+        return '\n\n'.join(transcripts), ''
+
+    def _publish_prepare_ai_items(self, group, questions, direction, progress_keys, *,
+                                  group_type, kind='', use_task_media=True):
+        transcript = ''
+        if questions and all(question.q_type == QuestionType.FILL_IN for question in questions):
+            directions = '\n'.join(filter(None, [direction, *(question.directions for question in questions)]))
+            transcript, reason = self._publish_fill_source(group, directions, use_task_media)
+            if reason:
+                self._publish_hold_for_review(progress_keys, reason)
+                return None
+        elif not self._publish_prepare_media(group):
+            return None
+        if self._should_stop():
+            return None
+        prompt = self._publish_build_group_prompt(questions, direction, group_type=group_type, kind=kind)
+        is_fill_group = bool(questions) and all(
+            question.q_type == QuestionType.FILL_IN for question in questions
+        )
+        if is_fill_group:
+            blanks = sum(question.answer_count or 1 for question in questions)
+            prompt += (
+                '\n【填空输出要求】请只按空号 1 到 ' + str(blanks) +
+                ' 依次输出答案，每空一行，格式为“1. 答案”。不要输出解释或省略空号。'
+                '如果题目中的导图、图片或提示没有显示，请只输出“缺少题目上下文：”并简要说明缺少什么。\n'
+            )
+        kwargs = {}
+        if transcript:
+            blanks = sum(question.answer_count or 1 for question in questions)
+            prompt = build_evidence_prompt(prompt, transcript, blanks)
+            kwargs['remember'] = False
+        retry_group_key = getattr(self, '_publish_redo_group_key', None)
+        if retry_group_key is None or self.publish_parser.group_key(group) == retry_group_key:
+            retry_prompt = AISolver._with_retry_answers(self, prompt)
+            if retry_prompt != prompt:
+                kwargs['remember'] = False
+                prompt = retry_prompt
+        response = self.ai_client.ask(
+            prompt, stop_requested=self.stop_requested, screenshot=self._question_screenshot(questions),
+            require_image=self._requires_image_context(questions), **kwargs,
+        )
+        if self._should_stop():
+            return None
+        if not response:
+            self._publish_hold_for_review(progress_keys, 'AI 未返回答案')
+            return None
+        if is_fill_group:
+            missing_context = re.search(
+                r'缺少题目上下文\s*[：:]|MISSING_CONTEXT\s*[：:]', response, re.I
+            )
+            if missing_context:
+                reason = response[missing_context.end():].strip() or '模型未能读取题目提示'
+                self._publish_hold_for_review(progress_keys, reason[:180])
+                return None
+            if not transcript:
+                numbered_answers = self._parse_numbered_fill_answers(response, blanks)
+                if numbered_answers is None:
+                    self._publish_hold_for_review(
+                        progress_keys, f'填空答案格式不完整或空号不匹配（需要 {blanks} 空）'
+                    )
+                    return None
+                response = '\n'.join(
+                    f'{number}. {answer}' for number, answer in enumerate(numbered_answers, 1)
+                )
+        if transcript:
+            response, reason = verify_evidence_response(response, transcript, blanks, directions)
+            if reason:
+                self._publish_hold_for_review(progress_keys, reason)
+                return None
+        scope_group = group if use_task_media else None
+        return self._publish_prepare_answers(questions, response, group=scope_group)
+
+    @staticmethod
+    def _parse_numbered_fill_answers(response: str, expected_count: int) -> Optional[List[str]]:
+        """Only accept a complete, ordered set of explicitly numbered blank answers."""
+        text = re.sub(r'^\s*```(?:text|markdown)?\s*|\s*```\s*$', '', response or '', flags=re.I)
+        marker = re.compile(
+            r'(?<!\S)(?:空\s*|Blank\s*)?(\d{1,2})\s*[.、:：)）](?!\d)', re.I
+        )
+        matches = list(marker.finditer(text))
+        if len(matches) != expected_count:
+            return None
+        if [int(match.group(1)) for match in matches] != list(range(1, expected_count + 1)):
+            return None
+        answers = []
+        for index, match in enumerate(matches):
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+            answer = re.sub(r'[\s,，;；]+$', '', text[match.end():end].strip())
+            if not answer:
+                return None
+            answers.append(answer)
+        return answers
+
+    def _publish_hold_for_review(self, progress_keys, reason):
+        detail = f'待人工确认：{reason}，未提交'
+        print(f'    {detail}')
+        self._track_pending_questions(progress_keys, detail)
+
     def _publish_prepare_media(self, group, *, skip_transcription: bool = False) -> bool:
         if self._should_stop():
             return False
-        wrappers = group.find_elements(
-            By.CSS_SELECTOR,
-            '[data-lexical-node-type="insert-audio"], [data-lexical-node-type="insert-video"]')
+        wrappers = group.find_elements(By.CSS_SELECTOR, self.PUBLISH_MEDIA_SELECTOR)
         for wrapper in wrappers:
             kind = wrapper.get_attribute('data-lexical-node-type') or ''
             is_video = kind == 'insert-video'
@@ -13531,12 +14271,7 @@ class AISolver:
                 return False
             if skip_transcription:
                 continue
-            url = (wrapper.get_attribute('data-video-url') if is_video
-                   else media[0].get_attribute('src')) or ''
-            if urlsplit(url).scheme not in ('http', 'https'):
-                print("    未找到可下载的音视频材料，不提交")
-                return False
-            transcript = self.video_handler.transcriber.transcribe(url.split('#')[0], language='en')
+            transcript = self._publish_media_transcript(wrapper, media[0], is_video)
             if not (transcript or '').strip() or self._should_stop():
                 print("    音视频转写失败，不提交")
                 return False
@@ -13828,7 +14563,6 @@ class AISolver:
         self._inline_learning_tried = False
         self._reading_ctx_tried = False
         self._pending_reading_context = None
-        self._accuracy_controller().reset()
 
         quick_tab_name = f"quick_current_page_{int(time.time())}"
         self.ai_client.force_reset(f"{chapter_name}_{quick_tab_name}")
@@ -14141,6 +14875,16 @@ class AISolver:
             QuestionType.LISTENING_CHOICE, QuestionType.VIDEO_CHOICE,
         }
         for question in questions:
+            visual_context = getattr(question, 'visual_context', None)
+            if visual_context is not None:
+                try:
+                    if visual_context.find_elements(
+                            By.CSS_SELECTOR,
+                            'img[src], img[data-src], canvas, svg, .react-flow__node, '
+                            '[class*="mind-map"], [class*="mindMap"], [class*="mind_map"]'):
+                        return True
+                except Exception:
+                    pass
             if question.q_type not in choice_types:
                 continue
             elements = [getattr(question, 'element', None)]
@@ -14161,9 +14905,13 @@ class AISolver:
             return None
         elements = []
         for question in questions:
-            element = getattr(question, 'element', None)
-            if element is not None:
-                elements.append(element)
+            visual_context = getattr(question, 'visual_context', None)
+            if visual_context is not None:
+                elements.append(visual_context)
+            else:
+                element = getattr(question, 'element', None)
+                if element is not None:
+                    elements.append(element)
             elements.extend(option.element for option in question.options
                             if getattr(option, 'element', None) is not None)
         elements = [element for element in elements if element is not None]
@@ -14607,12 +15355,13 @@ class UCampusBot:
         self._shutdown_event = threading.Event()
         self._background_threads = []
         self.driver = None
+        self.popup_watcher = None
+        self._browser_starting = False
+        self._browser_start_cancel = threading.Event()
+        self._browser_start_worker = None
 
         if not skip_check:
             self._ensure_environment()
-
-        self.driver = self._create_driver()
-        self.popup_watcher = PopupWatcher(self.driver)
 
     def _ensure_environment(self):
         checker = EnvironmentChecker(self.browser.key)
@@ -14622,12 +15371,21 @@ class UCampusBot:
                 choice = checker.show_fix_guide()
 
                 if choice == '1':
-                    checker.auto_install_browser()
+                    installed = checker.auto_install_browser()
+                    if getattr(sys, "frozen", False):
+                        message = (f"{self.browser.display_name} 安装程序已启动。安装完成后请重新打开 UnipusAI-Helper。"
+                                   if installed else f"请先安装 {self.browser.display_name}，再重新打开 UnipusAI-Helper。")
+                        checker.show_windows_fix_result(message, error=not installed)
                     sys.exit(0)
 
                 elif choice == '2':
                     if checker.auto_install_ffmpeg():
+                        if getattr(sys, "frozen", False):
+                            checker.show_windows_fix_result("FFmpeg 已安装。请重新打开 UnipusAI-Helper。")
                         sys.exit(0)
+                    if getattr(sys, "frozen", False):
+                        checker.show_windows_fix_result("FFmpeg 自动安装失败。请检查网络后重试，或从安装说明手动安装。", error=True)
+                        sys.exit(1)
 
                 elif choice == '3':
                     if checker.add_ffmpeg_to_path():
@@ -14640,12 +15398,24 @@ class UCampusBot:
                         checker._add_to_system_path(bin_dir)
                         print(f" FFmpeg 已添加到 PATH: {bin_dir}")
                         print("请重新运行程序")
-                        input("按回车键退出...")
+                        if getattr(sys, "frozen", False):
+                            checker.show_windows_fix_result("FFmpeg 已添加到 PATH。请重新打开 UnipusAI-Helper。")
+                        else:
+                            input("按回车键退出...")
                         sys.exit(0)
 
                 elif choice == '5':
-                    self._show_detailed_help()
-                    input("\n按回车键退出...")
+                    if getattr(sys, "frozen", False):
+                        from unipus_helper.native_ui import show_environment_help
+                        show_environment_help(
+                            f"浏览器：如需手动安装 {self.browser.display_name}，请访问\n"
+                            f"{' / '.join(self.browser.manual_install_hint)}\n\n"
+                            "FFmpeg：请访问 https://ffmpeg.org/download.html，下载 Windows 版并解压。\n"
+                            "然后在修复窗口中点击「选择已安装的 FFmpeg」，选择 bin 目录中的 ffmpeg.exe。")
+                        continue
+                    else:
+                        self._show_detailed_help()
+                        input("\n按回车键退出...")
                     sys.exit(1)
 
                 elif choice == 'Q':
@@ -14705,7 +15475,24 @@ class UCampusBot:
         '--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,msSleepingTabs',
     )
 
-    def _start_browser(self, temp_dir: str, extra_args=()):
+    def _persistent_profile_dir(self) -> Optional[str]:
+        """按浏览器和账号区分的固定配置目录，用来保留登录会话；不可写时返回 None 退回临时目录。"""
+        account = (getattr(self.config, 'username', '') or '').strip().lower()
+        account_key = hashlib.sha256(account.encode('utf-8')).hexdigest()[:12] if account else 'default'
+        path = os.path.join(BASE_DIR, 'browser_profile', f"{self.browser.key}-{account_key}")
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError as exc:
+            logger.warning(f"浏览器配置目录不可用，改用临时目录: {str(exc)[:120]}")
+            return None
+        return path
+
+    @staticmethod
+    def _is_profile_in_use_error(exc: BaseException) -> bool:
+        message = str(exc).lower()
+        return 'user data directory is already in use' in message
+
+    def _start_browser(self, temp_dir: str, extra_args=(), profile_dir: Optional[str] = None):
         options_cls, webdriver_cls, service_cls = driver_api(self.browser)
         options = options_cls()
 
@@ -14715,12 +15502,21 @@ class UCampusBot:
 
         options.add_argument('--disable-blink-features=AutomationControlled')
         options.add_argument('--window-size=1600,1000')
+        options.add_argument('--no-first-run')
+        options.add_argument('--no-default-browser-check')
+        options.add_argument('--hide-crash-restore-bubble')
+        if os.environ.get('UNIPUS_HEADLESS', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+            options.add_argument('--headless=new')
+            options.add_argument('--disable-gpu')
+            options.add_argument('--no-sandbox')
         options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        prefs = {'credentials_enable_service': False, 'profile.password_manager_enabled': False}
         if getattr(self.browser, 'key', '') == 'edge':
-            try:
-                options.add_experimental_option('prefs', {'edge.sleeping_tabs.enabled': False})
-            except Exception:
-                pass
+            prefs['edge.sleeping_tabs.enabled'] = False
+        try:
+            options.add_experimental_option('prefs', prefs)
+        except Exception:
+            pass
         for argument in self.MIC_BROWSER_ARGS:
             options.add_argument(argument)
         for argument in self.KEEPALIVE_BROWSER_ARGS:
@@ -14728,10 +15524,14 @@ class UCampusBot:
         for argument in extra_args:
             options.add_argument(argument)
 
-        try:
-            user_data_dir = tempfile.mkdtemp(prefix='ucampus_', dir=temp_dir or None)
-        except Exception:
-            user_data_dir = tempfile.mkdtemp(prefix='ucampus_')
+        owns_profile = not profile_dir
+        if profile_dir:
+            user_data_dir = profile_dir
+        else:
+            try:
+                user_data_dir = tempfile.mkdtemp(prefix='ucampus_', dir=temp_dir or None)
+            except Exception:
+                user_data_dir = tempfile.mkdtemp(prefix='ucampus_')
         options.add_argument(f'--user-data-dir={user_data_dir}')
         if temp_dir:
             cache_dir = os.path.join(temp_dir, self.browser.profile_dir_name)
@@ -14751,9 +15551,13 @@ class UCampusBot:
                 options.binary_location = ""
                 driver = webdriver_cls(options=options, service=service_cls(**service_options))
         except BaseException:
-            shutil.rmtree(user_data_dir, ignore_errors=True)
+            if owns_profile:
+                shutil.rmtree(user_data_dir, ignore_errors=True)
             raise
-        driver._unipus_profile_dir = user_data_dir
+        if owns_profile:
+            driver._unipus_profile_dir = user_data_dir
+        else:
+            driver._unipus_session_dir = user_data_dir
         try:
             driver.set_page_load_timeout(45)
             driver.set_script_timeout(60)
@@ -14800,8 +15604,28 @@ class UCampusBot:
         except Exception:
             pass
 
+        profile_dir = self._persistent_profile_dir()
+
+        # Selenium Manager 联网核对驱动版本在国内网络下可能要二十多秒；先只用本地缓存的 driver，
+        # 缓存缺失或浏览器升级导致版本不匹配时再走下面的联网解析。
         try:
-            return self._start_browser(temp_dir)
+            with _selenium_offline_env():
+                return self._start_browser(temp_dir, profile_dir=profile_dir)
+        except Exception as exc:
+            offline_error = exc
+        if profile_dir and self._is_profile_in_use_error(offline_error):
+            print(" 浏览器配置目录正被其他浏览器窗口占用，本次改用临时配置（需要重新登录）...")
+            profile_dir = None
+            try:
+                with _selenium_offline_env():
+                    return self._start_browser(temp_dir)
+            except Exception as exc:
+                offline_error = exc
+        logger.info(f"离线驱动启动失败，改为联网解析 driver: {str(offline_error)[:200]}")
+        print(f" 本地缓存的 {self.browser.display_name} driver 不可用，正在联网获取匹配版本（首次运行或浏览器升级后会慢一些）...")
+
+        try:
+            return self._start_browser(temp_dir, profile_dir=profile_dir)
         except NoSuchDriverException as exc:
             print(f"\n 找不到 {self.browser.display_name} 的 driver：{str(exc)[:120]}")
             print(f"   请确认已安装 {self.browser.display_name}，或在 config.json 里改 \"browser\"（edge / chrome）")
@@ -14815,21 +15639,25 @@ class UCampusBot:
             print(f" 启动 {self.browser.display_name} 超时（{str(exc)[:120]}），尝试兼容模式重试...")
             return self._start_browser(temp_dir, extra_args=self.COMPAT_BROWSER_ARGS)
 
-    def start(self):
-        solver = AISolver(self.driver, self.config)
-
+    def start(self, on_ui_ready=None):
         from unipus_helper.native_ui import NativeModernGUI
-        self.gui = NativeModernGUI(self.driver, solver, self, globals())
+        self.gui = NativeModernGUI(None, None, self, globals())
 
-        self._background_threads = [
-            threading.Thread(target=self.popup_watcher.run, daemon=True, name="popup-watcher"),
-            threading.Thread(target=self._background_login_flow, daemon=True, name="ucampus-login"),
-        ]
-        for worker in self._background_threads:
+        def start_browser_worker():
+            worker = threading.Thread(target=self._initialize_browser_runtime, daemon=True,
+                                      name="browser-startup")
+            self._browser_start_worker = worker
+            self._browser_starting = True
+            self._background_threads.append(worker)
             worker.start()
 
         try:
-            self.gui.mainloop()
+            def on_ready():
+                if on_ui_ready is not None:
+                    on_ui_ready()
+                start_browser_worker()
+
+            self.gui.mainloop(on_ready=on_ready)
         finally:
             self.request_shutdown()
 
@@ -14837,11 +15665,48 @@ class UCampusBot:
 
     def request_shutdown(self):
         self._shutdown_event.set()
-        self.popup_watcher.stop()
+        self._browser_start_cancel.set()
+        if self.popup_watcher is not None:
+            self.popup_watcher.stop()
+
+    def _initialize_browser_runtime(self):
+        try:
+            driver = self._create_driver()
+            self._browser_starting = False
+            if self._shutdown_event.is_set() or self._browser_start_cancel.is_set():
+                try:
+                    quit_driver(driver)
+                except Exception:
+                    pass
+                return
+            solver = AISolver(driver, self.config)
+            self.driver = driver
+            self.popup_watcher = PopupWatcher(driver)
+            self.gui.driver = driver
+            self.gui.solver = solver
+            self.gui._add_log("课程浏览器已启动，正在连接 U校园…", "info")
+            workers = [
+                threading.Thread(target=self.popup_watcher.run, daemon=True, name="popup-watcher"),
+                threading.Thread(target=self._background_login_flow, daemon=True, name="ucampus-login"),
+            ]
+            self._background_threads.extend(workers)
+            for worker in workers:
+                worker.start()
+        except Exception as exc:
+            self._browser_starting = False
+            if not self._shutdown_event.is_set():
+                logger.error("后台启动课程浏览器失败: %s", exc, exc_info=True)
+                self.gui.show_startup_error(exc)
+
+    def wait_for_shutdown(self):
+        worker = self._browser_start_worker
+        if worker and worker is not threading.current_thread():
+            worker.join(timeout=0.6)
 
     def restart_browser(self):
         old, self.driver = self.driver, None
-        self.popup_watcher.stop()
+        if self.popup_watcher is not None:
+            self.popup_watcher.stop()
         if old is not None:
             def quit_old():
                 try:
@@ -14883,29 +15748,40 @@ class UCampusBot:
     def _login(self) -> bool:
         try:
             login_url = self.config.url or DEFAULT_LOGIN_URL
-            self.driver.get(login_url)
-            try:
-                username = WebDriverWait(self.driver, 8).until(
-                    EC.element_to_be_clickable((By.ID, 'username')))
-            except TimeoutException:
-                authenticated = False
-                if self.driver.current_url.startswith("https://ucloud.unipus.cn/"):
-                    try:
-                        WebDriverWait(self.driver, 45).until(self._has_live_auth)
-                        authenticated = True
-                    except TimeoutException:
-                        pass
-
-                if authenticated:
-                    username = None
-                    gui_log_queue.put(" 检测到已有 U校园 登录会话，继续使用当前会话。")
+            entry = None
+            if self._restore_login_cookies():
+                # SSO 页面不会凭 cookie 自动跳转，直接打开首页验证保存的会话。
+                gui_log_queue.put(" 正在尝试复用上次保存的 U校园 登录会话...")
+                self.driver.get(self._UCLOUD_HOME)
+                entry = self._wait_login_entry(timeout=15)
+                if entry == 'session' and not self._confirm_session_alive():
+                    entry = 'expired'
+                if entry != 'session':
+                    gui_log_queue.put(" 保存的登录会话已失效，改用账号密码登录...")
+                    self._reset_login_state()
+                    entry = None
+            if entry is None:
+                self.driver.get(login_url)
+                # SSO 直接跳回 ucloud（已有会话）时不再空等账号表单出现。
+                entry = self._wait_login_entry(timeout=30)
+                if entry == 'session' and not self._confirm_session_alive():
+                    entry = 'expired'
+            if entry == 'session':
+                username = None
+                gui_log_queue.put(" 检测到已有 U校园 登录会话，继续使用当前会话。")
+            elif entry is not None and entry != 'expired':
+                username = entry
+            else:
+                if entry == 'expired' or self.driver.current_url.startswith(self._UCLOUD_PREFIX):
+                    gui_log_queue.put(" 保存的 U校园 登录会话已失效，正在重新登录...")
+                    self._reset_login_state()
                 elif login_url != DEFAULT_LOGIN_URL:
                     gui_log_queue.put(" 登录地址未显示账号表单，正在使用兼容登录入口...")
-                    self.driver.get(DEFAULT_LOGIN_URL)
-                    username = WebDriverWait(self.driver, 120).until(
-                        EC.element_to_be_clickable((By.ID, 'username')))
                 else:
-                    raise
+                    raise TimeoutException("登录页没有显示账号表单")
+                self.driver.get(DEFAULT_LOGIN_URL)
+                username = WebDriverWait(self.driver, 120).until(
+                    EC.element_to_be_clickable((By.ID, 'username')))
 
             if username is not None:
                 password = WebDriverWait(self.driver, 20).until(
@@ -14943,21 +15819,8 @@ class UCampusBot:
                     lambda driver: driver.current_url.startswith("https://ucloud.unipus.cn/"))
 
             self.anti_anti_cheat()
-
-            try:
-                zhidaole_button = WebDriverWait(self.driver, 5).until(EC.presence_of_element_located((By.XPATH,
-                                                                                                      '/html/body/div[3]/div/div[2]/div/div[2]/div/div/div/div[4]/button')))
-                zhidaole_button.click()
-            except Exception:
-                pass
-
-            try:
-                anti_cheat_announce_button = WebDriverWait(self.driver, 5).until(
-                    EC.presence_of_element_located((By.XPATH,
-                                                    '/html/body/div[4]/div/div/div/div[2]/div/div/div[4]/div[5]')))
-                anti_cheat_announce_button.click()
-            except Exception:
-                pass
+            self._dismiss_login_notices()
+            self._save_login_cookies()
 
             gui_log_queue.put(" 登录验证握手成功！")
             return True
@@ -14968,6 +15831,188 @@ class UCampusBot:
             error_msg = str(e)
             gui_log_queue.put(f" 登录执行流阻断: {error_msg[:50]}")
             logger.error(f"详细错误: {error_msg}", exc_info=True)
+            return False
+
+    _UCLOUD_PREFIX = "https://ucloud.unipus.cn/"
+    _UCLOUD_HOME = "https://ucloud.unipus.cn/home"
+
+    # 登录后可能出现的「知道了」与防作弊公告；其余常见弹窗由 PopupWatcher 持续兜底。
+    _LOGIN_NOTICE_XPATHS = (
+        '/html/body/div[3]/div/div[2]/div/div[2]/div/div/div/div[4]/button',
+        '/html/body/div[4]/div/div/div/div[2]/div/div/div[4]/div[5]',
+    )
+
+    def _dismiss_login_notices(self, initial_wait: float = 2.5, settle: float = 1.5) -> int:
+        """同时轮询两个登录公告，出现就点；都没出现时最多只等 initial_wait 秒。"""
+        pending = list(self._LOGIN_NOTICE_XPATHS)
+        clicked = 0
+        deadline = time.monotonic() + initial_wait
+        while pending and time.monotonic() < deadline and not self._shutdown_event.is_set():
+            for xpath in list(pending):
+                try:
+                    for element in self.driver.find_elements(By.XPATH, xpath):
+                        if element.is_displayed():
+                            element.click()
+                            pending.remove(xpath)
+                            clicked += 1
+                            # 点掉一个后，下一个公告可能紧接着弹出，再给一点时间。
+                            deadline = max(deadline, time.monotonic() + settle)
+                            break
+                except Exception:
+                    pass
+            if pending:
+                time.sleep(0.2)
+        return clicked
+
+    @staticmethod
+    def _read_live_jwt(driver) -> str:
+        cookie = driver.get_cookie("jwt") or {}
+        if cookie.get("value"):
+            return cookie["value"]
+        try:
+            return driver.execute_script("""
+                let legacy = null;
+                let portal = null;
+                try { legacy = JSON.parse(localStorage.getItem('__token') || 'null'); } catch (_) {}
+                try { portal = JSON.parse(localStorage.getItem('PORTAL_STATE_PERSISTENT') || 'null'); } catch (_) {}
+                return (legacy && legacy.jwt) ||
+                    (portal && (portal.Authorization || (portal.tokenInfo && portal.tokenInfo.jwt))) || '';
+            """) or ''
+        except JavascriptException:
+            return ''
+
+    @staticmethod
+    def _jwt_expired(token: str, leeway: float = 60.0) -> bool:
+        """解析 JWT 的 exp；解析不了时按未过期处理，交给后续流程判断。"""
+        try:
+            payload = str(token).replace('Bearer ', '').split('.')[1]
+            payload += '=' * (-len(payload) % 4)
+            exp = json.loads(base64.urlsafe_b64decode(payload)).get('exp')
+            return bool(exp) and float(exp) < time.time() + leeway
+        except Exception:
+            return False
+
+    def _wait_login_entry(self, timeout: float = 30.0):
+        """等到登录入口状态明确：返回账号输入框元素、'session'（已有有效会话）、
+        'expired'（保存的会话已过期）；超时返回 None。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self._shutdown_event.is_set():
+            try:
+                if self.driver.current_url.startswith(self._UCLOUD_PREFIX):
+                    token = self._read_live_jwt(self.driver)
+                    if token:
+                        return 'expired' if self._jwt_expired(token) else 'session'
+                else:
+                    element = EC.element_to_be_clickable((By.ID, 'username'))(self.driver)
+                    if element:
+                        return element
+            except (NoSuchElementException, StaleElementReferenceException, JavascriptException):
+                pass
+            time.sleep(0.3)
+        return None
+
+    def _confirm_session_alive(self, timeout: float = 15.0) -> bool:
+        """jwt 未过期也可能已被服务器作废：首页渲染完成算有效，被踢回 SSO 算失效；判断不了时按有效处理。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self._shutdown_event.is_set():
+            try:
+                if not self.driver.current_url.startswith(self._UCLOUD_PREFIX):
+                    return False
+            except WebDriverException:
+                return True
+            if self._home_ready(self.driver):
+                return True
+            time.sleep(0.3)
+        return True
+
+    def _reset_login_state(self) -> None:
+        """清掉失效的登录残留（本站存储与全部 cookie），让 SSO 重新显示账号表单。"""
+        try:
+            self.driver.execute_script("try { localStorage.clear(); sessionStorage.clear(); } catch (e) {}")
+        except Exception:
+            pass
+        try:
+            self.driver.execute_cdp_cmd('Network.clearBrowserCookies', {})
+        except Exception:
+            try:
+                self.driver.delete_all_cookies()
+            except Exception:
+                pass
+        path = self._login_cookie_file()
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    _LOGIN_COOKIE_FILE = 'unipus_session.json'
+
+    def _login_cookie_file(self) -> Optional[str]:
+        # 只在固定配置目录下保存；临时配置目录（兜底启动）不落盘。
+        session_dir = getattr(self.driver, '_unipus_session_dir', None)
+        if not isinstance(session_dir, str) or not session_dir:
+            return None
+        return os.path.join(session_dir, self._LOGIN_COOKIE_FILE)
+
+    def _save_login_cookies(self) -> bool:
+        """U校园的登录 cookie 都是会话 cookie，浏览器一关就丢；登录成功后自行保存一份。"""
+        path = self._login_cookie_file()
+        if not path:
+            return False
+        try:
+            cookies = self.driver.execute_cdp_cmd('Network.getAllCookies', {}).get('cookies') or []
+            kept = []
+            for cookie in cookies:
+                domain = cookie.get('domain') or ''
+                if not domain.lstrip('.').endswith('unipus.cn'):
+                    continue
+                item = {key: cookie[key] for key in ('name', 'value', 'domain', 'path', 'secure', 'httpOnly')
+                        if key in cookie}
+                if cookie.get('sameSite'):
+                    item['sameSite'] = cookie['sameSite']
+                if not cookie.get('session') and cookie.get('expires', -1) > 0:
+                    item['expires'] = cookie['expires']
+                kept.append(item)
+            if not any(item.get('name') == 'jwt' for item in kept):
+                return False
+            temp_path = path + '.tmp'
+            with open(temp_path, 'w', encoding='utf-8') as handle:
+                json.dump({'saved_at': time.time(), 'cookies': kept}, handle, ensure_ascii=False)
+            os.replace(temp_path, path)
+            return True
+        except Exception as exc:
+            logger.debug(f"保存登录会话失败: {str(exc)[:120]}")
+            return False
+
+    def _restore_login_cookies(self) -> bool:
+        """把上次保存的登录 cookie 注入浏览器；jwt 已过期或文件损坏时删除文件并返回 False。"""
+        path = self._login_cookie_file()
+        if not path or not os.path.exists(path):
+            return False
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                cookies = json.load(handle).get('cookies') or []
+            jwt_value = next((c.get('value') for c in cookies if c.get('name') == 'jwt'), '')
+            if not jwt_value or self._jwt_expired(jwt_value):
+                os.remove(path)
+                return False
+            payload = []
+            for cookie in cookies:
+                item = dict(cookie)
+                domain = item.get('domain') or ''
+                if not domain.startswith('.'):
+                    # 仅限主机的 cookie（如 sso.unipus.cn 的 TGC）用 url 注入，避免变成整域 cookie。
+                    item.pop('domain', None)
+                    item['url'] = f"https://{domain}{item.get('path') or '/'}"
+                payload.append(item)
+            self.driver.execute_cdp_cmd('Network.setCookies', {'cookies': payload})
+            return True
+        except Exception as exc:
+            logger.debug(f"恢复登录会话失败: {str(exc)[:120]}")
+            try:
+                os.remove(path)
+            except OSError:
+                pass
             return False
 
     def _sync_auth_state(self, legacy_token: Optional[str], configured_jwt: Optional[str]) -> Dict[str, Any]:
@@ -15203,10 +16248,20 @@ class PopupWatcher:
         """
         self.driver.execute_script(js)
 
-if __name__ == '__main__':
+def start_application(on_ui_ready=None, single_instance_handle=None):
+    from unipus_helper.single_instance import acquire_single_instance, release_single_instance
+    owns_instance_handle = single_instance_handle is None
+    instance_handle = single_instance_handle or acquire_single_instance()
+    if instance_handle is None:
+        print("程序已在运行，忽略重复启动")
+        return 2
     print('*' * 25 + "Unipus-Helper" + '*' * 25)
 
     ensure_writable_temp_dir()
+
+    if '--smoke-test' in sys.argv and getattr(sys, "frozen", False):
+        from scripts.smoke_test_frozen import run_frozen_smoke_test
+        return run_frozen_smoke_test()
 
     skip_check = '--skip-check' in sys.argv
 
@@ -15227,13 +16282,21 @@ if __name__ == '__main__':
             if not configured:
                 sys.exit(0)
         bot = UCampusBot(os.path.join(BASE_DIR, 'config.json'), skip_check=skip_check)
-        bot.start()
+        bot.start(on_ui_ready=on_ui_ready)
     except KeyboardInterrupt:
         print("\n 正在关闭工作台与课程浏览器...")
     except Exception as e:
         error_msg = str(e)
         print(f"\n 程序运行失败: {error_msg[:100]}")
         logger.error(f"程序异常: {error_msg}", exc_info=True)
+        if getattr(sys, "frozen", False):
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                f"程序启动失败。\n\n{error_msg[:1000]}\n\n详细信息已写入程序目录的 logs 文件夹。",
+                "UnipusAI-Helper 启动失败",
+                0x00000010,
+            )
         exit_code = 1
     finally:
         if bot:
@@ -15246,7 +16309,13 @@ if __name__ == '__main__':
                     quit_driver(bot.driver)
                 except Exception:
                     pass
-    sys.exit(exit_code)
+        if owns_instance_handle:
+            release_single_instance(instance_handle)
+    return exit_code
+
+
+if __name__ == '__main__':
+    sys.exit(start_application())
 
 
 

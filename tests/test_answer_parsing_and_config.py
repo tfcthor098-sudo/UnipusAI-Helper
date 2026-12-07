@@ -12,8 +12,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import UnipusAI_Helper as m
-from unipus_helper import accuracy_control as ac
 from unipus_helper.answer_api import AnswerCache, OfficialAnswerProvider
+from unipus_helper.true_false import normalize_true_false
 
 
 class ConfigAndTokenTests(unittest.TestCase):
@@ -64,6 +64,15 @@ class ConfigAndTokenTests(unittest.TestCase):
             cfg2 = m.Config.from_json(str(path))
             self.assertEqual(cfg2.answer_api_timeout, 5.0)
             self.assertTrue(cfg2.ai_configured)
+            self.assertFalse(cfg2.answer_api_enabled)
+
+            solver = m.AISolver.__new__(m.AISolver)
+            solver.answer_api = OfficialAnswerProvider(cfg2)
+            self.assertFalse(solver.answer_api.enabled)
+            self.assertFalse(solver._answer_api_prepare())
+            self.assertFalse(solver._answer_api_covers_current_page())
+            self.assertIsNone(solver._answer_api_page_answers([object()]))
+            self.assertIsNone(solver._answer_api_publish_answers([object()], 0))
 
             path.write_text(json.dumps({"score_threshold": 150}), encoding="utf-8")
             with self.assertRaises(ValueError):
@@ -205,7 +214,7 @@ class PublishParsingTests(unittest.TestCase):
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(m.PublishAnswerExecutor.normalize_true_false(raw), expected)
-                self.assertEqual(ac._normalize_tf(raw), expected)
+                self.assertEqual(normalize_true_false(raw), expected)
 
     def test_parse_link_and_sorting_orders(self):
         self.assertEqual(

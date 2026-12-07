@@ -13,9 +13,9 @@ from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, Property,
 from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication, QIcon
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from shiboken6 import delete as delete_qt_object
 
-from .accuracy_control import parse_target_accuracy
 from .paths import PROJECT_ROOT, QML_DIR
 from .record_skip import normalize_skip_record_mode
 from .task_grading import score_text
@@ -34,7 +34,6 @@ DEFAULT_CONFIG = {
     "temperature": 0.3,
     "record_score_threshold": 70,
     "score_threshold": 80,
-    "target_accuracy": 100,
     "skip_record_mode": "off",
     "debug_mode": False,
     "tts_engine": "auto",
@@ -42,7 +41,10 @@ DEFAULT_CONFIG = {
     "tts_proxy": "",
     "browser": "edge",
     "screenshot": False,
-    "answer_api_enabled": True,
+    "answer_api_enabled": False,
+    "study_pacing_enabled": False,
+    "reading_speed_wpm": 220,
+    "typing_speed_cpm": 180,
 }
 
 
@@ -66,6 +68,7 @@ def load_config(path):
             cfg = json.load(f)
         merged = dict(DEFAULT_CONFIG)
         merged.update(cfg)
+        merged["answer_api_enabled"] = config_bool(merged["answer_api_enabled"])
         return merged
     return dict(DEFAULT_CONFIG)
 
@@ -108,8 +111,9 @@ class ConfigEditor(QObject):
     def save(self, values):
         data = dict(self.cfg)
         data.update(values)
+        data.pop("target_accuracy", None)
         for key in DEFAULT_CONFIG:
-            if key in ("debug_mode", "screenshot", "answer_api_enabled"):
+            if key in ("debug_mode", "screenshot", "answer_api_enabled", "study_pacing_enabled"):
                 continue
             if key in data:
                 data[key] = str(data[key]).strip()
@@ -121,11 +125,12 @@ class ConfigEditor(QObject):
         filled_ai = [key for key, _ in ai_fields if data.get(key)]
         if 0 < len(filled_ai) < len(ai_fields):
             missing_ai = [label for key, label in ai_fields if not data.get(key)]
-            self.saved.emit("如需启用 AI，请补全：" + "、".join(missing_ai) + "（或全部留空仅用官方答案）", False)
+            self.saved.emit("如需启用 AI，请补全：" + "、".join(missing_ai), False)
             return
         data["debug_mode"] = bool(data.get("debug_mode", False))
         data["screenshot"] = bool(data.get("screenshot", False))
-        data["answer_api_enabled"] = config_bool(data.get("answer_api_enabled", True), True)
+        data["answer_api_enabled"] = config_bool(data.get("answer_api_enabled"))
+        data["study_pacing_enabled"] = config_bool(data.get("study_pacing_enabled", False), False)
         try:
             data["max_tokens"] = int(data["max_tokens"])
         except (ValueError, TypeError):
@@ -134,6 +139,15 @@ class ConfigEditor(QObject):
             data["temperature"] = float(data["temperature"])
         except (ValueError, TypeError):
             data["temperature"] = 0.3
+        for key, label in (("reading_speed_wpm", "阅读速度"),
+                           ("typing_speed_cpm", "输入速度")):
+            try:
+                data[key] = int(data[key])
+                if not 30 <= data[key] <= 600:
+                    raise ValueError
+            except (ValueError, TypeError):
+                self.saved.emit(f"{label}必须是 30–600 之间的整数", False)
+                return
         for key, label in (("record_score_threshold", "录音、朗读达标分"),
                            ("score_threshold", "其余题型达标分")):
             try:
@@ -143,15 +157,6 @@ class ConfigEditor(QObject):
             except (ValueError, TypeError):
                 self.saved.emit(f"{label}必须是 0–100 之间的分数", False)
                 return
-        try:
-            acc_low, acc_high, acc_text = parse_target_accuracy(data.get("target_accuracy", 100))
-            if acc_low == acc_high:
-                data["target_accuracy"] = int(acc_low) if acc_low.is_integer() else acc_low
-            else:
-                data["target_accuracy"] = acc_text
-        except ValueError as exc:
-            self.saved.emit(str(exc), False)
-            return
         try:
             data["skip_record_mode"] = normalize_skip_record_mode(data.get("skip_record_mode", "off"))
         except ValueError as exc:
@@ -169,7 +174,7 @@ class ConfigEditor(QObject):
 
 def setup_first_run():
     QQuickStyle.setStyle("Basic")
-    app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+    app = QGuiApplication.instance() or QApplication(sys.argv[:1])
     configure_ui_font(app)
     editor = ConfigEditor(PROJECT_ROOT / "config.json", first_run=True)
     engine = QQmlApplicationEngine()
@@ -180,6 +185,36 @@ def setup_first_run():
     app.exec()
     delete_qt_object(engine)
     return app, editor.completed
+
+
+def show_environment_repair(checker):
+    app = QGuiApplication.instance() or QApplication(sys.argv[:1])
+    dialog = QMessageBox()
+    dialog.setIcon(QMessageBox.Icon.Warning)
+    dialog.setWindowTitle("补齐运行环境")
+    dialog.setText("\n".join(issue.strip() for issue in checker.issues))
+    actions = {}
+    if not checker.browser.detect_install_path() and checker.browser.supports_auto_install:
+        actions[dialog.addButton(f"安装 {checker.browser.display_name}", QMessageBox.ButtonRole.ActionRole)] = "1"
+    if any("ffmpeg" in issue.casefold() for issue in checker.issues):
+        if not checker.ffmpeg_path:
+            actions[dialog.addButton("下载 FFmpeg", QMessageBox.ButtonRole.ActionRole)] = "2"
+        actions[dialog.addButton("选择已安装的 FFmpeg", QMessageBox.ButtonRole.ActionRole)] = "4"
+    actions[dialog.addButton("安装说明", QMessageBox.ButtonRole.HelpRole)] = "5"
+    dialog.addButton(QMessageBox.StandardButton.Close)
+    dialog.exec()
+    return actions.get(dialog.clickedButton(), "Q")
+
+
+def choose_ffmpeg_path():
+    app = QGuiApplication.instance() or QApplication(sys.argv[:1])
+    path, _ = QFileDialog.getOpenFileName(None, "选择 FFmpeg", "", "FFmpeg (ffmpeg.exe)")
+    return path
+
+
+def show_environment_help(message: str):
+    app = QGuiApplication.instance() or QApplication(sys.argv[:1])
+    QMessageBox.information(None, "安装说明", message)
 
 
 def configure_ui_font(app):
@@ -196,7 +231,8 @@ def configure_ui_font(app):
 
 class TaskListModel(QAbstractListModel):
     fields = ("taskId", "title", "isRequired", "status", "chosen", "scored", "statusName",
-              "sectionHeader", "selectable", "scoreText", "scoreAbnormal")
+              "sectionHeader", "selectable", "scoreText", "scoreHint", "hasScore", "scoreAbnormal",
+              "redoUnavailable", "questionDetails")
     roles = {Qt.UserRole + i + 1: name.encode() for i, name in enumerate(fields)}
 
     def __init__(self, parent=None):
@@ -249,6 +285,26 @@ def task_section_label(section, title):
     if parts and parts[-1].casefold() == title.strip().casefold():
         parts.pop()
     return " / ".join(parts)
+
+
+def task_score_presentation(task):
+    value = task.get("score")
+    if type(value) in (int, float) and 0 <= value <= 100:
+        hint = {
+            "records": "分数来自平台学习记录。",
+            "player": "分数来自答题页面。",
+        }.get(task.get("scoreSource"), "已读取到分数。")
+        if task["scored"] is False:
+            hint += "平台将此任务标为不计分。"
+        return f"{score_text(value)} 分", hint, True
+    reason = (task.get("scoreReason") or "").strip()
+    if task["scored"] is False:
+        return "不计分", reason or "平台将此任务标为不计分，没有可记录的数值。", False
+    if task.get("scoreState") == "unavailable":
+        return "读取失败", reason or "未能读取平台分数，可返回课程目录后重新扫描。", False
+    if task["scored"] is None:
+        return "待确认", reason or "尚未确认任务是否计分，也未读到数值。", False
+    return "暂无分数", reason or "暂未读到此任务的分数，可在平台学习记录中核对。", False
 
 
 class NativeBridge(QObject):
@@ -340,8 +396,7 @@ class NativeBridge(QObject):
     @Slot()
     def toggleVisible(self):
         rows = [r for r in self.task_model.rows if r["selectable"]]
-        self._result(self.controller.set_selection(
-            [r["taskId"] for r in rows], not (rows and all(r["chosen"] for r in rows))))
+        self._result(self.controller.toggle_selection([r["taskId"] for r in rows]))
 
     @Slot()
     def clearSelection(self):
@@ -395,20 +450,27 @@ class NativeBridge(QObject):
         scoped = [t for t in tasks if self._unit == "all" or t["unit"] == self._unit]
         counts = {"all": len(scoped), "pending": sum(t["status"] != "done" for t in scoped),
                   "done": sum(t["status"] == "done" for t in scoped),
+                  "redo": sum(bool(t.get("redo_selectable")) for t in scoped),
                   "required": sum(t["required"] for t in scoped)}
+        scores = {task["id"]: task_score_presentation(task) for task in scoped}
         visible = [t for t in scoped if (
-            self._query in (f'{t["title"]} {t["section"]} {t["unit"]} {score_text(t.get("score"))} ' + (
+            self._query in (f'{t["title"]} {t["section"]} {t["unit"]} {scores[t["id"]][0]} ' + (
                 "不计分" if t["scored"] is False else "计分未知" if t["scored"] is None else "计分")).casefold()) and (
             self._filter == "all" or self._filter == "pending" and t["status"] != "done"
             or self._filter == "done" and t["status"] == "done"
+            or self._filter == "redo" and bool(t.get("redo_selectable", t.get("score_abnormal")))
             or self._filter == "required" and t["required"])]
         statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "unknown": "待确认"}
         rows = [dict(t, taskId=t["id"], chosen=t["selected"], isRequired=t["required"],
-                     statusName=statuses.get(t["status"], "待确认"),
-                     scoreText=f'{score_text(t.get("score"))} 分' if t.get("score") is not None else "",
-                     scoreAbnormal=bool(t.get("score_abnormal")),
+                     statusName=("低分·无法重做" if t.get("redo_unavailable") else
+                                 "低分" if t.get("score_abnormal") and t["status"] == "done" else
+                                 statuses.get(t["status"], "待确认")),
+                     redoUnavailable=bool(t.get("redo_unavailable")),
+                     questionDetails=t.get("questionDetails", []),
+                     scoreText=score_label, scoreHint=score_hint, hasScore=has_score,
+                     scoreAbnormal=has_score and bool(t.get("score_abnormal")),
                      selectable=not (state["excludeUngraded"] and t["scored"] is False))
-                for t in visible]
+                 for t in visible for score_label, score_hint, has_score in (scores[t["id"]],)]
         previous_group = None
         for row in rows:
             section = task_section_label(row["section"], row["title"])
@@ -425,6 +487,7 @@ class NativeBridge(QObject):
             "selectedUnits": len(set(t["unit"] for t in selected)),
             "selectableVisible": len(selectable),
             "selectedVisible": selected_visible, "selectedHidden": len(selected) - selected_visible,
+            "selectedCompleted": sum(t["selected"] and t["status"] == "done" for t in scoped),
             "allChecked": bool(selectable) and all(t["selected"] for t in selectable),
             "someChecked": any(t["selected"] for t in selectable),
             "total": len(tasks),
@@ -435,9 +498,9 @@ class NativeBridge(QObject):
 
 
 class NativeModernGUI(WorkbenchController):
-    def mainloop(self, *, screenshot=None, close_after=None):
+    def mainloop(self, *, screenshot=None, close_after=None, on_ready=None):
         QQuickStyle.setStyle("Basic")
-        app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+        app = QGuiApplication.instance() or QApplication(sys.argv[:1])
         app.setApplicationName("UnipusAI-Helper")
         app.setOrganizationName("UnipusAI-Helper")
         app.setWindowIcon(QIcon(str(QML_DIR / "icons" / "app.svg")))
@@ -488,6 +551,8 @@ class NativeModernGUI(WorkbenchController):
                 raise RuntimeError(f"QML 界面加载失败，诊断日志：{log_path}")
             engine.setIncubationController(None)
             window = engine.rootObjects()[0]
+            if on_ready is not None:
+                on_ready()
             if screenshot:
                 def capture():
                     destination = Path(screenshot).resolve()
@@ -514,3 +579,12 @@ class NativeModernGUI(WorkbenchController):
             qt_logger.removeHandler(log_file)
             log_file.close()
         return result
+
+    def show_startup_error(self, error):
+        def show():
+            with self._lock:
+                self._ready = False
+                self._error = f"浏览器启动失败：{str(error)[:220]}"
+                self._status = "启动失败"
+            self._add_log(self._error, "error")
+        self.after(0, show)

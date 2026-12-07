@@ -11,7 +11,7 @@ from unittest import mock
 from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException
 
 import UnipusAI_Helper as helper
-from unipus_helper.accuracy_control import AccuracyController, _normalize_tf
+from unipus_helper.true_false import normalize_true_false as _normalize_tf
 from unipus_helper.course_catalog import select_course_unit
 from unipus_helper.record_skip import is_follow_aloud_question
 
@@ -429,8 +429,7 @@ class VocabularyDropdownAndHandlersTests(unittest.TestCase):
         )
         self.assertFalse(is_follow_aloud_question(q_bad))
 
-    def test_accuracy_controller_link_match_ignores_non_dict_entries(self):
-        ctrl = AccuracyController(50.0, 50.0)
+    def test_official_link_answer_alignment_ignores_non_dict_entries(self):
         q = helper.Question(
             number=1,
             text="Link match",
@@ -443,9 +442,7 @@ class VocabularyDropdownAndHandlersTests(unittest.TestCase):
                 {"side": "right", "number": 1},
             ],
         )
-        state = ctrl._inspect_item(q, "1.A")
-        self.assertIsNotNone(state)
-        self.assertEqual(state["kind"], "link_match")
+        self.assertEqual(helper.AISolver._answer_api_question_slots(q), 1)
 
     def test_config_editor_qml_uses_sequences_list_for_standard_key(self):
         qml_path = Path(helper.__file__).resolve().parent / "unipus_helper" / "qml" / "ConfigEditor.qml"

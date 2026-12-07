@@ -3,6 +3,7 @@ import platform
 import tempfile
 import shutil
 import subprocess
+import sys
 import zipfile
 import urllib.request
 from typing import Optional, List
@@ -117,11 +118,13 @@ class EnvironmentChecker:
 
     def _get_ffmpeg_version(self, ffmpeg_path: str) -> str:
         try:
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' and getattr(sys, 'frozen', False) else 0
             result = subprocess.run(
                 [ffmpeg_path, "-version"],
                 capture_output=True,
                 text=True,
-                timeout=5
+                timeout=5,
+                creationflags=creationflags,
             )
             first_line = result.stdout.split('\n')[0]
             version = first_line.split()[2] if len(first_line.split()) > 2 else "未知版本"
@@ -146,6 +149,10 @@ class EnvironmentChecker:
 
 
     def show_fix_guide(self):
+        if platform.system() == "Windows" and getattr(sys, "frozen", False):
+            from .native_ui import show_environment_repair
+            return show_environment_repair(self)
+
         install_option = (f"自动下载并安装 {self.browser.display_name} 浏览器"
                           if self.browser.supports_auto_install
                           else f"查看 {self.browser.display_name} 手动安装说明")
@@ -170,6 +177,11 @@ class EnvironmentChecker:
 
         choice = input("\n请输入选项 (1/2/3/4/5/Q): ").strip().upper()
         return choice
+
+    def show_windows_fix_result(self, message: str, *, error: bool = False) -> None:
+        import ctypes
+        style = 0x00000010 if error else 0x00000040
+        ctypes.windll.user32.MessageBoxW(None, message, "UnipusAI-Helper", style)
 
 
     def auto_install_ffmpeg(self) -> bool:
@@ -248,7 +260,8 @@ class EnvironmentChecker:
                 pass
 
             print("\n  请重新运行本程序以加载新的环境变量")
-            input("按回车键退出...")
+            if not getattr(sys, "frozen", False):
+                input("按回车键退出...")
             return True
 
         except Exception as e:
@@ -276,7 +289,8 @@ class EnvironmentChecker:
             else:
                 print("    FFprobe 路径: 未检测到")
             print("\n  请重新运行本程序以加载新的环境变量")
-            input("按回车键退出...")
+            if not getattr(sys, "frozen", False):
+                input("按回车键退出...")
             return True
         except Exception as e:
             print(f"    添加失败: {e}")
@@ -349,10 +363,14 @@ class EnvironmentChecker:
             urllib.request.urlretrieve(self.browser.installer_url, installer_path)
             print(f"    下载完成")
             print("    启动安装程序...")
-            subprocess.Popen([installer_path], shell=True)
+            if getattr(sys, "frozen", False):
+                os.startfile(installer_path)
+            else:
+                subprocess.Popen([installer_path], shell=True)
             print(f"\n  请完成 {self.browser.display_name} 安装后，重新运行本程序")
-            input("按回车键退出...")
-            return False
+            if not getattr(sys, "frozen", False):
+                input("按回车键退出...")
+            return True
         except Exception as e:
             print(f"    下载失败: {e}")
             return False
@@ -362,7 +380,11 @@ class EnvironmentChecker:
         print("手动指定路径")
         print("-" * 60)
 
-        ffmpeg_path = input("ffmpeg.exe 路径（直接回车跳过）: ").strip()
+        if platform.system() == "Windows" and getattr(sys, "frozen", False):
+            from .native_ui import choose_ffmpeg_path
+            ffmpeg_path = choose_ffmpeg_path()
+        else:
+            ffmpeg_path = input("ffmpeg.exe 路径（直接回车跳过）: ").strip()
         if ffmpeg_path and not os.path.exists(ffmpeg_path):
             print("    路径不存在")
             ffmpeg_path = None

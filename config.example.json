@@ -9,7 +9,6 @@
   "temperature": 0.3,
   "record_score_threshold": 70,
   "score_threshold": 80,
-  "target_accuracy": 100,
   "skip_record_mode": "off",
   "token_full": "",
   "debug_mode": false,
@@ -17,6 +16,9 @@
   "tts_voice": "",
   "tts_proxy": "",
   "screenshot": false,
-  "answer_api_enabled": true,
+  "answer_api_enabled": false,
+  "study_pacing_enabled": false,
+  "reading_speed_wpm": 220,
+  "typing_speed_cpm": 180,
   "browser": "edge"
 }
