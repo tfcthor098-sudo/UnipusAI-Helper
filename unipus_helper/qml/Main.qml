@@ -39,6 +39,7 @@ ApplicationWindow {
 
     function startProcessing(action) {
         if (!workbench.start(action)) return
+        workbench.chooseLogSection(action.indexOf("scan") === 0 ? "scan" : "task")
         returnToTasksWhenIdle = true
         currentPage = 1
         finishProcessingNavigation()
@@ -205,14 +206,33 @@ ApplicationWindow {
                     objectName: "processPage"; visible: window.currentPage === 0; text: "处理当前页"; iconName: "page"; implicitHeight: window.compactHeight ? 36 : 40
                     hint: "直接处理课程浏览器中已打开的题目"; enabled: window.appState.ready && !window.busy; onClicked: quickDialog.open()
                 }
-                UiText { visible: window.currentPage === 1; text: (window.appState.logs || []).length + " 条日志"; font.pixelSize: 13; color: Theme.muted }
+                RowLayout {
+                    objectName: "logSections"; visible: window.currentPage === 1; spacing: 4
+                    Repeater {
+                        model: window.appState.logSections || []
+                        Button {
+                            id: sectionButton
+                            required property var modelData
+                            readonly property bool selected: workbench.activeLogSection === modelData.id
+                            readonly property bool alert: modelData.id === "issue" && (modelData.count || 0) > 0
+                            objectName: "logSection_" + modelData.id
+                            implicitWidth: sectionText.implicitWidth + 18; implicitHeight: 32; hoverEnabled: true
+                            onClicked: { workbench.chooseLogSection(modelData.id); activity.followTail = true; activity.followLatest() }
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                            ToolTip.visible: hovered; ToolTip.delay: 650; ToolTip.text: modelData.title
+                            Accessible.name: modelData.title + "，" + (modelData.count || 0) + " 条"
+                            background: Rectangle { radius: 7; color: sectionButton.selected ? Theme.navigation : sectionButton.hovered ? Theme.hover : "transparent"; border.width: sectionButton.selected || sectionButton.activeFocus ? 1 : 0; border.color: sectionButton.activeFocus ? Theme.accent : Theme.selectionLine }
+                            contentItem: UiText { id: sectionText; text: sectionButton.modelData.name + "  " + (sectionButton.modelData.count || 0); font.pixelSize: 13; font.weight: sectionButton.selected ? Font.DemiBold : Font.Medium; color: sectionButton.alert ? Theme.error : sectionButton.selected ? Theme.ink : Theme.secondary; horizontalAlignment: Text.AlignHCenter }
+                        }
+                    }
+                }
                 Item { Layout.fillWidth: true }
                 ActionButton {
                     objectName: "restartBrowser"; visible: window.currentPage === 0; text: "重启浏览器"; iconName: "refresh"; quiet: true
                     implicitHeight: window.compactHeight ? 36 : 40
                     enabled: !window.busy; onClicked: workbench.restartBrowser()
                 }
-                ActionButton { objectName: "copyLogs"; visible: window.currentPage === 1; enabled: (window.appState.logs || []).length > 0; text: "复制日志"; iconName: "copy"; implicitHeight: 40; onClicked: workbench.copyLogs() }
+                ActionButton { objectName: "copyLogs"; visible: window.currentPage === 1; enabled: (window.appState.logs || []).length > 0; text: "复制本区日志"; iconName: "copy"; implicitHeight: 40; hint: "复制当前分区的日志，异常区会附带全部诊断报告，可直接粘贴给 AI"; onClicked: workbench.copyLogs() }
             }
             Rectangle {
                 visible: !!window.appState.error || workbench.notice !== ""
@@ -331,7 +351,11 @@ ApplicationWindow {
             Rectangle {
                 visible: window.currentPage === 1; Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0
                 color: Theme.surface; radius: 12; border.color: Theme.line
-                LogView { id: activity; objectName: "allActivity"; anchors.fill: parent; anchors.margins: 12; entries: window.appState.logs || [] }
+                LogView {
+                    id: activity; objectName: "allActivity"; anchors.fill: parent; anchors.margins: 12; entries: window.appState.logs || []
+                    emptyText: workbench.activeLogSection === "issue" ? "暂无异常" : "本区暂无日志"
+                    onCopyIncidentRequested: function(incidentId) { workbench.copyIncident(incidentId) }
+                }
                 ActionButton {
                     objectName: "latestLogs"; visible: !activity.followTail && !activity.atYEnd && activity.count > 0
                     anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 24

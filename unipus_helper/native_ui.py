@@ -16,6 +16,8 @@ from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from shiboken6 import delete as delete_qt_object
 
+from .log_sections import (SECTION_IDS, format_section_copy, section_entries, section_summaries,
+                           section_title)
 from .paths import PROJECT_ROOT, QML_DIR
 from .record_skip import normalize_skip_record_mode
 from .task_grading import score_text
@@ -316,6 +318,8 @@ class NativeBridge(QObject):
         super().__init__(parent)
         self.controller = controller
         self._state = {}
+        self._raw_state = None
+        self._log_section = "startup"
         self._units = []
         self._summary = {}
         self._unit = "all"
@@ -348,6 +352,10 @@ class NativeBridge(QObject):
     @Property(str, notify=changed)
     def activeFilter(self):
         return self._filter
+
+    @Property(str, notify=changed)
+    def activeLogSection(self):
+        return self._log_section
 
     @Property(str, notify=noticeChanged)
     def notice(self):
@@ -424,18 +432,53 @@ class NativeBridge(QObject):
     def testApi(self):
         self._result(self.controller.test_api())
 
+    @Slot(str)
+    def chooseLogSection(self, section):
+        if section in SECTION_IDS:
+            self._log_section = section
+            self.refresh(force=True)
+
+    def _section_copy_text(self, section):
+        raw = self._raw_state or {}
+        return format_section_copy(section, raw.get("logs", []), raw.get("incidents", []),
+                                   version=raw.get("version", ""))
+
     @Slot()
     def copyLogs(self):
-        QGuiApplication.clipboard().setText("\n".join(
-            f'{row["time"]}  {row["message"]}' for row in self._state["logs"]))
-        self._notice = "运行日志已复制"
+        raw = self._raw_state or {}
+        count = len(section_entries(raw.get("logs", []), self._log_section))
+        QGuiApplication.clipboard().setText(self._section_copy_text(self._log_section))
+        self._notice = f"已复制「{section_title(self._log_section)}」日志（{count} 条）"
+        if self._log_section == "issue" and raw.get("incidents"):
+            self._notice += f"，含 {len(raw['incidents'])} 份诊断报告"
         self.noticeChanged.emit()
+
+    @Slot(int)
+    def copyIncident(self, incident_id):
+        raw = self._raw_state or {}
+        incident = next((item for item in raw.get("incidents", []) if item.get("id") == incident_id), None)
+        if incident is None:
+            self._notice = "诊断报告已过期，请复制「异常与后续处理」区日志"
+        else:
+            QGuiApplication.clipboard().setText(incident.get("report", ""))
+            self._notice = f"已复制异常诊断报告 #{incident['number']}，可直接粘贴给 AI 分析"
+        self.noticeChanged.emit()
+
+    def _section_view(self, state):
+        logs = state.get("logs", [])
+        rows = [dict(row, source=section_title(row.get("section"))
+                     if self._log_section == "issue" and row.get("section") != "issue" else "",
+                     incidentId=row.get("incidentId", 0))
+                for row in section_entries(logs, self._log_section)]
+        return dict(state, logs=rows, logSections=section_summaries(logs, state.get("incidents", [])))
 
     @Slot()
     def refresh(self, force=False):
         state = self.controller.snapshot()
-        if not force and state == self._state:
+        if not force and state == self._raw_state:
             return
+        self._raw_state = state
+        state = self._section_view(state)
         tasks = state["tasks"]
         units = []
         for unit in dict.fromkeys(t["unit"] for t in tasks):
@@ -586,5 +629,5 @@ class NativeModernGUI(WorkbenchController):
                 self._ready = False
                 self._error = f"浏览器启动失败：{str(error)[:220]}"
                 self._status = "启动失败"
-            self._add_log(self._error, "error")
+            self._add_log(self._error, "error", section="startup", exc=error)
         self.after(0, show)

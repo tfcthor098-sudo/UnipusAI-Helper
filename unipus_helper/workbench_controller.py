@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import copy
 import json
 import logging
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -16,6 +18,8 @@ from types import SimpleNamespace
 
 from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
+from .log_sections import (build_incident_report, classify_section, environment_lines,
+                           scrub_paths, section_title)
 from .task_grading import selectable_task, task_score_diagnostic
 
 
@@ -30,6 +34,28 @@ def log_level(message):
     if any(word in text for word in ("成功", "完成", "就绪", "已提交")):
         return "success"
     return "info"
+
+
+MAX_LOGS_PER_SECTION = 500
+MAX_INCIDENTS = 30
+INCIDENT_MERGE_SECONDS = 10
+
+
+class _ExceptionCapture(logging.Handler):
+    """收集带堆栈的 ERROR 日志，交给日志线程生成诊断报告（自身不加锁、不写日志）。"""
+
+    def __init__(self, sink):
+        super().__init__(logging.ERROR)
+        self.sink = sink
+
+    def emit(self, record):
+        if not record.exc_info or record.exc_info[0] is None:
+            return
+        try:
+            stack = "".join(traceback.format_exception(*record.exc_info)).rstrip()
+            self.sink.append((record.getMessage(), stack))
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class WorkbenchController(CourseCatalogMixin):
@@ -47,6 +73,14 @@ class WorkbenchController(CourseCatalogMixin):
         self._selected = set()
         self._logs = []
         self._log_id = 0
+        self._last_section = "startup"
+        self._incidents = []
+        self._incident_number = 0
+        self._captured_exceptions = collections.deque(maxlen=20)
+        self._exception_capture = None
+        if isinstance(self.logger, logging.Logger):
+            self._exception_capture = _ExceptionCapture(self._captured_exceptions)
+            self.logger.addHandler(self._exception_capture)
         self._ready = False
         self._operation = None
         self._worker = None
@@ -81,7 +115,7 @@ class WorkbenchController(CourseCatalogMixin):
                 return {"ok": False, "error": "正在检测接口，请稍候。"}
             if not self._has_ai_config():
                 self._api_status, self._api_ok, self._api_fail = "未配置 API", False, False
-                self._add_log("模型接口检测：未配置 API，跳过检测。", "info")
+                self._add_log("模型接口检测：未配置 API，跳过检测。", "info", section="startup")
                 return {"ok": True}
             self._api_testing = True
             self._api_status, self._api_ok, self._api_fail = "检测中…", False, False
@@ -122,7 +156,8 @@ class WorkbenchController(CourseCatalogMixin):
                     status, ok, fail = "接口连不上 · %s" % type(exc).__name__, False, True
             with self._lock:
                 self._api_status, self._api_ok, self._api_fail = status, ok, fail
-                self._add_log("模型接口检测：%s" % status, "success" if ok else "warning" if fail else "info")
+                self._add_log("模型接口检测：%s" % status, "success" if ok else "warning" if fail else "info",
+                              section="startup")
         finally:
             with self._lock:
                 self._api_testing = False
@@ -142,26 +177,119 @@ class WorkbenchController(CourseCatalogMixin):
                 return
             self._ready = True
             self._status = "就绪"
-        self._add_log("账号登录成功，等待扫描课程。", "success")
+        self._add_log("账号登录成功，等待扫描课程。", "success", section="startup")
 
     def _redact(self, message):
         config = getattr(self.bot, "config", None)
-        for name in ("password", "api_key", "token_full", "username"):
+        for name in ("password", "api_key", "token_full", "username",
+                     "answer_api_secret", "answer_api_open_id"):
             secret = str(getattr(config, name, "") or "")
             if secret:
                 message = str(message).replace(secret, "••••")
         return str(message)
 
-    def _add_log(self, message, level="info"):
+    def _current_section(self, message=""):
+        return classify_section(message, operation=getattr(self, "_operation", None),
+                                ready=getattr(self, "_ready", False),
+                                fallback=getattr(self, "_last_section", "startup"))
+
+    def _append_log(self, entry):
+        """调用方需持有 self._lock。每个分区各自保留最近 MAX_LOGS_PER_SECTION 条。"""
+        self._log_id = getattr(self, "_log_id", 0) + 1
+        entry["id"] = self._log_id
+        self._logs.append(entry)
+        same = [index for index, row in enumerate(self._logs) if row.get("section") == entry["section"]]
+        if len(same) > MAX_LOGS_PER_SECTION:
+            del self._logs[same[0]]
+        return entry
+
+    def _add_log(self, message, level="info", *, section=None, exc=None):
+        """section 取 startup / scan / task / issue；不指定时按当前操作和内容推断。
+
+        错误级别的日志会同时出现在「异常与后续处理」区，并自动生成可复制的诊断报告。
+        """
         message = self._redact(message)
         with self._lock:
-            self._log_id += 1
-            self._logs.append({"id": self._log_id, "time": datetime.now().strftime("%H:%M:%S"),
-                               "message": str(message), "level": level})
-            self._logs = self._logs[-500:]
+            section = section or self._current_section(message)
+            if section != "issue":
+                self._last_section = section
+            self._append_log({"time": datetime.now().strftime("%H:%M:%S"), "message": str(message),
+                              "level": level, "section": section, "issue": level == "error"})
+        if level == "error":
+            self._record_incident(message, section=section, exc=exc)
+
+    def _record_incident(self, message, *, section, exc=None, stack=None):
+        """把异常整理成诊断报告；首个错误后 INCIDENT_MERGE_SECONDS 秒内的错误合并到同一份。"""
+        try:
+            if stack is None and exc is not None and exc.__traceback__ is not None:
+                stack = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip()
+            message = self._redact(message)
+            now, mono = datetime.now(), time.monotonic()
+            with self._lock:
+                incidents = self.__dict__.setdefault("_incidents", [])
+                incident = incidents[-1] if incidents else None
+                if incident is None or mono - incident["_created"] > INCIDENT_MERGE_SECONDS:
+                    self._incident_number = getattr(self, "_incident_number", 0) + 1
+                    incident = {"id": self._incident_number, "number": self._incident_number,
+                                "date": now.strftime("%Y-%m-%d"), "time": now.strftime("%H:%M:%S"),
+                                "section": section, "summary": message[:300], "errors": [],
+                                "tracebacks": [], "exception": "", "_created": mono}
+                    incident["_entry"] = self._append_log({
+                        "time": incident["time"], "level": "error", "section": "issue", "issue": True,
+                        "incidentId": incident["id"], "message": ""})
+                    incidents.append(incident)
+                    del incidents[:-MAX_INCIDENTS]
+                if message and len(incident["errors"]) < 20 and not any(
+                        item.endswith(" " + message) for item in incident["errors"]):
+                    incident["errors"].append(f"{now:%H:%M:%S} [{section_title(section)}] {message}")
+                if exc is not None and not incident["exception"]:
+                    incident["exception"] = f"{type(exc).__module__}.{type(exc).__name__}"
+                if stack:
+                    stack = scrub_paths(self._redact(stack))[-6000:]
+                    if stack not in incident["tracebacks"] and len(incident["tracebacks"]) < 3:
+                        incident["tracebacks"].append(stack)
+                incident["operation"] = getattr(self, "_operation", None)
+                incident["status"] = getattr(self, "_status", "")
+                incident["report"] = self._render_incident(incident)
+                incident["_entry"]["message"] = (
+                    f"已生成异常诊断报告 #{incident['number']}（{section_title(incident['section'])}）："
+                    f"{incident['summary'][:120]}")
+        except Exception:  # noqa: BLE001
+            pass  # 生成诊断报告失败不能影响主流程
+
+    def _render_incident(self, incident):
+        config = getattr(self.bot, "config", None) or getattr(getattr(self, "solver", None), "config", None)
+        progress = (f"已处理 {getattr(self, '_completed', 0)}/{getattr(self, '_total', 0)}，"
+                    f"新完成 {getattr(self, '_newly_completed', 0)}，跳过 {getattr(self, '_skipped', 0)}；"
+                    f"已扫描任务 {len(getattr(self, '_tasks', ()))} 项，"
+                    f"当前勾选 {len(getattr(self, '_selected', ()))} 项")
+        entry_id = incident["_entry"]["id"]
+        plain = [row for row in getattr(self, "_logs", []) if not row.get("incidentId")]
+        recent = [row for row in plain if row["id"] < entry_id][-30:] + \
+                 [row for row in plain if row["id"] > entry_id][:10]
+        log_file = ""
+        for handler in getattr(self.logger, "handlers", ()):
+            name = str(getattr(handler, "baseFilename", ""))
+            if "ucampus_" in name:
+                log_file = name
+        report = build_incident_report(
+            incident, environment=environment_lines(config, getattr(self, "driver", None),
+                                                    getattr(self, "_globals", {})),
+            progress=progress, recent=recent, log_file=log_file)
+        return scrub_paths(self._redact(report))
+
+    def _drain_captured_exceptions(self):
+        captured = getattr(self, "_captured_exceptions", None)
+        while captured:
+            try:
+                message, stack = captured.popleft()
+            except IndexError:
+                return
+            self._record_incident(message, section=self._current_section(message), stack=stack)
 
     def _collect_logs(self):
         while not self._closed.is_set():
+            self._drain_captured_exceptions()
             try:
                 message = str(self.gui_log_queue.get(timeout=.5)).strip()
             except queue.Empty:
@@ -199,6 +327,8 @@ class WorkbenchController(CourseCatalogMixin):
                 "status": self._status, "error": self._error,
                 "excludeUngraded": self._exclude_ungraded, "debug": bool(self._globals.get("DEBUG_MODE")),
                 "tasks": tasks, "logs": self._logs, "account": account,
+                "incidents": [{key: value for key, value in incident.items() if not key.startswith("_")}
+                              for incident in getattr(self, "_incidents", [])],
                 "model": getattr(config, "model", "") or "未配置",
                 "apiConfigured": self._has_ai_config(),
                 "answerApiEnabled": bool(getattr(config, "answer_api_enabled", False)),
@@ -333,11 +463,11 @@ class WorkbenchController(CourseCatalogMixin):
                                           and selectable_task(t, self._exclude_ungraded)}
                         for task in tasks:
                             task.pop("redo_requested", None)
-                    self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success")
+                    self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success", section="scan")
                     for task in tasks:
                         self._log_missing_score(task, "扫描")
                 else:
-                    self._add_log("扫描已停止。", "warning")
+                    self._add_log("扫描已停止。", "warning", section="scan")
             else:
                 if action == "run":
                     with self._lock:
@@ -367,10 +497,10 @@ class WorkbenchController(CourseCatalogMixin):
         except Exception as exc:
             if self._closed.is_set():
                 return
-            self._add_log(str(exc), "error")
             with self._lock:
                 self._status = "需要检查"
                 self._error = self._redact(exc)[:250]
+            self._add_log(str(exc), "error", section="scan" if action.startswith("scan") else "task", exc=exc)
             if self.logger:
                 self.logger.error("Workbench operation failed", exc_info=True)
         finally:
@@ -399,7 +529,7 @@ class WorkbenchController(CourseCatalogMixin):
                     confirmed += 1
                     if selected and updates['score'] != previous_score:
                         self._add_log(f"补查成绩更新：{self._score_task_location(task)}，{updates['score']:g} 分。",
-                                      'success')
+                                      'success', section="task")
                     continue
                 self._log_missing_score(task, '补查', in_ui=selected and task.get('is_scored') is not False,
                                         retained_score=previous_score)
@@ -413,9 +543,10 @@ class WorkbenchController(CourseCatalogMixin):
             unavailable = max(unavailable, 1)
         if confirmed or not_scored or missing or unavailable:
             self._add_log(f"学习记录补查：确认分数 {confirmed} 项，不计分 {not_scored} 项，"
-                          f"缺少数字成绩 {missing} 项，暂未读取成功 {unavailable} 项。")
+                          f"缺少数字成绩 {missing} 项，暂未读取成功 {unavailable} 项。", section="task")
         if unavailable:
-            self._add_log("部分学习记录暂未读取成功，已保留已有成绩。可稍后重新扫描课程。", "warning")
+            self._add_log("部分学习记录暂未读取成功，已保留已有成绩。可稍后重新扫描课程。", "warning",
+                          section="task")
 
     @staticmethod
     def _score_task_location(task):
@@ -436,7 +567,8 @@ class WorkbenchController(CourseCatalogMixin):
             message += f"已保留此前的 {retained_score:g} 分。"
         message = self._redact(message)
         if in_ui:
-            self._add_log(message, 'warning' if task.get('score_state') == 'unavailable' else 'info')
+            self._add_log(message, 'warning' if task.get('score_state') == 'unavailable' else 'info',
+                          section="scan" if stage == "扫描" else "task")
         if self.logger:
             self.logger.log(logging.DEBUG, "%s", message, extra={"score_diagnostic": True})
 
@@ -524,7 +656,7 @@ class WorkbenchController(CourseCatalogMixin):
             self._worker = threading.Thread(target=self._restart_browser, daemon=True,
                                             name="browser-restart")
             self._worker.start()
-        self._add_log("正在重启课程浏览器…")
+        self._add_log("正在重启课程浏览器…", section="issue")
         return {"ok": True}
 
     def _restart_browser(self):
@@ -542,7 +674,7 @@ class WorkbenchController(CourseCatalogMixin):
                 self._selected = set()
             for task in self._tasks:
                 task.pop("redo_requested", None)
-            self._add_log("课程浏览器已重新启动，正在重新登录…")
+            self._add_log("课程浏览器已重新启动，正在重新登录…", section="issue")
             if solver is not None and not self.bot._login():
                 raise RuntimeError("浏览器已重启，但重新登录没有完成。")
             if self.logger:
@@ -551,14 +683,14 @@ class WorkbenchController(CourseCatalogMixin):
                 self._status = "就绪"
                 self._error = ""
             succeeded = True
-            self._add_log("课程浏览器重启完成。", "success")
+            self._add_log("课程浏览器重启完成。", "success", section="issue")
         except Exception as exc:
             if self._closed.is_set():
                 return
-            self._add_log(str(exc), "error")
             with self._lock:
                 self._status = "需要检查"
                 self._error = self._redact(exc)[:250]
+            self._add_log(str(exc), "error", section="issue", exc=exc)
             if self.logger:
                 self.logger.error("Restart browser failed", exc_info=True)
         finally:
@@ -567,6 +699,9 @@ class WorkbenchController(CourseCatalogMixin):
                 self._ready = succeeded and not self._closed.is_set()
 
     def close(self):
+        capture = getattr(self, "_exception_capture", None)
+        if capture is not None and isinstance(self.logger, logging.Logger):
+            self.logger.removeHandler(capture)
         with self._lock:
             if self._closed.is_set():
                 return

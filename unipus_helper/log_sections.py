@@ -1,0 +1,185 @@
+"""运行日志分区与异常诊断报告。
+
+日志按阶段分成四个区：启动与登录、课程扫描、任务处理与 AI 调用、异常与后续处理。
+错误级别的日志除了留在所属阶段，也会同时出现在「异常与后续处理」区，方便集中排查。
+"""
+from __future__ import annotations
+
+import os
+import platform
+import re
+import sys
+from datetime import datetime
+from urllib.parse import urlparse
+
+SECTIONS = (
+    {"id": "startup", "name": "启动与登录", "title": "启动与环境检查、登录与会话状态"},
+    {"id": "scan", "name": "课程扫描", "title": "课程扫描"},
+    {"id": "task", "name": "任务处理与AI", "title": "任务处理与 AI 调用"},
+    {"id": "issue", "name": "异常与后续处理", "title": "异常与后续处理"},
+)
+SECTION_IDS = tuple(section["id"] for section in SECTIONS)
+SECTION_TITLES = {section["id"]: section["title"] for section in SECTIONS}
+LEVEL_NAMES = {"error": "错误", "warning": "提醒", "success": "成功", "info": "信息"}
+OPERATION_NAMES = {
+    "scan": "扫描全部单元", "scan_unit": "扫描当前单元", "run": "批量处理选中任务",
+    "quick": "处理当前页", "restart": "重启浏览器", None: "无（空闲或启动阶段）",
+}
+
+# 登录/会话、启动/环境类关键词：无论当前处于哪个操作，都归到「启动与登录」区。
+_STARTUP_KEYWORDS = (
+    "登录", "会话", "人机验证", "验证码", "服务协议", "隐私政策",
+    "运行环境", "环境检查", "模型接口检测", "建立连接", "启动课程浏览器", "浏览器启动",
+    "浏览器配置目录", "driver 不可用", "取不到 driver", "的 driver", "FFmpeg", "ffmpeg",
+)
+
+
+def section_title(section_id):
+    return SECTION_TITLES.get(section_id, section_id)
+
+
+def classify_section(message, *, operation=None, ready=False, fallback="startup"):
+    """根据消息内容和当前操作推断日志所属阶段（不会返回 issue）。"""
+    text = str(message or "")
+    if any(word in text for word in _STARTUP_KEYWORDS):
+        return "startup"
+    if operation == "restart":
+        return "startup"
+    if operation in ("scan", "scan_unit"):
+        return "scan"
+    if operation in ("run", "quick"):
+        return "task"
+    if not ready:
+        return "startup"
+    return fallback if fallback in SECTION_IDS else "task"
+
+
+def entry_in_section(entry, section_id):
+    if section_id == "issue":
+        return entry.get("section") == "issue" or bool(entry.get("issue"))
+    return entry.get("section") == section_id
+
+
+def section_entries(entries, section_id):
+    return [entry for entry in entries if entry_in_section(entry, section_id)]
+
+
+def section_summaries(entries, incidents=()):
+    summaries = []
+    for section in SECTIONS:
+        rows = section_entries(entries, section["id"])
+        summaries.append(dict(
+            section, count=len(rows),
+            errors=sum(row.get("level") == "error" for row in rows),
+            incidents=len(incidents) if section["id"] == "issue" else 0,
+        ))
+    return summaries
+
+
+def scrub_paths(text):
+    """把用户目录替换成 ~，避免复制给 AI 时带出本机用户名。"""
+    text = str(text)
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        for variant in {home, home.replace("\\", "/"), home.replace("/", "\\")}:
+            text = re.sub(re.escape(variant), "~", text, flags=re.IGNORECASE)
+    return text
+
+
+def format_entry_line(entry, *, with_source=False):
+    level = LEVEL_NAMES.get(entry.get("level"), "信息")
+    source = ""
+    if with_source and entry.get("section") not in (None, "issue"):
+        source = f"[{section_title(entry.get('section'))}] "
+    return f"{entry.get('time', '')} [{level}] {source}{entry.get('message', '')}"
+
+
+def format_section_copy(section_id, entries, incidents=(), *, version="", now=None):
+    """生成按区复制的文本：带分区、版本和级别标记，便于直接粘贴给 AI。"""
+    now = now or datetime.now()
+    rows = section_entries(entries, section_id)
+    lines = [
+        f"【UnipusAI-Helper 运行日志 · {section_title(section_id)}】",
+        f"版本 {version or '未知'} | 复制时间 {now:%Y-%m-%d %H:%M:%S} | 共 {len(rows)} 条",
+        "格式：时间 [类型] 内容",
+        "",
+    ]
+    lines.extend(format_entry_line(row, with_source=section_id == "issue")
+                 for row in rows if not row.get("incidentId"))
+    if section_id == "issue" and incidents:
+        lines.append("")
+        lines.append(f"===== 以下为自动生成的 {len(incidents)} 份异常诊断报告 =====")
+        for incident in incidents:
+            lines.append("")
+            lines.append(incident.get("report", ""))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def environment_lines(config=None, driver=None, globals_=None):
+    globals_ = globals_ or {}
+    lines = [
+        f"程序版本: {globals_.get('APP_VERSION', '未知')}"
+        f"{'（打包版）' if getattr(sys, 'frozen', False) else '（源码运行）'}",
+        f"Python: {platform.python_version()} | 系统: {platform.platform()}",
+    ]
+    browser = str(getattr(config, "browser", "") or "未知")
+    try:
+        capabilities = dict(getattr(driver, "capabilities", None) or {})
+    except Exception:  # noqa: BLE001
+        capabilities = {}
+    if capabilities:
+        browser += f" {capabilities.get('browserName', '')} {capabilities.get('browserVersion', '')}".rstrip()
+    else:
+        browser += "（浏览器未连接）" if driver is None else ""
+    lines.append(f"浏览器: {browser}")
+    if config is not None:
+        host = urlparse(str(getattr(config, "base_url", "") or "")).netloc or "未配置"
+        lines.append(f"AI 模型: {getattr(config, 'model', '') or '未配置'} | 接口域名: {host}")
+        lines.append(f"官方答案接口: {'开启' if getattr(config, 'answer_api_enabled', False) else '关闭'}"
+                     f" | 跟读/录音处理: {getattr(config, 'skip_record_mode', '未知')}"
+                     f" | 低分重做阈值: {getattr(config, 'score_threshold', '未知')}")
+    return lines
+
+
+def build_incident_report(incident, *, environment=(), progress=None, recent=(), log_file=""):
+    """把一次异常整理成结构化文本，内容按「先结论、后证据」排列，方便 AI 定位原因。"""
+    lines = [
+        f"===== 异常诊断报告 #{incident['number']} =====",
+        f"发生时间: {incident['date']} {incident['time']}",
+        f"所属阶段: {section_title(incident['section'])}",
+        f"触发操作: {OPERATION_NAMES.get(incident.get('operation'), incident.get('operation'))}",
+        f"程序状态: {incident.get('status') or '未知'}",
+        f"错误摘要: {incident['summary']}",
+    ]
+    if incident.get("exception"):
+        lines.append(f"异常类型: {incident['exception']}")
+    if len(incident.get("errors", ())) > 1:
+        lines.append("")
+        lines.append("--- 同一时段的错误消息 ---")
+        lines.extend(incident["errors"])
+    if environment:
+        lines.append("")
+        lines.append("--- 运行环境 ---")
+        lines.extend(environment)
+    if progress:
+        lines.append("")
+        lines.append("--- 任务进度 ---")
+        lines.append(progress)
+    lines.append("")
+    lines.append("--- 异常堆栈 ---")
+    lines.extend(incident.get("tracebacks") or ["（未捕获到 Python 堆栈，错误来自程序输出的提示信息）"])
+    if recent:
+        lines.append("")
+        lines.append(f"--- 异常前最近 {len(recent)} 条日志（全部分区，按时间） ---")
+        lines.extend(format_entry_line(entry, with_source=True) for entry in recent)
+    if log_file:
+        lines.append("")
+        lines.append(f"详细日志文件: {log_file}")
+    lines.append("")
+    lines.append("--- 给 AI 的排查提示 ---")
+    lines.append("这是 U 校园学习助手（Python + Selenium + PySide6/QML）运行时自动生成的异常报告。"
+                 "请结合「所属阶段」「错误摘要」「异常堆栈」和异常前日志，判断最可能的原因"
+                 "（页面结构变化、网络/接口、浏览器会话、配置或代码缺陷），"
+                 "指出相关代码位置，并给出修复或规避建议。")
+    lines.append(f"===== 报告 #{incident['number']} 结束 =====")
+    return "\n".join(lines)
