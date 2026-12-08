@@ -20,6 +20,7 @@ from .log_sections import (SECTION_IDS, format_section_copy, section_entries, se
                            section_title)
 from .paths import PROJECT_ROOT, QML_DIR
 from .record_skip import normalize_skip_record_mode
+from .system_tray import SystemTray
 from .task_grading import score_text
 from .workbench_controller import WorkbenchController
 
@@ -577,8 +578,10 @@ class NativeModernGUI(WorkbenchController):
         if hasattr(signal, "SIGBREAK"):
             signals.append(signal.SIGBREAK)
         previous_signals = {sig: signal.getsignal(sig) for sig in signals}
+        quit_request = [app.quit]
+        tray = None
         for sig in signals:
-            signal.signal(sig, lambda *_: app.quit())
+            signal.signal(sig, lambda *_: quit_request[0]())
         app.aboutToQuit.connect(bridge.timer.stop)
         app.aboutToQuit.connect(self.close)
         deferred = []
@@ -594,6 +597,13 @@ class NativeModernGUI(WorkbenchController):
                 raise RuntimeError(f"QML 界面加载失败，诊断日志：{log_path}")
             engine.setIncubationController(None)
             window = engine.rootObjects()[0]
+            tray = SystemTray(app, window, app.windowIcon())
+            quit_request[0] = tray.quit
+            if not tray.active:
+                app.setQuitOnLastWindowClosed(True)
+            else:
+                tray.set_status(bridge.state.get("status", ""))
+                bridge.changed.connect(lambda: tray.set_status(bridge.state.get("status", "")))
             if on_ready is not None:
                 on_ready()
             if screenshot:
@@ -604,13 +614,15 @@ class NativeModernGUI(WorkbenchController):
                         qt_logger.warning("截图保存失败：%s", destination)
                 schedule(1000, capture)
             if close_after:
-                schedule(close_after, app.quit)
+                schedule(close_after, tray.quit)
             result = app.exec()
         finally:
             pulse.stop()
             bridge.timer.stop()
             for timer in deferred:
                 timer.stop()
+            if tray is not None:
+                tray.dispose()
             app.aboutToQuit.disconnect(bridge.timer.stop)
             app.aboutToQuit.disconnect(self.close)
             for sig, previous in previous_signals.items():

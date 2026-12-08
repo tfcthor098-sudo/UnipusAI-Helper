@@ -28,6 +28,19 @@ ApplicationWindow {
     readonly property bool busy: !!appState.busy
     ConfigEditor { id: settingsWindow; visible: false }
 
+    // 系统托盘：Python 端创建托盘后把 trayEnabled 置真，关闭窗口改为隐藏到托盘；
+    // 只有托盘菜单「退出」等显式退出路径会先把 allowQuit 置真，才放行真正的关闭。
+    property bool trayEnabled: false
+    property bool allowQuit: false
+    signal hiddenToTray()
+    onClosing: (close) => {
+        if (!trayEnabled || allowQuit) return
+        close.accepted = false
+        settingsWindow.hide()
+        window.hide()
+        window.hiddenToTray()
+    }
+
     property bool returnToTasksWhenIdle: false
 
     function finishProcessingNavigation() {
@@ -63,7 +76,7 @@ ApplicationWindow {
     }
 
     Shortcut { sequences: [StandardKey.Find]; onActivated: { window.currentPage = 0; searchInput.forceActiveFocus(); searchInput.selectAll() } }
-    Shortcut { sequence: StandardKey.Quit; onActivated: window.close() }
+    Shortcut { sequence: StandardKey.Quit; onActivated: { window.allowQuit = true; Qt.quit() } }
 
     RowLayout {
         anchors.fill: parent; spacing: 0
@@ -397,6 +410,13 @@ ApplicationWindow {
                             Layout.fillWidth: true; Layout.maximumWidth: 240; implicitHeight: 4
                             value: window.appState.progress.completed / Math.max(1, window.appState.progress.total)
                         }
+                    }
+                    ActionButton {
+                        objectName: "cancelAllSelected"; visible: window.currentPage === 0 && !window.busy && summary.selected > 0
+                        text: "取消全部所选"; iconName: "close"; quiet: true; implicitHeight: window.compactHeight ? 40 : 44
+                        hint: "取消当前所选的全部 " + summary.selected + " 项任务，包括其他单元和被筛选隐藏的任务"
+                        enabled: !window.busy && summary.selected > 0
+                        onClicked: workbench.clearSelection()
                     }
                     UiCheck { objectName: "excludeUngraded"; visible: window.currentPage === 0; text: "排除不计分题目"; hint: "开启后取消并禁止选择明确不计分的任务，计分待确认的任务仍可选择"; checked: !!window.appState.excludeUngraded; enabled: !window.busy; onClicked: workbench.excludeUngraded(checked) }
                     Rectangle { visible: window.currentPage === 0; width: 1; height: 24; color: Theme.line }
