@@ -22,7 +22,8 @@ SECTION_IDS = tuple(section["id"] for section in SECTIONS)
 SECTION_TITLES = {section["id"]: section["title"] for section in SECTIONS}
 LEVEL_NAMES = {"error": "错误", "warning": "提醒", "success": "成功", "info": "信息"}
 OPERATION_NAMES = {
-    "scan": "扫描全部单元", "scan_unit": "扫描当前单元", "run": "批量处理选中任务",
+    "scan": "扫描全部单元", "scan_unit": "扫描当前单元", "scan_homework": "扫描我的作业",
+    "run": "批量处理选中任务",
     "quick": "处理当前页", "rescore": "重新查分", "restart": "重启浏览器", None: "无（空闲或启动阶段）",
 }
 
@@ -45,7 +46,7 @@ def classify_section(message, *, operation=None, ready=False, fallback="startup"
         return "startup"
     if operation == "restart":
         return "startup"
-    if operation in ("scan", "scan_unit"):
+    if operation in ("scan", "scan_unit", "scan_homework"):
         return "scan"
     if operation in ("run", "quick", "rescore"):
         return "task"

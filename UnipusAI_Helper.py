@@ -17,7 +17,7 @@ import urllib.request
 import queue
 import weakref
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from datetime import datetime
 from enum import Enum, auto
 from glob import glob
@@ -11387,9 +11387,11 @@ class AISolver:
         except Exception:
             return ''
 
-    def _prepare_completed_task_redo(self, roots=None) -> Optional[bool]:
-        js = r"""
+    # 注意：这段 JS 写在原始字符串里，正则里的反斜杠只写一个（\s 而不是 \\s）。
+    REDO_ENTRY_JS = r"""
         const visible = node => node && (node.offsetParent !== null || node.getClientRects().length);
+        const compact = text => (text || '').replace(/\s+/g, '').toLowerCase();
+        const labelOf = node => node.innerText || node.getAttribute('aria-label') || node.title || '';
         const answerSelectors = [
             '[class*="analysis"]', '[class*="answer-detail"]', '[class*="answerDetail"]',
             '[class*="correct-answer"]', '[class*="correctAnswer"]',
@@ -11397,33 +11399,69 @@ class AISolver:
             '[class*="right-answer"]', '[class*="rightAnswer"]', '[class*="answerPreview"]'
         ];
         const scopes = arguments[0] && arguments[0].length ? arguments[0] : [document];
+        const labels = new Set(arguments[1] || []);
         const answers = scopes.flatMap(root => Array.from(root.querySelectorAll(answerSelectors.join(','))))
             .filter(visible).map(node => node.innerText || node.textContent || '')
-            .filter(text => text.trim()).join('\\n').slice(0, 1800);
-        const answerMatch = answers.match(/(?:正确答案|参考答案|标准答案|正确选项|答案解析|correct answer|answer key)[\\s\\S]{0,1500}/i);
-        const labels = /^(?:重做|重新做题|重答|重新作答|再次作答|重新答题|再次答题|重新提交|再次提交|重新交卷|再次交卷|重新测试|再次测试|再试一次|redo|retake(?: quiz)?|try again|retry|resubmit|re-submit|submit again)$/i;
+            .filter(text => text.trim()).join('\n').slice(0, 1800);
+        const answerMatch = answers.match(/(?:正确答案|参考答案|标准答案|正确选项|答案解析|correct answer|answer key)[\s\S]{0,1500}/i);
         const excluded = /无法重做|不可重做|不能重做|not available|cannot retry/i;
-        const buttons = scopes.flatMap(root => Array.from(root.querySelectorAll('button, [role="button"], a, [data-ipublish-event-type="question-submit"]')))
-            .filter(node => visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true'
-                && !node.closest('[aria-disabled="true"], fieldset[disabled]'))
-            .filter(node => !excluded.test((node.innerText || node.getAttribute('aria-label') || node.title || '').trim()))
-            .filter(node => labels.test((node.innerText || node.getAttribute('aria-label') || node.title || '').replace(/\\s+/g, ' ').trim()));
+        const controlSelector = 'button, [role="button"], a, [data-ipublish-event-type="question-submit"], '
+            + '[class*="btn"], [class*="Btn"], [class*="button"], [class*="Button"]';
+        const usable = node => visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true'
+            && !node.closest('[aria-disabled="true"], fieldset[disabled], [disabled]');
+        const controls = Array.from(new Set(scopes.flatMap(root => Array.from(root.querySelectorAll(controlSelector)))));
+        // 同一个按钮常有外层 button 和内层 span 两个候选，只保留最内层，点击会冒泡到外层。
+        const matched = controls.filter(node => usable(node) && !excluded.test(labelOf(node).trim())
+            && labels.has(compact(labelOf(node))));
+        const buttons = matched.filter(node => !matched.some(other => other !== node && node.contains(other)));
         const restrictionText = scopes.map(root => {
             const scope = root.nodeType === 9 ? root.body : root;
             return scope ? scope.innerText || scope.textContent || '' : '';
         }).join(' ');
         const button = buttons.length === 1 ? buttons[0] : null;
+        let diag = null;
+        if (!button) {
+            const describe = node => {
+                const cls = (node.className && node.className.baseVal !== undefined
+                    ? node.className.baseVal : node.className || '').toString().trim().split(/\s+/).slice(0, 3).join('.');
+                const text = labelOf(node).replace(/\s+/g, ' ').trim().slice(0, 24);
+                return node.tagName.toLowerCase() + (cls ? '.' + cls.slice(0, 60) : '')
+                    + (usable(node) ? '' : '[disabled]') + ':"' + text + '"';
+            };
+            const seen = new Set();
+            const visibleControls = [];
+            for (const node of controls) {
+                if (!visible(node)) continue;
+                const text = labelOf(node).replace(/\s+/g, ' ').trim();
+                if (!text || text.length > 24) continue;
+                const item = describe(node);
+                if (seen.has(item)) continue;
+                seen.add(item);
+                visibleControls.push(item);
+                if (visibleControls.length >= 40) break;
+            }
+            diag = {url: location.href, iframes: document.querySelectorAll('iframe').length,
+                matched: buttons.length, controls: visibleControls};
+        }
         if (button) button.click();
         return {hint: answerMatch ? answerMatch[0].slice(0, 1500) : '', clicked: !!button,
-            restrictionText};
-        """
+            restrictionText, diag};
+    """
+
+    def _prepare_completed_task_redo(self, roots=None) -> Optional[bool]:
         try:
-            result = self.driver.execute_script(js, roots or [])
-        except Exception:
+            result = self.driver.execute_script(
+                self.REDO_ENTRY_JS, roots or [], sorted(_COMPACT_REDO_LABELS))
+        except Exception as exc:
+            self._last_redo_entry_diag = {'error': f'{type(exc).__name__}: {str(exc)[:120]}'}
             return None
-        hint = result.get('hint', '') if isinstance(result, dict) else ''
-        clicked = bool(result.get('clicked')) if isinstance(result, dict) else False
-        restriction_text = result.get('restrictionText', '') if isinstance(result, dict) else ''
+        if not isinstance(result, dict):
+            self._last_redo_entry_diag = {'error': f'脚本返回 {type(result).__name__}'}
+            return None
+        hint = result.get('hint', '') or ''
+        clicked = bool(result.get('clicked'))
+        restriction_text = result.get('restrictionText', '') or ''
+        self._last_redo_entry_diag = result.get('diag')
         if hint:
             self._retry_hint = hint
             print("  已扫描上次作答结果，识别到平台答案，将提供给 AI 参考")
@@ -11435,6 +11473,25 @@ class AISolver:
         explicitly_restricted = explicitly_restricted or bool(
             re.search(r'not available|cannot retry', restriction_text, re.IGNORECASE))
         return False if explicitly_restricted else None
+
+    def _report_redo_entry_unconfirmed(self) -> None:
+        """未找到重做入口时，把最后一次扫描到的页面控件写进日志，便于判断是哪种页面。"""
+        diag = getattr(self, '_last_redo_entry_diag', None)
+        if not isinstance(diag, dict):
+            logger.warning("重做入口未确认：没有页面诊断信息")
+            return
+        if diag.get('error'):
+            logger.warning("重做入口未确认：扫描页面出错 %s", diag['error'])
+            print(f"    重做入口诊断：扫描页面出错 {diag['error']}")
+            return
+        controls = diag.get('controls') or []
+        matched = diag.get('matched') or 0
+        reason = (f'找到 {matched} 个重做按钮，无法确定点哪个' if matched > 1
+                  else '页面上没有可点击的重做按钮')
+        logger.warning("重做入口未确认（%s）：url=%s iframe=%s 可见控件=%s",
+                       reason, diag.get('url', ''), diag.get('iframes', 0), ' | '.join(controls))
+        preview = '、'.join(controls[:12]) or '无'
+        print(f"    重做入口诊断：{reason}；可见控件 {len(controls)} 个：{preview}")
 
     REDO_ENTRY_WAIT_SECONDS = 8.0
     REDO_ENTRY_POLL_SECONDS = 0.5
@@ -11451,6 +11508,7 @@ class AISolver:
                 return redo_ready
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                self._report_redo_entry_unconfirmed()
                 return None
             interval = min(self.REDO_ENTRY_POLL_SECONDS, remaining)
             if stop_event is not None:
@@ -13377,10 +13435,20 @@ class AISolver:
 
             if self._should_stop():
                 return False
-            if total_questions:
+            submit_override = getattr(self, '_page_submit_override', None)
+            custom_submit = bool(total_questions) and callable(submit_override)
+            if total_questions and not custom_submit:
                 _dismiss_known_info_overlays(self.driver)
                 _install_submit_network_hook(self.driver)
-            if total_questions and self.executor.submit():
+            if custom_submit:
+                # 「我的作业」只能提交一次：交给专用提交流程按平台弹窗确认，不重复点击提交。
+                if not submit_override():
+                    update_submit_state('filled', '已填写，未确认提交。')
+                    self._last_tab_outcome = 'error'
+                    return False
+                update_submit_state('done', '已确认提交。')
+                print(f"    已提交")
+            elif total_questions and self.executor.submit():
                 if not self._wait_for_submit_complete():
                     update_submit_state('filled', '已填写，未确认提交。')
                     self._last_tab_outcome = 'error'
@@ -15908,7 +15976,11 @@ class AISolver:
 class UCampusBot:
 
     def __init__(self, config_path: str = 'config.json', skip_check: bool = False):
-        self.config = Config.from_json(config_path)
+        config = Config.from_json(config_path)
+        # 账号改由「账号管理」页选择后再登录；旧版 config.json 中的账号只用于首次导入。
+        self._legacy_credentials = (config.username, config.password)
+        self.config = dataclass_replace(config, username='', password='')
+        self.account_store = None
         self.browser = get_spec(self.config.browser)
         self._shutdown_event = threading.Event()
         self._background_threads = []
@@ -16195,65 +16267,63 @@ class UCampusBot:
             print(f" 启动 {self.browser.display_name} 超时（{str(exc)[:120]}），尝试兼容模式重试...")
             return self._start_browser(temp_dir, extra_args=self.COMPAT_BROWSER_ARGS)
 
+    def _open_account_store(self):
+        from unipus_helper.accounts import AccountStore, default_accounts_path
+        store = AccountStore(default_accounts_path())
+        try:
+            username, password = getattr(self, '_legacy_credentials', ('', ''))
+            if store.import_legacy(username, password):
+                logger.info("已把 config.json 中的账号导入账号管理")
+        except Exception as exc:
+            logger.warning(f"导入旧版账号失败: {str(exc)[:120]}")
+        return store
+
     def start(self, on_ui_ready=None):
         from unipus_helper.native_ui import NativeModernGUI
+        if self.account_store is None:
+            self.account_store = self._open_account_store()
         self.gui = NativeModernGUI(None, None, self, globals())
-
-        def start_browser_worker():
-            worker = threading.Thread(target=self._initialize_browser_runtime, daemon=True,
-                                      name="browser-startup")
-            self._browser_start_worker = worker
-            self._browser_starting = True
-            self._background_threads.append(worker)
-            worker.start()
+        self.gui.account_store = self.account_store
 
         try:
-            def on_ready():
-                if on_ui_ready is not None:
-                    on_ui_ready()
-                start_browser_worker()
-
-            self.gui.mainloop(on_ready=on_ready)
+            # 不再自动登录：用户在「账号管理」页选择账号后，才启动浏览器并登录。
+            self.gui.mainloop(on_ready=on_ui_ready)
         finally:
             self.request_shutdown()
 
         return True
+
+    def activate_account(self, username: str, password: str):
+        """切换到指定账号：按账号重建课程浏览器（各账号使用独立的浏览器配置目录），返回 (driver, solver)。
+
+        调用方随后调用 _login() 完成登录。"""
+        if self._shutdown_event.is_set():
+            raise RuntimeError("程序正在退出")
+        self.config = dataclass_replace(self.config, username=str(username or '').strip(),
+                                        password=str(password or ''))
+        self._browser_starting = True
+        try:
+            driver = self.restart_browser()
+        finally:
+            self._browser_starting = False
+        if self._shutdown_event.is_set():
+            self.driver = None
+            if self.popup_watcher is not None:
+                self.popup_watcher.stop()
+            try:
+                quit_driver(driver)
+            except Exception:
+                pass
+            raise RuntimeError("程序正在退出")
+        solver = AISolver(driver, self.config)
+        solver.on_login_refreshed = self._save_login_cookies
+        return driver, solver
 
     def request_shutdown(self):
         self._shutdown_event.set()
         self._browser_start_cancel.set()
         if self.popup_watcher is not None:
             self.popup_watcher.stop()
-
-    def _initialize_browser_runtime(self):
-        try:
-            driver = self._create_driver()
-            self._browser_starting = False
-            if self._shutdown_event.is_set() or self._browser_start_cancel.is_set():
-                try:
-                    quit_driver(driver)
-                except Exception:
-                    pass
-                return
-            solver = AISolver(driver, self.config)
-            solver.on_login_refreshed = self._save_login_cookies
-            self.driver = driver
-            self.popup_watcher = PopupWatcher(driver)
-            self.gui.driver = driver
-            self.gui.solver = solver
-            self.gui._add_log("课程浏览器已启动，正在连接 U校园…", "info")
-            workers = [
-                threading.Thread(target=self.popup_watcher.run, daemon=True, name="popup-watcher"),
-                threading.Thread(target=self._background_login_flow, daemon=True, name="ucampus-login"),
-            ]
-            self._background_threads.extend(workers)
-            for worker in workers:
-                worker.start()
-        except Exception as exc:
-            self._browser_starting = False
-            if not self._shutdown_event.is_set():
-                logger.error("后台启动课程浏览器失败: %s", exc, exc_info=True)
-                self.gui.show_startup_error(exc)
 
     def wait_for_shutdown(self):
         worker = self._browser_start_worker
@@ -16290,17 +16360,6 @@ class UCampusBot:
         self.popup_watcher = PopupWatcher(self.driver)
         threading.Thread(target=self.popup_watcher.run, daemon=True, name="popup-watcher").start()
         return self.driver
-
-    def _background_login_flow(self):
-        gui_log_queue.put(" 正在与 U校园 建立连接，请稍候...")
-        try:
-            success = self._login()
-        except Exception as exc:
-            if not self._shutdown_event.is_set():
-                logger.error(f"登录线程异常: {exc}", exc_info=True)
-            return
-        if success and not self._shutdown_event.is_set():
-            self.gui.after(0, self.gui.enable_scan_button)
 
     def _login(self) -> bool:
         try:

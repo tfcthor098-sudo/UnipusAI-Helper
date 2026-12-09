@@ -16,8 +16,11 @@ import urllib.request
 from datetime import datetime
 from types import SimpleNamespace
 
+from .accounts import mask_username
 from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
+from .homework import (answer_homework, is_homework_task, is_submitted_homework, read_homework_scores,
+                       scan_homework)
 from .log_sections import (build_incident_report, classify_section, environment_lines,
                            scrub_paths, section_title)
 from .task_grading import (confirm_task_score, keeps_confirmed_score, refresh_score_display, selectable_task,
@@ -60,6 +63,9 @@ class _ExceptionCapture(logging.Handler):
 
 
 class WorkbenchController(CourseCatalogMixin):
+    # 由 UCampusBot.start() 注入 AccountStore；为 None 时账号管理不可用。
+    account_store = None
+
     def __init__(self, driver=None, solver=None, bot=None, app_globals=None):
         self.driver, self.solver, self.bot = driver, solver, bot
         self._globals = app_globals or {}
@@ -85,8 +91,9 @@ class WorkbenchController(CourseCatalogMixin):
         self._ready = False
         self._operation = None
         self._worker = None
-        self._status = "正在登录"
+        self._status = "未登录"
         self._error = ""
+        self._active_account_id = None
         self._exclude_ungraded = False
         self._completed = 0
         self._total = 0
@@ -322,13 +329,14 @@ class WorkbenchController(CourseCatalogMixin):
                      for details, coverage in (t.get("_question_progress", ([], "")),)]
             config = getattr(self.bot, "config", SimpleNamespace(username="", model=""))
             username = str(getattr(config, "username", ""))
-            account = f"{username[:3]}••••{username[-4:]}" if len(username) > 7 else "已连接账号" if username else "未连接账号"
+            account = f"{username[:3]}••••{username[-4:]}" if len(username) > 7 else "已连接账号" if username else "未登录账号"
             return copy.deepcopy({
                 "version": self._globals.get("APP_VERSION", "3.9.20"),
                 "ready": self._ready, "busy": self._operation is not None, "operation": self._operation,
                 "status": self._status, "error": self._error,
                 "excludeUngraded": self._exclude_ungraded, "debug": bool(self._globals.get("DEBUG_MODE")),
                 "tasks": tasks, "logs": self._logs, "account": account,
+                "activeAccountId": getattr(self, "_active_account_id", None) or "",
                 "incidents": [{key: value for key, value in incident.items() if not key.startswith("_")}
                               for incident in getattr(self, "_incidents", [])],
                 "model": getattr(config, "model", "") or "未配置",
@@ -422,13 +430,19 @@ class WorkbenchController(CourseCatalogMixin):
         return {"ok": True}
 
     def start_action(self, action):
-        if action not in ("scan", "scan_unit", "run", "quick", "rescore"):
+        if action not in ("scan", "scan_unit", "scan_homework", "run", "quick", "rescore"):
             return {"ok": False, "error": "无法识别此操作。"}
         with self._lock:
             if self._closed.is_set() or not self._ready or self._operation:
                 return {"ok": False, "error": "请等待登录或当前操作完成。"}
             if action in ("run", "rescore") and not self._selected:
                 return {"ok": False, "error": "请先选择至少一项任务。"}
+            selected_tasks = [t for t in self._tasks if t["id"] in self._selected]
+            if action == "rescore" and selected_tasks and all(
+                    is_homework_task(t) and not is_submitted_homework(t) for t in selected_tasks):
+                return {"ok": False, "error": "所选作业都还没有提交，没有成绩可查。"}
+            if action == "run" and selected_tasks and all(is_submitted_homework(t) for t in selected_tasks):
+                return {"ok": False, "error": "所选作业都已提交，不能再次作答；可点「重新查分」读取分数。"}
             self._operation = action
             self._error = ""
             self._completed = 0
@@ -439,7 +453,8 @@ class WorkbenchController(CourseCatalogMixin):
             self._stop_requested.clear()
             if self.solver:
                 self.solver.clear_stop()
-            self._status = ("正在扫描" if action.startswith("scan")
+            self._status = ("正在扫描作业" if action == "scan_homework"
+                            else "正在扫描" if action.startswith("scan")
                             else "正在查分" if action == "rescore" else "正在处理")
             self._worker = threading.Thread(target=self._run_operation, args=(action,),
                                             daemon=True, name="course-operation")
@@ -448,7 +463,9 @@ class WorkbenchController(CourseCatalogMixin):
 
     def _run_operation(self, action):
         try:
-            if action.startswith("scan"):
+            if action == "scan_homework":
+                self._scan_homework()
+            elif action.startswith("scan"):
                 tasks = self.scan_tasks(current_unit_only=action == "scan_unit")
                 stopped = self._stop_requested.is_set() or (self.solver is not None and self.solver._should_stop())
                 if not tasks and not stopped:
@@ -460,10 +477,12 @@ class WorkbenchController(CourseCatalogMixin):
                         for index, task in enumerate(tasks):
                             task["id"] = f"task-{index}"
                             task["score_abnormal"] = self._is_redo_candidate(task, redo_threshold)
-                        self._tasks = tasks
-                        self._selected = {t["id"] for t in tasks if t.get("is_compulsory")
-                                          and t.get("status") != "done"
-                                          and selectable_task(t, self._exclude_ungraded)}
+                        homework = [t for t in self._tasks if is_homework_task(t)]
+                        kept = self._selected & {t["id"] for t in homework}
+                        self._tasks = homework + tasks
+                        self._selected = kept | {t["id"] for t in tasks if t.get("is_compulsory")
+                                                 and t.get("status") != "done"
+                                                 and selectable_task(t, self._exclude_ungraded)}
                         for task in tasks:
                             task.pop("redo_requested", None)
                     self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success", section="scan")
@@ -474,20 +493,40 @@ class WorkbenchController(CourseCatalogMixin):
             elif action == "rescore":
                 with self._lock:
                     selected = [t for t in self._tasks if t["id"] in self._selected]
-                self._rescore_tasks(selected)
+                homework = [t for t in selected if is_submitted_homework(t)]
+                unsubmitted = [t for t in selected if is_homework_task(t) and not is_submitted_homework(t)]
+                if unsubmitted:
+                    self._add_log(f"已跳过 {len(unsubmitted)} 项还没提交的作业，没有成绩可查。",
+                                  "warning", section="task")
+                course = [t for t in selected if not is_homework_task(t)]
+                if homework:
+                    self._rescore_homework(homework)
+                if course:
+                    self._rescore_tasks(course)
             else:
                 if action == "run":
                     with self._lock:
                         selected = [t for t in self._tasks if t["id"] in self._selected]
                         for task in selected:
                             task["_batch_initially_completed"] = task.get("status") == "done"
-                    batch_result = self.solver.process_selected_tabs(
-                        selected, on_task_done=self._task_done, on_task_skipped=self._task_skipped,
-                        on_task_skip_finished=self._task_skip_finished)
-                    if batch_result is False:
-                        raise RuntimeError("浏览器连接异常，批量处理已中断，当前和剩余任务保留勾选。"
-                                           "请检查浏览器，必要时点击「重启浏览器」，核对页面进度后再继续。")
-                    self._refresh_task_grades(selected_tasks=selected)
+                    submitted = [t for t in selected if is_submitted_homework(t)]
+                    if submitted:
+                        with self._lock:
+                            self._total = max(0, self._total - len(submitted))
+                        self._add_log(f"已跳过 {len(submitted)} 项已提交的作业：作业只能提交一次，不能再次作答。",
+                                      "warning", section="task")
+                    homework = [t for t in selected if is_homework_task(t) and not is_submitted_homework(t)]
+                    course = [t for t in selected if not is_homework_task(t)]
+                    if course:
+                        batch_result = self.solver.process_selected_tabs(
+                            course, on_task_done=self._task_done, on_task_skipped=self._task_skipped,
+                            on_task_skip_finished=self._task_skip_finished)
+                        if batch_result is False:
+                            raise RuntimeError("浏览器连接异常，批量处理已中断，当前和剩余任务保留勾选。"
+                                               "请检查浏览器，必要时点击「重启浏览器」，核对页面进度后再继续。")
+                        self._refresh_task_grades(selected_tasks=course)
+                    if homework:
+                        self._run_homework(homework)
                     for task in selected:
                         task.pop("redo_requested", None)
                         task.pop("_batch_initially_completed", None)
@@ -514,11 +553,112 @@ class WorkbenchController(CourseCatalogMixin):
             with self._lock:
                 self._operation = None
 
+    def _scan_homework(self):
+        """读取「我的作业」待作答、批阅中、已批阅，已批阅的同时读取分数。扫描后默认不勾选。"""
+        self._add_log("开始扫描「我的作业」：待作答、批阅中、已批阅，已批阅的作业同时读取分数。",
+                      section="scan")
+        found = scan_homework(self.driver, self._scan_stop_event())
+        stopped = self._stop_requested.is_set() or (self.solver is not None and self.solver._should_stop())
+        if stopped:
+            self._add_log("作业扫描已停止。", "warning", section="scan")
+            return
+        with self._lock:
+            for index, task in enumerate(found):
+                task["id"] = f"hw-{index}"
+            old_ids = {t["id"] for t in self._tasks if is_homework_task(t)}
+            self._selected.difference_update(old_ids)
+            self._tasks = found + [t for t in self._tasks if not is_homework_task(t)]
+        if not found:
+            self._add_log("「我的作业」三个列表里都没有作业。", section="scan")
+            return
+        counts = {tab: sum(t.get("_homework_tab") == tab for t in found)
+                  for tab in ("pending", "reviewing", "reviewed")}
+        scored = [t for t in found if t.get("_homework_tab") == "reviewed" and t.get("score") is not None]
+        message = (f"作业扫描完成：待作答 {counts['pending']} 项，批阅中 {counts['reviewing']} 项，"
+                   f"已批阅 {counts['reviewed']} 项（读到分数 {len(scored)} 项）。")
+        if counts["pending"]:
+            message += "作业提交后无法修改，默认不勾选，请确认后再勾选处理。"
+        self._add_log(message, "success", section="scan")
+        missing = counts["reviewed"] - len(scored)
+        if missing:
+            self._add_log(f"有 {missing} 项已批阅作业平台没有返回分数，可稍后勾选它点「重新查分」再试。",
+                          "warning", section="scan")
+
+    def _rescore_homework(self, tasks):
+        """已提交的作业：用「我的作业」列表接口读取状态和分数（只读）。"""
+        total = len(tasks)
+        with self._lock:
+            self._status = f"正在查作业分数（{total} 项）"
+        self._add_log(f"开始读取作业分数：共 {total} 项，从「我的作业」的批阅中、已批阅列表读取。", section="task")
+        found = read_homework_scores(self.driver, tasks, self._scan_stop_event())
+        if found is None:
+            if not (self._stop_requested.is_set() or self.solver._should_stop()):
+                self._add_log("没能读取「我的作业」列表接口，作业分数未更新。", "warning", section="task")
+            return
+        updated = reviewing = missing = 0
+        for task in tasks:
+            title = task.get("l1_title", "")
+            hit = found.get(task["id"])
+            if hit is None:
+                missing += 1
+                self._add_log(f"批阅中、已批阅列表里都没有找到作业：{title}", "warning", section="task")
+                continue
+            tab, score, item = hit
+            with self._lock:
+                previous = task.get("score")
+                task.update(_homework_tab=tab, _homework_id=str(item.get("id") or task.get("_homework_id") or ""),
+                            status="done", redo_unavailable=True)
+                if score is not None:
+                    task.update(score=score, score_source="homework_list", score_reason=None)
+                else:
+                    task.update(score_reason="HOMEWORK_REVIEWING" if tab == "reviewing" else "HOMEWORK_REPORT")
+            if tab == "reviewing":
+                reviewing += 1
+                self._add_log(f"作业还在批阅中，暂无分数：{title}", section="task")
+            elif score is None:
+                missing += 1
+                self._add_log(f"作业已批阅，但平台没有返回分数：{title}", "warning", section="task")
+            else:
+                updated += 1
+                change = f"（原 {previous:g} 分）" if type(previous) in (int, float) and previous != score else ""
+                self._add_log(f"作业分数：{title} {score:g} 分{change}", "success", section="task")
+        level = "warning" if missing else "success"
+        self._add_log(f"作业查分结束：读到分数 {updated} 项，批阅中 {reviewing} 项，未读到 {missing} 项。",
+                      level, section="task")
+
+    def _run_homework(self, tasks):
+        total = len(tasks)
+        for index, task in enumerate(tasks, 1):
+            if self._closed.is_set() or self._stop_requested.is_set() or self.solver._should_stop():
+                break
+            title = task.get("l1_title", "")
+            with self._lock:
+                self._status = f"正在处理作业 {index}/{total}"
+            print(f"\n  [作业 {index}/{total}] {title}")
+            try:
+                outcome = answer_homework(self.solver, task)
+            except Exception as exc:
+                if self.solver._is_fatal_driver_error(exc) or self.solver._is_window_closed_error(exc):
+                    raise RuntimeError("浏览器连接异常，作业处理已中断，当前和剩余作业保留勾选。"
+                                       "请到浏览器「我的作业」核对后再继续。") from exc
+                if self.logger:
+                    self.logger.error("作业处理异常: %s", exc, exc_info=True)
+                outcome = "error"
+            if outcome == "done":
+                self._task_done(task)
+            elif outcome == "skipped_no_ai":
+                task["skip_reason"] = "no_ai"
+                self._task_skipped(task)
+            elif not (self._stop_requested.is_set() or self.solver._should_stop()):
+                self._add_log(f"作业未提交，保留勾选：{title}。已填写的答案留在平台作答页，"
+                              "请到浏览器「我的作业」核对。", "warning", section="task")
+
     def _refresh_task_grades(self, *, selected_tasks=(), only_selected=False):
         if self._closed.is_set() or self._stop_requested.is_set() or self.solver._should_stop():
             return
         with self._lock:
             tasks = list(selected_tasks) if only_selected else list(self._tasks)
+        tasks = [task for task in tasks if not is_homework_task(task)]
         selected_ids = {task['id'] for task in selected_tasks}
         confirmed = 0
         not_scored = 0
@@ -663,6 +803,14 @@ class WorkbenchController(CourseCatalogMixin):
                 self._already_completed += 1
             else:
                 self._newly_completed += 1
+        if is_homework_task(task):
+            with self._lock:
+                # 已提交的作业移到「已批阅」查找（最新提交排在最前），不能再作答或重做。
+                task.update(_homework_tab="submitted", _homework_occurrence=0, redo_unavailable=True,
+                            score_reason="HOMEWORK_SUBMITTED")
+            self._add_log(f"已提交作业：{task.get('l1_title', '')}。批阅完成后勾选它并点「重新查分」，"
+                          "可读取分数。", "success")
+            return
         score = task.get("session_score")
         if task.get("_batch_initially_completed"):
             self._add_log(f"已重新处理此前完成的任务：{task.get('l1_title', '')}", "success")
@@ -728,10 +876,135 @@ class WorkbenchController(CourseCatalogMixin):
                 self._status = "正在停止"
         return {"ok": True}
 
+    # ---- 账号管理 ---------------------------------------------------------
+    def account_rows(self):
+        store = self.account_store
+        if store is None:
+            return []
+        with self._lock:
+            active_id = getattr(self, "_active_account_id", None)
+            logging_in = self._operation == "login"
+            ready = self._ready
+        rows = []
+        for account in store.accounts():
+            active = account["id"] == active_id
+            last_login = account.get("last_login")
+            rows.append({
+                "id": account["id"], "username": account["username"],
+                "maskedUsername": mask_username(account["username"]),
+                "label": account.get("label", ""),
+                "lastLogin": datetime.fromtimestamp(last_login).strftime("%Y-%m-%d %H:%M") if last_login else "",
+                "active": active and ready, "loggingIn": active and logging_in,
+            })
+        return rows
+
+    def add_account(self, username, password, label=""):
+        if self.account_store is None:
+            return {"ok": False, "error": "账号存储不可用。"}
+        try:
+            account = self.account_store.add(username, password, label)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        except OSError as exc:
+            return {"ok": False, "error": f"保存账号失败：{exc}"}
+        self._add_log(f"已添加账号 {mask_username(account['username'])}", "info", section="startup")
+        return {"ok": True, "id": account["id"]}
+
+    def _account_busy(self, account_id):
+        with self._lock:
+            return self._operation == "login" and account_id == getattr(self, "_active_account_id", None)
+
+    def update_account(self, account_id, username, password, label=""):
+        if self.account_store is None:
+            return {"ok": False, "error": "账号存储不可用。"}
+        if self._account_busy(account_id):
+            return {"ok": False, "error": "该账号正在登录，请稍后再修改。"}
+        try:
+            self.account_store.update(account_id, username, password, label)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        except OSError as exc:
+            return {"ok": False, "error": f"保存账号失败：{exc}"}
+        return {"ok": True, "notice": "账号已保存"}
+
+    def remove_account(self, account_id):
+        if self.account_store is None:
+            return {"ok": False, "error": "账号存储不可用。"}
+        if self._account_busy(account_id):
+            return {"ok": False, "error": "该账号正在登录，请稍后再删除。"}
+        try:
+            removed = self.account_store.remove(account_id)
+        except OSError as exc:
+            return {"ok": False, "error": f"删除账号失败：{exc}"}
+        if not removed:
+            return {"ok": False, "error": "账号不存在，可能已被删除。"}
+        return {"ok": True, "notice": "账号已删除"}
+
+    def login_account(self, account_id):
+        store = self.account_store
+        account = store.get(account_id) if store is not None else None
+        if account is None:
+            return {"ok": False, "error": "账号不存在，请刷新后重试。"}
+        if not account.get("password"):
+            return {"ok": False, "error": "该账号没有保存密码，请先编辑账号补全密码。"}
+        with self._lock:
+            if self._closed.is_set() or self._operation:
+                return {"ok": False, "error": "请等待当前操作完成。"}
+            if self._ready and account_id == getattr(self, "_active_account_id", None):
+                return {"ok": True, "notice": "当前已登录该账号"}
+            self._ready = False
+            self._error = ""
+            self._status = "正在登录"
+            self._operation = "login"
+            self._active_account_id = account_id
+            self._tasks = []
+            self._selected = set()
+            self._stop_requested.clear()
+            self._worker = threading.Thread(target=self._login_account, args=(account,), daemon=True,
+                                            name="account-login")
+            self._worker.start()
+        self._add_log(f"正在登录账号 {mask_username(account['username'])}，启动课程浏览器…", section="startup")
+        return {"ok": True}
+
+    def _login_account(self, account):
+        succeeded = False
+        try:
+            if not self.bot or not hasattr(self.bot, "activate_account"):
+                raise RuntimeError("当前环境不支持切换账号。")
+            driver, solver = self.bot.activate_account(account["username"], account["password"])
+            with self._lock:
+                self.driver = driver
+                self.solver = solver
+            self._add_log("课程浏览器已启动，正在连接 U校园…", section="startup")
+            if not self.bot._login():
+                raise RuntimeError("登录没有完成：请查看运行日志；如遇验证码，请在课程浏览器中手动完成后重新登录。")
+            with self._lock:
+                self._status = "就绪"
+                self._error = ""
+            succeeded = True
+            try:
+                self.account_store.mark_login(account["id"])
+            except OSError:
+                pass
+            self._add_log("账号登录成功，等待扫描课程。", "success", section="startup")
+        except Exception as exc:
+            if self._closed.is_set():
+                return
+            with self._lock:
+                self._status = "登录失败"
+                self._error = self._redact(exc)[:250]
+            self._add_log(f"登录失败：{exc}", "error", section="startup", exc=exc)
+        finally:
+            with self._lock:
+                self._operation = None
+                self._ready = succeeded and not self._closed.is_set()
+
     def restart_browser(self):
         with self._lock:
             if self._closed.is_set() or self._operation:
                 return {"ok": False, "error": "请等待当前操作完成。"}
+            if self.account_store is not None and not getattr(self, "_active_account_id", None):
+                return {"ok": False, "error": "请先在「账号管理」中选择账号并登录。"}
             self._ready = False
             self._error = ""
             self._status = "正在重启浏览器"

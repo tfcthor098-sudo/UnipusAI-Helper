@@ -75,6 +75,10 @@ SCORE_REASONS = {
     'RECORD_REQUEST': '学习记录请求失败，未收到可用响应。',
     'RECORD_UNIT': '平台未返回此单元的学习记录。',
     'RECORD_BROWSER': '浏览器读取学习记录时发生异常。',
+    'HOMEWORK': '老师布置的作业，还没有提交；提交并批阅后可勾选它点「重新查分」读取分数。',
+    'HOMEWORK_REVIEWING': '作业已提交，老师批阅中，暂无成绩。',
+    'HOMEWORK_REPORT': '作业已批阅，但平台没有返回分数；可勾选后点「重新查分」再试。',
+    'HOMEWORK_SUBMITTED': '作业已提交；批阅完成后勾选它点「重新查分」可读取分数。',
 }
 
 

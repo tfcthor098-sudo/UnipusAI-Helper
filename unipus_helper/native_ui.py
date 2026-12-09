@@ -120,10 +120,6 @@ class ConfigEditor(QObject):
                 continue
             if key in data:
                 data[key] = str(data[key]).strip()
-        missing = [label for key, label in (("username", "账号"), ("password", "密码")) if not data.get(key)]
-        if missing:
-            self.saved.emit("请填写必填项：" + "、".join(missing), False)
-            return
         ai_fields = (("api_key", "API Key"), ("base_url", "API 地址"), ("model", "模型名称"))
         filled_ai = [key for key, _ in ai_fields if data.get(key)]
         if 0 < len(filled_ai) < len(ai_fields):
@@ -315,6 +311,7 @@ class NativeBridge(QObject):
     changed = Signal()
     unitsChanged = Signal()
     noticeChanged = Signal()
+    accountsChanged = Signal()
 
     def __init__(self, controller, parent=None):
         super().__init__(parent)
@@ -328,6 +325,7 @@ class NativeBridge(QObject):
         self._filter = "all"
         self._query = ""
         self._notice = ""
+        self._accounts = []
         self.task_model = TaskListModel(self)
         self.refresh()
         self.timer = QTimer(self)
@@ -363,11 +361,41 @@ class NativeBridge(QObject):
     def notice(self):
         return self._notice
 
+    @Property("QVariantList", notify=accountsChanged)
+    def accounts(self):
+        return self._accounts
+
     def _result(self, result):
         if not result.get("ok"):
             self._notice = result.get("error", "操作未完成，请重试")
             self.noticeChanged.emit()
+        elif result.get("notice"):
+            self._notice = result["notice"]
+            self.noticeChanged.emit()
         self.refresh(force=True)
+
+    @Slot(str, str, str, result=str)
+    def addAccount(self, username, password, label):
+        """成功返回空字符串，失败返回错误提示（由对话框就地显示）。"""
+        result = self.controller.add_account(username, password, label)
+        self.refresh(force=True)
+        return "" if result.get("ok") else result.get("error", "保存失败")
+
+    @Slot(str, str, str, str, result=str)
+    def updateAccount(self, account_id, username, password, label):
+        result = self.controller.update_account(account_id, username, password, label)
+        self.refresh(force=True)
+        return "" if result.get("ok") else result.get("error", "保存失败")
+
+    @Slot(str)
+    def removeAccount(self, account_id):
+        self._result(self.controller.remove_account(account_id))
+
+    @Slot(str, result=bool)
+    def loginAccount(self, account_id):
+        result = self.controller.login_account(account_id)
+        self._result(result)
+        return bool(result.get("ok"))
 
     @Slot()
     def dismissNotice(self):
@@ -476,6 +504,10 @@ class NativeBridge(QObject):
 
     @Slot()
     def refresh(self, force=False):
+        accounts = self.controller.account_rows() if hasattr(self.controller, "account_rows") else []
+        if accounts != self._accounts:
+            self._accounts = accounts
+            self.accountsChanged.emit()
         state = self.controller.snapshot()
         if not force and state == self._raw_state:
             return

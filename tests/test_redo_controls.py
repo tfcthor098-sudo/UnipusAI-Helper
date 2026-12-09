@@ -98,6 +98,30 @@ class RedoOutcomeTests(unittest.TestCase):
         self.assertFalse(solver._prepare_selected_low_score_redo('Quiz'))
         self.assertEqual(solver._prepare_completed_task_redo.call_count, 1)
 
+    def test_unconfirmed_redo_entry_reports_last_page_controls(self):
+        solver = self._low_score_solver()
+        solver.REDO_ENTRY_WAIT_SECONDS = 0.02
+        solver._is_publish_page = Mock(return_value=False)
+
+        def scan(*_args, **_kwargs):
+            solver._last_redo_entry_diag = {
+                'url': 'https://ucontent.unipus.cn/pc.html', 'iframes': 0, 'matched': 0,
+                'controls': ['button.submit-btn:"答案"', 'div.btn-next:"下一页"']}
+            return None
+
+        solver._prepare_completed_task_redo = Mock(side_effect=scan)
+        with patch('UnipusAI_Helper.logger') as log, patch('builtins.print') as out:
+            self.assertFalse(solver._prepare_selected_low_score_redo('Country profile'))
+        logged = ' '.join(str(arg) for arg in log.warning.call_args.args)
+        self.assertIn('pc.html', logged)
+        self.assertIn('button.submit-btn:"答案"', logged)
+        self.assertTrue(any('重做入口诊断' in str(call.args[0]) for call in out.call_args_list))
+
+    def test_redo_entry_script_regexes_use_single_backslashes(self):
+        # 原始字符串里写成 \\s 时，浏览器拿到的正则会去匹配“反斜杠+s”，空白处理全部失效。
+        self.assertNotIn(r'\\s', AISolver.REDO_ENTRY_JS)
+        self.assertIn(r'/\s+/g', AISolver.REDO_ENTRY_JS)
+
 
 @unittest.skipUnless(os.environ.get('UNIPUS_TEST_CHROMEDRIVER'),
                      'Set UNIPUS_TEST_CHROMEDRIVER to run local Chrome fixtures')
@@ -139,6 +163,7 @@ class RedoControlsBrowserTests(unittest.TestCase):
             self.assertIs(solver._prepare_completed_task_redo(roots=roots), expected)
         self.assertEqual(self.driver.execute_script('return window.clicked;'),
                          [clicked] if clicked else [])
+        return solver
 
     def test_explicit_resubmission_labels_are_recognized(self):
         for label in ('重新提交', '再次提交', '重新作答'):
@@ -164,6 +189,23 @@ class RedoControlsBrowserTests(unittest.TestCase):
         ):
             with self.subTest(controls=controls):
                 self.check_controls(controls, expected=None)
+
+    def test_spaced_two_character_labels_are_recognized(self):
+        self.check_controls('<button id="redo" class="ant-btn"><span id="redo-text">重 做</span></button>',
+                            expected=True, clicked='redo')
+        self.check_controls('<button id="redo">重 新 作 答</button>', expected=True, clicked='redo')
+
+    def test_legacy_div_button_class_is_recognized(self):
+        self.check_controls('<div class="btns-submit"><div class="redo-btn" id="redo">重新作答</div></div>',
+                            expected=True, clicked='redo')
+
+    def test_unconfirmed_scan_collects_visible_controls(self):
+        solver = self.check_controls('<button class="submit-btn">答 案</button><a class="btn-next">下一页</a>',
+                                     expected=None)
+        diag = solver._last_redo_entry_diag
+        self.assertEqual(diag['matched'], 0)
+        self.assertTrue(any('submit-btn' in item and '答 案' in item for item in diag['controls']))
+        self.assertTrue(any('下一页' in item for item in diag['controls']))
 
     def test_explicit_restriction_marks_redo_unavailable(self):
         self.check_controls('<p>该任务不可重做</p>', expected=False)

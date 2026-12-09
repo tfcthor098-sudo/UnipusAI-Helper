@@ -135,6 +135,14 @@ def main() -> int:
         errors = [error.toString() for error in main_component.errors()]
         raise RuntimeError(f"Main.qml 界面实例化失败：{errors}")
     QTest.qWait(80)
+    # 启动默认显示账号管理页；确认它在，再切到课程任务页检查低分重做入口。
+    account_page = main_window.findChild(QQuickItem, "accountManager")
+    report["account_page"] = bool(account_page is not None and account_page.isVisible()
+                                  and main_window.property("currentPage") == 2)
+    if not report["account_page"]:
+        raise RuntimeError("启动后没有默认显示账号管理页")
+    main_window.setProperty("currentPage", 0)
+    QTest.qWait(80)
     redo_button = main_window.findChild(QQuickItem, "selectLowScore")
     if redo_button is None or not redo_button.isEnabled():
         raise RuntimeError("低分重做入口不存在或未启用")

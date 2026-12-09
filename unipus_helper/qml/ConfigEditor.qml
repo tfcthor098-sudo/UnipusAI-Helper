@@ -49,7 +49,7 @@ ApplicationWindow {
             Layout.fillWidth: true
             spacing: 5
             UiText { text: "配置"; font.pixelSize: 26; font.weight: Font.DemiBold }
-            UiText { text: configEditor.firstRun ? "请先填写账号和密码（大模型接口为可选项）" : "设置账号、模型和浏览器，保存后重新启动生效"; color: Theme.muted; font.pixelSize: 13 }
+            UiText { text: configEditor.firstRun ? "设置模型和浏览器（均可稍后修改）；账号请在主界面的「账号管理」中添加" : "设置模型和浏览器，保存后重新启动生效；账号请在「账号管理」中维护"; color: Theme.muted; font.pixelSize: 13 }
         }
         ScrollView {
             id: scroll
@@ -73,8 +73,6 @@ ApplicationWindow {
                         Repeater {
                             id: fields
                             model: [
-                                { key: "username", label: "账号 *", hint: "输入 U校园AI版账号" },
-                                { key: "password", label: "密码 *", hint: "输入 U校园AI版密码" },
                                 { key: "url", label: "登录地址", hint: "U校园登录地址" },
                                 { key: "api_key", label: "API Key", hint: "AI 作答需要填写 API Key" },
                                 { key: "base_url", label: "API 地址", hint: "兼容 OpenAI 的接口地址" },

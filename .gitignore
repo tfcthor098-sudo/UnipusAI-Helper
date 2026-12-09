@@ -32,3 +32,6 @@ docs/answer-api.md
 
 # 浏览器固定配置目录（保存 U校园 登录会话，含 cookie）
 browser_profile/
+
+# 账号管理保存的账号密码（默认在 %LOCALAPPDATA%，无该变量时退回程序目录）
+accounts.json

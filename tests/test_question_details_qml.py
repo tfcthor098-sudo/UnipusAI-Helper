@@ -55,6 +55,7 @@ class QuestionDetailsQmlTests(unittest.TestCase):
         engine.load(QUrl.fromLocalFile(str(QML_DIR / "Main.qml")))
         self.assertTrue(engine.rootObjects(), warnings)
         window = engine.rootObjects()[0]
+        window.setProperty("currentPage", 0)  # 启动默认是账号管理页；这里模拟已登录后查看课程任务
         self.addCleanup(window.close)
         self.addCleanup(engine.deleteLater)
         QTest.qWait(80)

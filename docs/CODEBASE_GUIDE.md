@@ -11,8 +11,10 @@ UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，�
 ```text
 UnipusAI_Helper.py (__main__)
   -> Config.from_json() / UCampusBot
-  -> 环境检查、创建浏览器、登录
-  -> AISolver + NativeModernGUI
+  -> 环境检查、打开账号存储（AccountStore）
+  -> NativeModernGUI（默认显示「账号管理」页，不自动登录）
+  -> 用户选择账号 -> WorkbenchController.login_account()
+  -> UCampusBot.activate_account() 按账号创建浏览器 + AISolver -> _login()
   -> QML 操作 -> NativeBridge -> WorkbenchController
   -> CourseCatalogMixin.scan_tasks() 扫描任务
   -> AISolver.process_selected_tabs() 批量处理
@@ -27,8 +29,10 @@ UnipusAI_Helper.py (__main__)
 | 位置 | 主要职责 | 常见修改场景 |
 | --- | --- | --- |
 | `UnipusAI_Helper.py` | 主程序入口；配置模型；Selenium 登录；题目模型、解析策略、提示构造、答案执行；音视频/讨论等处理器；批量求解；发布型播放器适配 | 登录、题型识别、答案生成/填入、提交确认、重做、媒体处理 |
+| `unipus_helper/accounts.py` | 「账号管理」保存的账号（账号、密码、备注）读写、校验与旧版 `config.json` 账号一次性导入 | 账号保存、去重、导入问题 |
 | `unipus_helper/native_ui.py` | 配置读写与校验、Qt 模型、Python/QML 桥接、原生窗口启动 | 配置保存、界面状态与后端不同步、Qt 启动问题 |
 | `unipus_helper/workbench_controller.py` | 工作台状态、任务选择、异步扫描/执行、停止/重启、日志与脱敏 | 任务调度、停止后续跑、状态/日志不一致、浏览器重启 |
+| `unipus_helper/homework.py` | 「我的作业」：待作答/批阅中/已批阅三个列表扫描、通过平台列表接口读取状态与分数（接口不可用时退回读卡片）、打开作答页（新标签页）、按平台弹窗确认提交；答题复用 `AISolver._process_current_tab_content()`，经 `_page_submit_override` 换成作业专用提交 | 作业扫不到、打不开、提交弹窗没处理 |
 | `unipus_helper/course_catalog.py` | 扫描课程目录、单元切换、任务状态和目录 DOM 读取 | 扫描不到课/任务、单元切换错误、课程目录结构变化 |
 | `unipus_helper/task_grading.py` | 将学习记录匹配到扫描任务，汇总计分、得分、进度及筛选条件 | 计分/得分/进度显示不正确，计分任务筛选异常 |
 | `unipus_helper/browser.py` | Edge/Chrome 规格、安装路径探测、Selenium 后端选择和退出 | 浏览器选择、路径探测或后端切换 |
@@ -61,7 +65,7 @@ UnipusAI_Helper.py (__main__)
 | 现象 | 建议检查顺序 |
 | --- | --- |
 | 程序打不开、配置未生效 | `UnipusAI_Helper.py` 的入口与 `Config.from_json()` -> `UCampusBot` 初始化 -> `unipus_helper/native_ui.py` 的 `ConfigEditor.save()`；确认改的是本地 `config.json` 还是模板 `config.example.json` |
-| 浏览器打不开、登录失败、登录后未就绪 | `UCampusBot._ensure_environment()` / `_create_driver()` / `_login()` -> `unipus_helper/browser.py` -> 环境检查；再看日志里的 Selenium 错误 |
+| 浏览器打不开、登录失败、登录后未就绪 | 账号管理页「登录该账号」-> `WorkbenchController.login_account()` -> `UCampusBot.activate_account()` -> `UCampusBot._ensure_environment()` / `_create_driver()` / `_login()` -> `unipus_helper/browser.py` -> 环境检查；再看日志里的 Selenium 错误 |
 | 扫描不到课程、漏任务、重复任务 | `unipus_helper/course_catalog.py` 的 `scan_tasks()`、`_scan_course_directory()`、单元选择逻辑 -> 页面路由与 DOM 选择器 -> `unipus_helper/workbench_controller.py` 的扫描结果装载 |
 | 任务状态、计分、成绩显示错误 | `unipus_helper/task_grading.py` 的记录匹配与汇总 -> `course_catalog.py` 的数据采集 -> `WorkbenchController.snapshot()` -> `NativeBridge.refresh()` |
 | 某题识别错类型、漏识别或识别出重复题 | 先确定播放器类型；一般页面检查 `QuestionParser.strategies` 顺序及对应策略的 `can_parse()` / `parse()`，再看 `parse_all()` 的容器筛选；发布型页面检查 `PublishQuestionParser` 的题组和题型解析 |

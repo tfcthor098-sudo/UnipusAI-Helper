@@ -20,7 +20,8 @@ ApplicationWindow {
     palette.buttonText: Theme.ink
     palette.highlight: Theme.accentFill
     palette.highlightedText: "white"
-    property int currentPage: 0
+    // 0 课程任务 · 1 运行日志 · 2 账号管理（启动后默认显示账号管理，由用户选择账号登录）
+    property int currentPage: 2
     readonly property int pageMargin: width < 1100 ? 20 : 28
     readonly property bool compactHeight: height < 720
     readonly property var appState: workbench.state
@@ -48,7 +49,23 @@ ApplicationWindow {
         returnToTasksWhenIdle = false
         if (appState.status === "就绪" && !appState.error) currentPage = 0
     }
-    onAppStateChanged: finishProcessingNavigation()
+    onAppStateChanged: { finishProcessingNavigation(); finishLoginNavigation() }
+
+    // 登录成功后自动切到「课程任务」；登录失败则留在账号管理页。
+    property bool goToTasksAfterLogin: false
+    function finishLoginNavigation() {
+        if (!goToTasksAfterLogin || !appState || appState.busy) return
+        goToTasksAfterLogin = false
+        if (appState.ready) currentPage = 0
+    }
+    function loginAccount(accountId) {
+        const account = (workbench.accounts || []).find(item => item.id === accountId)
+        if (account && account.active) { currentPage = 0; return }
+        if (!workbench.loginAccount(accountId)) return
+        workbench.chooseLogSection("startup")
+        goToTasksAfterLogin = true
+        finishLoginNavigation()
+    }
 
     function startProcessing(action) {
         if (!workbench.start(action)) return
@@ -94,6 +111,7 @@ ApplicationWindow {
                     Image { source: "icons/app.svg"; sourceSize.width: 80; sourceSize.height: 80; Layout.preferredWidth: 32; Layout.preferredHeight: 32 }
                     UiText { objectName: "projectName"; text: "UnipusAI-Helper"; font.pixelSize: window.width < 1100 ? 16 : 17; font.weight: Font.DemiBold; Layout.fillWidth: true }
                 }
+                NavItem { objectName: "accountsPage"; Layout.fillWidth: true; text: "账号管理"; iconName: "account"; selected: window.currentPage === 2; onClicked: window.currentPage = 2 }
                 NavItem { objectName: "tasksPage"; Layout.fillWidth: true; text: "课程任务"; iconName: "list"; selected: window.currentPage === 0; onClicked: window.currentPage = 0 }
                 NavItem { objectName: "logsPage"; Layout.fillWidth: true; text: "运行日志"; iconName: "logs"; selected: window.currentPage === 1; onClicked: window.currentPage = 1 }
                 NavItem { objectName: "settingsPage"; Layout.fillWidth: true; text: "配置"; iconName: "page"; selected: false; onClicked: { settingsWindow.show(); settingsWindow.raise(); settingsWindow.requestActivate() } }
@@ -183,10 +201,11 @@ ApplicationWindow {
                 ColumnLayout {
                     Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
                     UiText {
-                        text: window.currentPage === 1 ? "运行日志" : workbench.activeUnit === "all" ? "全部课程任务" : workbench.activeUnit
+                        text: window.currentPage === 2 ? "账号管理" : window.currentPage === 1 ? "运行日志" : workbench.activeUnit === "all" ? "全部课程任务" : workbench.activeUnit
                         font.pixelSize: window.compactHeight ? 28 : 30; font.weight: Font.DemiBold; Layout.fillWidth: true
                     }
                     UiText { visible: window.currentPage === 0 && summary.unitTitle !== ""; text: summary.unitTitle; color: Theme.secondary; font.pixelSize: 13; Layout.fillWidth: true }
+                    UiText { visible: window.currentPage === 2; text: "选择一个已保存的账号登录，可随时切换"; color: Theme.secondary; font.pixelSize: 13; Layout.fillWidth: true }
                 }
                 AccountSummary {
                     objectName: "accountDetails"; Layout.fillWidth: false; Layout.preferredWidth: window.width < 1100 ? 296 : 352
@@ -205,6 +224,7 @@ ApplicationWindow {
                 counts: summary.counts; compact: window.width < 1100 || window.compactHeight
             }
             RowLayout {
+                visible: window.currentPage !== 2
                 Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16; spacing: 12
                 ActionButton {
                     objectName: "scanAll"; visible: window.currentPage === 0; text: "扫描全部单元"; iconName: "refresh"; implicitHeight: window.compactHeight ? 36 : 40
@@ -214,6 +234,10 @@ ApplicationWindow {
                 ActionButton {
                     objectName: "scanUnit"; visible: window.currentPage === 0; text: "扫描当前单元"; iconName: "layers"; implicitHeight: window.compactHeight ? 36 : 40
                     hint: "读取课程浏览器当前所在的单元"; enabled: window.appState.ready && !window.busy; onClicked: workbench.start("scan_unit")
+                }
+                ActionButton {
+                    objectName: "scanHomework"; visible: window.currentPage === 0; text: "扫描我的作业"; iconName: "list"; implicitHeight: window.compactHeight ? 36 : 40
+                    hint: "读取「我的作业」的待作答、批阅中、已批阅，已批阅的同时读取分数；作业提交后无法修改，扫描后默认不勾选"; enabled: window.appState.ready && !window.busy; onClicked: workbench.start("scan_homework")
                 }
                 ActionButton {
                     objectName: "processPage"; visible: window.currentPage === 0; text: "处理当前页"; iconName: "page"; implicitHeight: window.compactHeight ? 36 : 40
@@ -350,8 +374,13 @@ ApplicationWindow {
                         ColumnLayout {
                             anchors.centerIn: parent; width: Math.min(400, parent.width - 64); spacing: 12
                             visible: taskList.count === 0
-                            UiText { text: summary.total ? "没有匹配的任务" : window.appState.ready ? "还没有课程任务" : "等待 U 校园登录"; font.pixelSize: 18; font.weight: Font.Medium; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
-                            UiText { text: summary.total ? "试试其他关键词，或清除搜索与筛选" : window.appState.ready ? "在课程浏览器中打开目录，然后扫描课程" : "请在课程浏览器中完成登录"; color: Theme.muted; font.pixelSize: 13; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap }
+                            UiText { text: summary.total ? "没有匹配的任务" : window.appState.ready ? "还没有课程任务" : window.appState.operation === "login" ? "正在登录 U 校园" : "尚未登录账号"; font.pixelSize: 18; font.weight: Font.Medium; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
+                            UiText { text: summary.total ? "试试其他关键词，或清除搜索与筛选" : window.appState.ready ? "在课程浏览器中打开目录，然后扫描课程" : window.appState.operation === "login" ? "如出现验证码，请在课程浏览器中手动完成验证" : "请先在「账号管理」中选择账号并登录"; color: Theme.muted; font.pixelSize: 13; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap }
+                            ActionButton {
+                                objectName: "gotoAccounts"; visible: !summary.total && !window.appState.ready && !window.busy
+                                Layout.alignment: Qt.AlignHCenter; text: "前往账号管理"; iconName: "account"; primary: true
+                                onClicked: window.currentPage = 2
+                            }
                             ActionButton {
                                 objectName: "resetTaskFilters"; visible: summary.total > 0
                                 Layout.alignment: Qt.AlignHCenter; text: "清除搜索与筛选"; hint: "保留当前单元和已选任务"
@@ -360,6 +389,15 @@ ApplicationWindow {
                         }
                     }
                 }
+            }
+            AccountManager {
+                id: accountManager; objectName: "accountManager"
+                visible: window.currentPage === 2
+                Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0
+                accounts: workbench.accounts; busy: window.busy; compact: window.compactHeight
+                loggingIn: window.appState.operation === "login"; status: window.appState.status || ""
+                onLoginRequested: function(accountId) { window.loginAccount(accountId) }
+                onLogsRequested: window.currentPage = 1
             }
             Rectangle {
                 visible: window.currentPage === 1; Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0
@@ -376,16 +414,34 @@ ApplicationWindow {
                 }
             }
             Rectangle {
-                objectName: "taskActions"; visible: window.currentPage === 0 || window.busy
+                objectName: "taskActions"; visible: window.currentPage === 0 || (window.busy && window.currentPage === 1)
                 Layout.fillWidth: true; Layout.preferredHeight: window.compactHeight ? 64 : 76
                 Layout.topMargin: window.compactHeight ? 12 : 16; Layout.bottomMargin: 16
                 radius: 12; color: Theme.surface; border.color: Theme.subtleLine
                 RowLayout {
                     anchors.fill: parent; anchors.leftMargin: 20; anchors.rightMargin: 16; spacing: window.width < 1100 ? 16 : 20
                     Rectangle {
+                        objectName: "selectionToggle"
                         visible: window.width >= 1100; width: 28; height: 28; radius: 6
                         color: window.busy ? Theme.navigation : summary.selected > 0 ? Theme.accentFill : Theme.raised
+                        border.width: window.busy || summary.selected > 0 ? 0 : 1; border.color: Theme.line
                         Icon { anchors.centerIn: parent; name: window.busy ? "play" : "check"; width: 20; height: 20; white: true; visible: window.busy || summary.selected > 0 }
+                        // 总勾选框：有已选任务时点击取消全部所选，没有时勾选当前列表里可选的任务。
+                        readonly property bool clickable: window.currentPage === 0 && !window.busy
+                                                          && (summary.selected > 0 || summary.selectableVisible > 0)
+                        function activate() {
+                            if (!clickable) return
+                            if (summary.selected > 0) workbench.clearSelection()
+                            else workbench.toggleVisible()
+                        }
+                        MouseArea {
+                            id: selectionToggleArea; anchors.fill: parent; hoverEnabled: true
+                            enabled: parent.clickable; cursorShape: Qt.PointingHandCursor
+                            onClicked: parent.activate()
+                        }
+                        ToolTip.visible: selectionToggleArea.containsMouse
+                        ToolTip.text: summary.selected > 0 ? "取消全部所选（含其他单元和被筛选隐藏的任务）" : "勾选当前列表中可选的任务"
+                        ToolTip.delay: 650
                     }
                     ColumnLayout {
                         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
@@ -431,7 +487,7 @@ ApplicationWindow {
                         objectName: "startTasks"; Layout.preferredWidth: window.width < 1100 ? 136 : 164; implicitHeight: window.compactHeight ? 40 : 44
                         text: window.appState.status === "正在停止" ? "正在停止…" : window.busy ? "停止处理" : "开始处理"
                         iconName: window.busy ? "stop" : "play"; primary: !window.busy; destructive: window.busy
-                        enabled: window.appState.status !== "正在停止" && (window.busy || (window.appState.ready && summary.selected > 0))
+                        enabled: window.appState.status !== "正在停止" && window.appState.operation !== "login" && (window.busy || (window.appState.ready && summary.selected > 0))
                         onClicked: window.busy ? workbench.stop() : window.startProcessing("run")
                     }
                 }

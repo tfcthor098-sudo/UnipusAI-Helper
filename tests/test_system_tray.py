@@ -7,7 +7,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QObject, Property, QUrl, Signal
+from PySide6.QtCore import QObject, Property, QPointF, Qt, QUrl, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickItem
@@ -67,6 +67,7 @@ class SystemTrayTests(unittest.TestCase):
         engine.load(QUrl.fromLocalFile(str(QML_DIR / "Main.qml")))
         self.assertTrue(engine.rootObjects(), warnings)
         window = engine.rootObjects()[0]
+        window.setProperty("currentPage", 0)  # 启动默认是账号管理页；这里模拟已登录后查看课程任务
         self.addCleanup(engine.deleteLater)
         self.addCleanup(lambda: (window.setProperty("allowQuit", True), window.close()))
         QTest.qWait(50)
@@ -146,6 +147,21 @@ class SystemTrayTests(unittest.TestCase):
         self.assertEqual(set(controller.cleared[-1][1]), {"a", "b", "c"})
         self.assertEqual(bridge.summary["selected"], 0)
         self.assertFalse(button.isVisible())
+
+    def test_bottom_bar_check_box_clears_selection_on_mouse_click(self):
+        controller = SelectionController(self.make_state({"a", "c"}))
+        window, bridge = self.load_window(controller)
+        window.setWidth(1280)
+        QTest.qWait(30)
+        toggle = window.findChild(QQuickItem, "selectionToggle")
+        self.assertIsNotNone(toggle)
+        self.assertTrue(toggle.isVisible())
+        center = toggle.mapToScene(QPointF(toggle.width() / 2, toggle.height() / 2)).toPoint()
+        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, center)
+        QTest.qWait(30)
+        self.assertEqual(controller.cleared[-1][0], "none")
+        self.assertEqual(set(controller.cleared[-1][1]), {"a", "b", "c"})
+        self.assertEqual(bridge.summary["selected"], 0)
 
 
 if __name__ == "__main__":  # pragma: no cover
