@@ -1,0 +1,81 @@
+# 项目交接与工作记录（Handoff）
+
+本目录用于记录**每次代码修改后的工作交接文档**，帮助新开对话的模型（Gemini / Claude）在几分钟内接手项目，而不必每次都从头通读整个代码库。
+
+- **静态架构与问题定位入口**：见 [../CODEBASE_GUIDE.md](../CODEBASE_GUIDE.md)
+- **协作与交付总则**：见 [../../AGENTS.md](../../AGENTS.md) 与 [../../GEMINI.md](../../GEMINI.md)
+
+---
+
+## 新开对话快速上手顺序
+
+1. 先读本文件的「当前项目状态快照」与「工作记录索引」中最近 1~2 条记录。
+2. 跑一次 `git status` 与 `git diff --stat`，确认工作区当前分支与未提交改动（可能来自用户或另一位助手，切勿覆盖或清理）。
+3. 结合 [../CODEBASE_GUIDE.md](../CODEBASE_GUIDE.md) 按模块和函数名直接定位，仅按需读取相关代码片段。
+
+---
+
+## 当前项目状态快照
+
+- **最后更新**：2026-12-09
+- **当前分支**：`feat/fast-startup-and-study-features`
+- **最近提交基线**：
+  - `1ea3422`：运行日志支持框选/多选并复制所选行；新增 `GEMINI.md` 协作说明
+  - `4f853ca`：答题时课程浏览器不再弹到前台抢占桌面（`unipus_helper/window_guard.py`）
+  - `cb14055`：账号管理与「我的作业」，修复旧版页面重做入口识别
+  - `efbbffa`：低分重做入口、手动重新查分、SSO 自动重登与单元测试提交改进
+- **当前未提交改动**：
+  - 无正式代码未提交改动（前序 SSO 自动重登修复、交接文档体系与本次运行日志分区拆分均已完成测试、重新打包并提交）。
+- **工作区既有未跟踪文件（用户本地调试/启动文件，严禁误删或提交）**：
+  - `_debug/`、`_selftest.py`、`headless_*.py`、`submit_probe.py`、`启动U校园助手.bat`
+- **本地运行与测试提示**：
+  - 单元测试命令：`.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"`
+  - 无头浏览器 DOM 测试需要设置 `UNIPUS_TEST_CHROMEDRIVER`（当前本地缓存路径示例：`D:\Taking courses\UnipusAI-Helper\logs\selenium_cache\chromedriver\win64\158.0.8127.107\chromedriver.exe`）
+  - **重要**：用户当前实际运行的是打包版 `dist\UnipusAI-Helper-Redo-FastStartup\UnipusAI-Helper-Redo-FastStartup.exe`（不是直接跑源码）。修改代码交付给用户实测前，需要设置 `UNIPUS_DIST_NAME=UnipusAI-Helper-Redo-FastStartup` 重新打包（或运行 `.\build_windows.ps1 -DistributionName UnipusAI-Helper-Redo-FastStartup`），并注意保留其中的 `config.json`。
+
+---
+
+## 工作记录索引
+
+按时间倒序排列（最新在最上面）：
+
+| 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
+| --- | --- | --- | --- | --- |
+| 2026-12-09 | [2026-12-09_02_log-task-split.md](2026-12-09_02_log-task-split.md) | 将任务处理日志拆分为「任务信息」与「提醒与成功」两个独立分区 | `unipus_helper/log_sections.py`, `unipus_helper/workbench_controller.py`, `unipus_helper/native_ui.py`, `unipus_helper/qml/Main.qml`, `tests/test_log_sections.py`, `tests/test_log_selection_qml.py` | 已通过 417 项单测、重打 `UnipusAI-Helper-Redo-FastStartup.exe` 并提交 |
+| 2026-12-09 | [2026-12-09_sso-relogin-and-logout-fix.md](2026-12-09_sso-relogin-and-logout-fix.md) | 修复做任务时登录态无故退出、SSO 重登与误报任务跳过 | `UnipusAI_Helper.py`, `unipus_helper/workbench_controller.py`, `unipus_helper/homework.py`, `tests/test_sso_relogin.py` | 已通过单测、重打 `UnipusAI-Helper-Redo-FastStartup.exe` 并随同提交，待真实账号联调 |
+
+---
+
+## 记录规范与模板
+
+### 何时更新
+- **每次完成代码修改并验证后**，必须在本目录新增一份工作记录，并同步更新上方「当前项目状态快照」和「工作记录索引」。
+- 仅纯问答、未改代码时不需要新增文档。
+- 命名格式：`YYYY-MM-DD_<简短英文或拼音主题>.md`；同一天有多条独立任务时，使用 `YYYY-MM-DD_02_<主题>.md` 区分。
+
+### 推荐模板
+
+```markdown
+# YYYY-MM-DD <任务/修复主题>
+
+- **日期**：YYYY-MM-DD
+- **分支 / 基线提交**：`<branch>` @ `<commit-hash>`
+- **工作区状态**：已提交 `<hash>` / 未提交（待用户确认）
+- **记录人**：Gemini / Claude
+
+## 1. 背景与问题
+简述用户需求或复现现象。
+
+## 2. 根因与设计决策
+列出定位到的根本原因，以及为什么选择当前方案（含重要权衡与踩坑点）。
+
+## 3. 改动清单与核心符号
+按文件列出关键修改及核心类/函数名（优先写符号名而非易变行号）。
+
+## 4. 验证与测试结果
+- 写明实际运行的命令、环境前提和通过/跳过/失败统计。
+- 明确列出「未运行」项及原因（例如真实账号联调、打包构建等）。
+
+## 5. 后续注意事项与待办
+列出遗留边界、未完成事项或下一位助手需要警惕的坑。
+```

@@ -30,15 +30,20 @@ def make_controller(**globals_):
 class ClassifySectionTests(unittest.TestCase):
     def test_login_and_environment_messages_always_go_to_startup(self):
         self.assertEqual(classify_section("登录状态失效，正在重新登录", operation="run", ready=True), "startup")
+        self.assertEqual(classify_section("登录状态失效，正在重新登录", operation="run", ready=True, level="warning"), "startup")
         self.assertEqual(classify_section("本地缓存的 Edge driver 不可用", operation=None, ready=True), "startup")
 
-    def test_operation_decides_stage(self):
+    def test_operation_and_level_decide_section(self):
         self.assertEqual(classify_section("读取单元目录", operation="scan", ready=True), "scan")
-        self.assertEqual(classify_section("读取单元目录", operation="scan_unit", ready=True), "scan")
-        self.assertEqual(classify_section("本页成功填写 3/3 题", operation="run", ready=True), "task")
-        self.assertEqual(classify_section("本页成功填写 3/3 题", operation="quick", ready=True), "task")
+        self.assertEqual(classify_section("扫描完成", operation="scan_unit", ready=True, level="success"), "scan")
+        self.assertEqual(classify_section("正在调用 AI 解析题目", operation="run", ready=True, level="info"), "task_info")
+        self.assertEqual(classify_section("本页成功填写 3/3 题", operation="run", ready=True, level="success"), "task_result")
+        self.assertEqual(classify_section("已跳过跟读/录音任务", operation="quick", ready=True, level="warning"), "task_result")
+        self.assertEqual(classify_section("点击下一题失败", operation="run", ready=True, level="error"), "task")
         self.assertEqual(classify_section("正在准备", operation=None, ready=False), "startup")
         self.assertEqual(classify_section("迟到的消息", operation=None, ready=True, fallback="scan"), "scan")
+        self.assertEqual(classify_section("迟到的信息", operation=None, ready=True, fallback="task_result", level="info"), "task_info")
+        self.assertEqual(classify_section("迟到的提醒", operation=None, ready=True, fallback="task_info", level="warning"), "task_result")
 
 
 class ControllerSectionTests(unittest.TestCase):
@@ -46,18 +51,23 @@ class ControllerSectionTests(unittest.TestCase):
         self.controller = make_controller()
         self.addCleanup(self.controller._closed.set)
 
-    def test_entries_are_tagged_and_errors_are_mirrored_to_issue_section(self):
+    def test_entries_are_tagged_and_task_splits_info_vs_result_and_errors_mirror_to_issue(self):
         c = self.controller
         c._operation = "scan"
         c._add_log("读取第 1 单元", "info")
         c._operation = "run"
+        c._add_log("正在解析第 1 题", "info")
+        c._add_log("已跳过（跟读/录音任务，保留未完成）：口语练习", "warning")
         c._add_log("本页成功填写 3/3 题", "success")
         c._add_log("点击下一题失败", "error")
         logs = c.snapshot()["logs"]
 
         self.assertEqual([row["message"] for row in section_entries(logs, "scan")], ["读取第 1 单元"])
-        task_messages = [row["message"] for row in section_entries(logs, "task")]
-        self.assertEqual(task_messages, ["本页成功填写 3/3 题", "点击下一题失败"])
+        self.assertEqual([row["message"] for row in section_entries(logs, "task_info")], ["正在解析第 1 题"])
+        self.assertEqual([row["message"] for row in section_entries(logs, "task_result")], [
+            "已跳过（跟读/录音任务，保留未完成）：口语练习",
+            "本页成功填写 3/3 题",
+        ])
         issue_rows = section_entries(logs, "issue")
         self.assertTrue(any(row["message"] == "点击下一题失败" for row in issue_rows))
         self.assertTrue(any(row.get("incidentId") for row in issue_rows))
@@ -66,11 +76,29 @@ class ControllerSectionTests(unittest.TestCase):
     def test_each_section_keeps_its_own_history(self):
         c = self.controller
         c._add_log("账号登录成功", "success", section="startup")
+        c._add_log("已跳过（无需作答）：阅读材料", "warning", section="task")
         for index in range(MAX_LOGS_PER_SECTION + 5):
-            c._add_log(f"任务日志 {index}", section="task")
+            c._add_log(f"任务信息 {index}", "info", section="task")
         logs = c.snapshot()["logs"]
-        self.assertEqual(len(section_entries(logs, "task")), MAX_LOGS_PER_SECTION)
+        self.assertEqual(len(section_entries(logs, "task_info")), MAX_LOGS_PER_SECTION)
+        self.assertEqual([row["message"] for row in section_entries(logs, "task_result")],
+                         ["已跳过（无需作答）：阅读材料"])
         self.assertEqual(section_entries(logs, "startup")[0]["message"], "账号登录成功")
+
+    def test_task_skipped_logs_go_to_task_result_section(self):
+        c = self.controller
+        c._operation = "run"
+        for title, reason in (("口语跟读", "record"), ("写作任务", "no_ai"),
+                              ("已完成阅读", "already_completed"), ("背景导读", None)):
+            task = {"id": title, "l1_title": title}
+            if reason is not None:
+                task["skip_reason"] = reason
+            c._task_skipped(task)
+        logs = c.snapshot()["logs"]
+        result_rows = section_entries(logs, "task_result")
+        self.assertEqual(len(result_rows), 4)
+        self.assertTrue(all(row["level"] == "warning" for row in result_rows))
+        self.assertEqual(section_entries(logs, "task_info"), [])
 
     def test_operation_failure_generates_ai_friendly_report_with_traceback(self):
         c = self.controller
@@ -137,37 +165,56 @@ class ControllerSectionTests(unittest.TestCase):
 
 
 class SectionCopyTests(unittest.TestCase):
-    def test_issue_section_copy_includes_source_stage_and_full_reports(self):
+    def test_issue_and_task_sections_copy_expected_entries(self):
         entries = [
-            {"id": 1, "time": "10:00:00", "level": "info", "section": "task", "issue": False, "message": "普通"},
-            {"id": 2, "time": "10:00:01", "level": "error", "section": "task", "issue": True, "message": "坏了"},
-            {"id": 3, "time": "10:00:01", "level": "error", "section": "issue", "issue": True,
+            {"id": 1, "time": "10:00:00", "level": "info", "section": "task_info", "issue": False, "message": "普通"},
+            {"id": 2, "time": "10:00:01", "level": "warning", "section": "task_result", "issue": False, "message": "已跳过：口语题"},
+            {"id": 3, "time": "10:00:02", "level": "success", "section": "task_result", "issue": False, "message": "已完成：听力题"},
+            {"id": 4, "time": "10:00:03", "level": "error", "section": "task", "issue": True, "message": "坏了"},
+            {"id": 5, "time": "10:00:03", "level": "error", "section": "issue", "issue": True,
              "incidentId": 1, "message": "已生成异常诊断报告 #1"},
         ]
         text = format_section_copy("issue", entries, [{"report": "===== 异常诊断报告 #1 ====="}], version="1.0")
         self.assertIn("【UnipusAI-Helper 运行日志 · 异常与后续处理】", text)
-        self.assertIn("10:00:01 [错误] [任务处理与 AI 调用] 坏了", text)
+        self.assertIn("10:00:03 [错误] [任务处理与 AI 调用] 坏了", text)
         self.assertNotIn("普通", text)
+        self.assertNotIn("已跳过：口语题", text)
         self.assertIn("===== 异常诊断报告 #1 =====", text)
 
-        task_text = format_section_copy("task", entries, version="1.0")
-        self.assertIn("10:00:00 [信息] 普通", task_text)
-        self.assertNotIn("异常诊断报告", task_text)
+        info_text = format_section_copy("task_info", entries, version="1.0")
+        self.assertIn("【UnipusAI-Helper 运行日志 · 任务处理与 AI 调用 · 信息】", info_text)
+        self.assertIn("10:00:00 [信息] 普通", info_text)
+        self.assertNotIn("已跳过：口语题", info_text)
+        self.assertNotIn("异常诊断报告", info_text)
+
+        result_text = format_section_copy("task_result", entries, version="1.0")
+        self.assertIn("【UnipusAI-Helper 运行日志 · 任务处理 · 提醒与成功】", result_text)
+        self.assertIn("共 2 条（提醒 1 条，成功 1 条）", result_text)
+        self.assertIn("10:00:01 [提醒] 已跳过：口语题", result_text)
+        self.assertIn("10:00:02 [成功] 已完成：听力题", result_text)
+        self.assertNotIn("普通", result_text)
+        self.assertNotIn("坏了", result_text)
 
 
 class SelectedCopyTests(unittest.TestCase):
     ENTRIES = [
-        {"id": 1, "time": "10:00:00", "level": "info", "section": "task", "issue": False, "message": "第一条"},
+        {"id": 1, "time": "10:00:00", "level": "info", "section": "task_info", "issue": False, "message": "第一条"},
         {"id": 2, "time": "10:00:01", "level": "error", "section": "task", "issue": True, "message": "坏了"},
         {"id": 3, "time": "10:00:01", "level": "error", "section": "issue", "issue": True,
          "incidentId": 1, "message": "已生成异常诊断报告 #1（任务处理与 AI 调用）：坏了"},
-        {"id": 4, "time": "10:00:05", "level": "success", "section": "task", "issue": False, "message": "第四条"},
+        {"id": 4, "time": "10:00:05", "level": "success", "section": "task_result", "issue": False, "message": "第四条"},
+        {"id": 5, "time": "10:00:06", "level": "warning", "section": "task_result", "issue": False, "message": "跳过提示"},
+        {"id": 6, "time": "10:00:07", "level": "info", "section": "task_info", "issue": False, "message": "第六条"},
     ]
 
     def test_selected_entries_keep_time_order_and_ignore_other_sections(self):
-        text, count = format_selected_entries("task", self.ENTRIES, [4, "1", 3, 99])
+        text, count = format_selected_entries("task_info", self.ENTRIES, [6, "1", 3, 4, 99])
         self.assertEqual(count, 2)
-        self.assertEqual(text, "10:00:00 [信息] 第一条\n10:00:05 [成功] 第四条\n")
+        self.assertEqual(text, "10:00:00 [信息] 第一条\n10:00:07 [信息] 第六条\n")
+
+        res_text, res_count = format_selected_entries("task_result", self.ENTRIES, [5, 1, 4])
+        self.assertEqual(res_count, 2)
+        self.assertEqual(res_text, "10:00:05 [成功] 第四条\n10:00:06 [提醒] 跳过提示\n")
 
     def test_issue_section_adds_source_except_report_summary_line(self):
         text, count = format_selected_entries("issue", self.ENTRIES, [3, 2])
@@ -178,7 +225,7 @@ class SelectedCopyTests(unittest.TestCase):
         ])
 
     def test_nothing_selected_returns_empty_text(self):
-        self.assertEqual(format_selected_entries("task", self.ENTRIES, []), ("", 0))
+        self.assertEqual(format_selected_entries("task_info", self.ENTRIES, []), ("", 0))
 
 
 class LogListModelTests(unittest.TestCase):
@@ -241,7 +288,7 @@ class LogListModelTests(unittest.TestCase):
         self.addCleanup(controller._closed.set)
         bridge = NativeBridge(controller)
         bridge.timer.stop()
-        bridge.chooseLogSection("task")
+        bridge.chooseLogSection("task_info")
         for index in range(MAX_LOGS_PER_SECTION):
             controller._add_log(f"任务日志 {index}", section="task")
         bridge.refresh()
@@ -252,7 +299,7 @@ class LogListModelTests(unittest.TestCase):
         for index in range(7):
             controller._add_log(f"新日志 {index}", section="task")
         bridge.refresh()
-        expected = [row["id"] for row in section_entries(controller.snapshot()["logs"], "task")]
+        expected = [row["id"] for row in section_entries(controller.snapshot()["logs"], "task_info")]
         self.assertEqual(bridge.log_model.allIds(), expected)
         self.assertEqual(bridge.log_model.allIds()[:-7], first_ids[7:])
         self.assertEqual(events, [])
@@ -266,22 +313,40 @@ class BridgeSectionTests(unittest.TestCase):
         controller._operation = "scan"
         controller._add_log("扫描第 2 单元")
         controller._operation = "run"
+        controller._add_log("正在解析选择题", "info")
+        controller._add_log("已跳过（跟读/录音任务，保留未完成）：口语练习", "warning")
+        controller._add_log("已完成：听力理解，得分 100", "success")
         controller._add_log("提交失败或未进入已批改状态", "error")
         controller._operation = None
 
         bridge = NativeBridge(controller)
         bridge.timer.stop()
         self.assertEqual(bridge.activeLogSection, "startup")
-        counts = {row["id"]: row["count"] for row in bridge.state["logSections"]}
-        self.assertEqual(counts["scan"], 1)
-        self.assertEqual(counts["task"], 1)
-        self.assertEqual(counts["issue"], 2)
+        sections = {row["id"]: row for row in bridge.state["logSections"]}
+        self.assertEqual(list(sections.keys()), ["startup", "scan", "task_info", "task_result", "issue"])
+        self.assertEqual(sections["scan"]["count"], 1)
+        self.assertEqual(sections["task_info"]["count"], 1)
+        self.assertEqual(sections["task_result"]["count"], 2)
+        self.assertEqual(sections["task_result"]["warnings"], 1)
+        self.assertEqual(sections["issue"]["count"], 2)
 
         bridge.chooseLogSection("scan")
         self.assertEqual([row["message"] for row in bridge.state["logs"]], ["扫描第 2 单元"])
         bridge.copyLogs()
         self.assertIn("课程扫描", app.clipboard().text())
         self.assertIn("扫描第 2 单元", app.clipboard().text())
+
+        bridge.chooseLogSection("task_result")
+        self.assertEqual([row["message"] for row in bridge.state["logs"]], [
+            "已跳过（跟读/录音任务，保留未完成）：口语练习",
+            "已完成：听力理解，得分 100",
+        ])
+        bridge.copyLogs()
+        copied = app.clipboard().text()
+        self.assertIn("任务处理 · 提醒与成功", copied)
+        self.assertIn("提醒 1 条，成功 1 条", copied)
+        self.assertIn("已跳过（跟读/录音任务，保留未完成）：口语练习", copied)
+        self.assertNotIn("正在解析选择题", copied)
 
         bridge.chooseLogSection("issue")
         rows = bridge.state["logs"]
@@ -301,7 +366,7 @@ class BridgeSectionTests(unittest.TestCase):
         controller._operation = None
         bridge = NativeBridge(controller)
         bridge.timer.stop()
-        bridge.chooseLogSection("task")
+        bridge.chooseLogSection("task_info")
         ids = bridge.log_model.allIds()
         self.assertEqual(len(ids), 3)
 

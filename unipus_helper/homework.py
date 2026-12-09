@@ -287,10 +287,35 @@ def _stopped(stop_event) -> bool:
     return stop_event is not None and stop_event.is_set()
 
 
-def _wait_list_loaded(driver, stop_event, timeout=25):
+def is_sso_login_url(url) -> bool:
+    if not isinstance(url, str) or not url:
+        return False
+    parts = urlsplit(url)
+    host = (parts.hostname or '').lower()
+    path = parts.path or ''
+    return host in ('sso.unipus.cn', 'uai.unipus.cn') and (
+        path.startswith('/sso/') or path.startswith('/cas/login')
+    )
+
+
+def _wait_list_loaded(driver, stop_event, timeout=25, recover_login=None):
     deadline = time.time() + timeout
     state = None
+    relogin_tried = False
     while time.time() < deadline:
+        try:
+            cur = getattr(driver, 'current_url', '')
+        except Exception:
+            cur = ''
+        if is_sso_login_url(cur):
+            if callable(recover_login) and not relogin_tried and recover_login():
+                relogin_tried = True
+                driver.get(HOMEWORK_LIST_URL)
+                deadline = time.time() + timeout
+                if _sleep(stop_event, 1.0):
+                    return None
+                continue
+            return None
         try:
             state = driver.execute_script(_LIST_STATE_JS)
         except Exception:
@@ -326,9 +351,9 @@ def switch_homework_tab(driver, tab='pending', stop_event=None, timeout=25):
     return state
 
 
-def open_homework_list(driver, stop_event=None, timeout=25, tab='pending'):
+def open_homework_list(driver, stop_event=None, timeout=25, tab='pending', recover_login=None):
     driver.get(HOMEWORK_LIST_URL)
-    state = _wait_list_loaded(driver, stop_event, timeout)
+    state = _wait_list_loaded(driver, stop_event, timeout, recover_login=recover_login)
     try:
         switched = switch_homework_tab(driver, tab, stop_event, timeout)
         if switched is not None:
@@ -598,11 +623,21 @@ def read_homework_scores(driver, tasks, stop_event=None, log=print):
     return result
 
 
-def _wait_questions_ready(driver, stop_event, timeout=40):
+def _wait_questions_ready(driver, stop_event, timeout=40, recover_login=None):
     deadline = time.time() + timeout
+    relogin_tried = False
     while time.time() < deadline:
         try:
-            if is_homework_answer_url(driver.current_url) and driver.execute_script(
+            cur = getattr(driver, 'current_url', '')
+            if is_sso_login_url(cur):
+                if callable(recover_login) and not relogin_tried and recover_login():
+                    relogin_tried = True
+                    deadline = time.time() + timeout
+                    if _sleep(stop_event, 1.5):
+                        return False
+                    continue
+                return False
+            if is_homework_answer_url(cur) and driver.execute_script(
                     'return document.querySelectorAll(arguments[0]).length', QUESTION_READY_CSS):
                 return True
             dialog = driver.execute_script(_VISIBLE_DIALOG_JS)
@@ -615,13 +650,13 @@ def _wait_questions_ready(driver, stop_event, timeout=40):
     return False
 
 
-def open_homework(driver, task, stop_event=None, log=print):
+def open_homework(driver, task, stop_event=None, log=print, recover_login=None):
     """从作业列表点开指定作业。返回 (成功, 作答页窗口句柄)；作答页常在新标签页打开。"""
     title = task.get('_homework_title') or task.get('l1_title') or ''
     if is_submitted_homework(task):
         log(f'    「{title}」已提交，不能再次作答')
         return False, None
-    open_homework_list(driver, stop_event)
+    open_homework_list(driver, stop_event, recover_login=recover_login)
     if _stopped(stop_event):
         return False, None
     button = _find_card_button(driver, task, START_BUTTON_TEXTS, stop_event)
@@ -651,7 +686,7 @@ def open_homework(driver, task, stop_event=None, log=print):
     if handle is None:
         log('    点击作答按钮后没有打开作答页')
         return False, None
-    if not _wait_questions_ready(driver, stop_event):
+    if not _wait_questions_ready(driver, stop_event, recover_login=recover_login):
         dialog = None
         try:
             dialog = driver.execute_script(_VISIBLE_DIALOG_JS)
@@ -758,7 +793,8 @@ def answer_homework(solver, task, log=print):
         pass
     handle = None
     try:
-        opened, handle = open_homework(driver, task, stop_event, log)
+        recover_login = getattr(solver, '_recover_sso_login', None)
+        opened, handle = open_homework(driver, task, stop_event, log, recover_login=recover_login)
         if not opened:
             return 'error'
         title = task.get('_homework_title') or task.get('l1_title') or 'homework'

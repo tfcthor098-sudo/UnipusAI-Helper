@@ -41,10 +41,10 @@ class LogSelectionQmlTests(unittest.TestCase):
         self.controller = make_controller()
         self.addCleanup(self.controller._closed.set)
         for index in range(60):
-            self.controller._add_log(f"任务日志 {index:02d}", section="task")
+            self.controller._add_log(f"任务日志 {index:02d}", section="task_info")
         self.bridge = NativeBridge(self.controller)
         self.bridge.timer.stop()
-        self.bridge.chooseLogSection("task")
+        self.bridge.chooseLogSection("task_info")
 
         self.engine = QQmlApplicationEngine()
         self.engine.addImportPath(str(QML_DIR))
@@ -139,7 +139,7 @@ class LogSelectionQmlTests(unittest.TestCase):
         # 后台追加日志时选区和视图位置保持不变
         content_y = self.view.property("contentY")
         for index in range(5):
-            self.controller._add_log(f"新日志 {index}", section="task")
+            self.controller._add_log(f"新日志 {index}", section="task_info")
         self.bridge.refresh()
         QTest.qWait(80)
         self.assertEqual(self.selected(), ids[:5])
@@ -242,6 +242,40 @@ class LogSelectionQmlTests(unittest.TestCase):
         QTest.qWait(200)
         self.assertGreater(self.view.property("contentY"), start_y + 50)
         self.assertEqual(self.view.property("selectedCount"), 0)
+
+    def test_task_result_section_tab_and_copy(self):
+        self.controller._operation = "run"
+        self.controller._add_log("已跳过（跟读/录音任务，保留未完成）：口语测试", "warning")
+        self.controller._add_log("已完成：阅读理解，得分 100", "success")
+        self.controller._operation = None
+        self.bridge.refresh()
+        QTest.qWait(60)
+
+        sections_row = self.window.findChild(QQuickItem, "logSections")
+        self.assertIsNotNone(sections_row)
+        tab = next((item for item in sections_row.childItems()
+                    if item.objectName() == "logSection_task_result"), None)
+        self.assertIsNotNone(tab)
+        QTest.mouseClick(self.window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         tab.mapToScene(QPointF(tab.width() / 2, tab.height() / 2)).toPoint())
+        QTest.qWait(60)
+        self.assertEqual(self.bridge.activeLogSection, "task_result")
+        self.assertEqual(self.view.property("count"), 2)
+
+        ids = self.ids()
+        self.click(ids[0])
+        QTest.keyClick(self.window, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        QTest.qWait(30)
+        self.assertIn("[提醒] 已跳过（跟读/录音任务，保留未完成）：口语测试", self.app.clipboard().text())
+
+        copy_logs = self.window.findChild(QQuickItem, "copyLogs")
+        QTest.mouseClick(self.window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         copy_logs.mapToScene(QPointF(copy_logs.width() / 2, copy_logs.height() / 2)).toPoint())
+        QTest.qWait(40)
+        copied = self.app.clipboard().text()
+        self.assertIn("提醒 1 条，成功 1 条", copied)
+        self.assertIn("已完成：阅读理解，得分 100", copied)
+        self.assertFalse(self.warnings, "\n".join(self.warnings))
 
     def test_incident_copy_button_is_not_blocked_by_selection_layer(self):
         self.controller._operation = "run"

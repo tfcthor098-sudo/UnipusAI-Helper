@@ -74,7 +74,7 @@ ApplicationWindow {
 
     function startProcessing(action) {
         if (!workbench.start(action)) return
-        workbench.chooseLogSection(action.indexOf("scan") === 0 ? "scan" : "task")
+        workbench.chooseLogSection(action.indexOf("scan") === 0 ? "scan" : "task_info")
         returnToTasksWhenIdle = true
         currentPage = 1
         finishProcessingNavigation()
@@ -257,14 +257,15 @@ ApplicationWindow {
                             required property var modelData
                             readonly property bool selected: workbench.activeLogSection === modelData.id
                             readonly property bool alert: modelData.id === "issue" && (modelData.count || 0) > 0
+                            readonly property bool warn: modelData.id === "task_result" && (modelData.warnings || 0) > 0
                             objectName: "logSection_" + modelData.id
-                            implicitWidth: sectionText.implicitWidth + 18; implicitHeight: 32; hoverEnabled: true
+                            implicitWidth: sectionText.implicitWidth + (window.width < 1100 ? 12 : 16); implicitHeight: 32; hoverEnabled: true
                             onClicked: { workbench.chooseLogSection(modelData.id); activity.followTail = true; activity.followLatest() }
                             HoverHandler { cursorShape: Qt.PointingHandCursor }
                             ToolTip.visible: hovered; ToolTip.delay: 650; ToolTip.text: modelData.title
                             Accessible.name: modelData.title + "，" + (modelData.count || 0) + " 条"
                             background: Rectangle { radius: 7; color: sectionButton.selected ? Theme.navigation : sectionButton.hovered ? Theme.hover : "transparent"; border.width: sectionButton.selected || sectionButton.activeFocus ? 1 : 0; border.color: sectionButton.activeFocus ? Theme.accent : Theme.selectionLine }
-                            contentItem: UiText { id: sectionText; text: sectionButton.modelData.name + "  " + (sectionButton.modelData.count || 0); font.pixelSize: 13; font.weight: sectionButton.selected ? Font.DemiBold : Font.Medium; color: sectionButton.alert ? Theme.error : sectionButton.selected ? Theme.ink : Theme.secondary; horizontalAlignment: Text.AlignHCenter }
+                            contentItem: UiText { id: sectionText; text: sectionButton.modelData.name + (window.width < 1100 ? " " : "  ") + (sectionButton.modelData.count || 0); font.pixelSize: 13; font.weight: sectionButton.selected ? Font.DemiBold : Font.Medium; color: sectionButton.alert ? Theme.error : sectionButton.warn ? Theme.warning : sectionButton.selected ? Theme.ink : Theme.secondary; horizontalAlignment: Text.AlignHCenter }
                         }
                     }
                 }
@@ -287,7 +288,16 @@ ApplicationWindow {
                     hint: "复制选中的日志行（Ctrl+C）；在列表中拖动框选，Shift/Ctrl 单击可连选或增减"
                     onClicked: { activity.copySelection(); activity.forceActiveFocus() }
                 }
-                ActionButton { id: copyLogsButton; objectName: "copyLogs"; visible: window.currentPage === 1; enabled: (window.appState.logs || []).length > 0; text: "复制本区日志"; iconName: "copy"; implicitHeight: 40; hint: "复制当前分区的日志，异常区会附带全部诊断报告，可直接粘贴给 AI"; onClicked: workbench.copyLogs() }
+                ActionButton {
+                    id: copyLogsButton; objectName: "copyLogs"; visible: window.currentPage === 1
+                    enabled: (window.appState.logs || []).length > 0; text: "复制本区日志"; iconName: "copy"; implicitHeight: 40
+                    hint: workbench.activeLogSection === "issue"
+                          ? "复制异常区的日志与全部诊断报告，可直接粘贴给 AI 排查"
+                          : workbench.activeLogSection === "task_result"
+                          ? "复制全部提醒与成功记录（含跳过提示），可直接粘贴给 AI 对应处理"
+                          : "复制当前分区的日志，可直接粘贴给 AI"
+                    onClicked: workbench.copyLogs()
+                }
             }
             Rectangle {
                 visible: !!window.appState.error || workbench.notice !== ""
@@ -423,7 +433,9 @@ ApplicationWindow {
                 LogView {
                     id: activity; objectName: "allActivity"; anchors.fill: parent; anchors.margins: 12
                     logModel: workbench.logModel; sectionKey: workbench.activeLogSection
-                    emptyText: workbench.activeLogSection === "issue" ? "暂无异常" : "本区暂无日志"
+                    emptyText: workbench.activeLogSection === "issue" ? "暂无异常"
+                               : workbench.activeLogSection === "task_result" ? "暂无提醒或成功记录"
+                               : "本区暂无日志"
                     onCopyIncidentRequested: function(incidentId) { workbench.copyIncident(incidentId) }
                     onCopySelectionRequested: function(logIds) { workbench.copySelectedLogs(logIds) }
                 }

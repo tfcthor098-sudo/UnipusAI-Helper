@@ -1,7 +1,12 @@
 """运行日志分区与异常诊断报告。
 
-日志按阶段分成四个区：启动与登录、课程扫描、任务处理与 AI 调用、异常与后续处理。
-错误级别的日志除了留在所属阶段，也会同时出现在「异常与后续处理」区，方便集中排查。
+日志按阶段与类型分成五个区：
+- 启动与登录（startup）
+- 课程扫描（scan）
+- 任务信息（task_info）：任务处理与 AI 调用过程中的普通信息
+- 提醒与成功（task_result）：任务处理过程中的提醒（含跳过提示）与成功记录，便于复制给 AI 处理
+- 异常与后续处理（issue）：各阶段错误与自动生成的异常诊断报告
+错误级别的日志会进入「异常与后续处理」区，并自动生成诊断报告，方便集中排查。
 """
 from __future__ import annotations
 
@@ -15,11 +20,15 @@ from urllib.parse import urlparse
 SECTIONS = (
     {"id": "startup", "name": "启动与登录", "title": "启动与环境检查、登录与会话状态"},
     {"id": "scan", "name": "课程扫描", "title": "课程扫描"},
-    {"id": "task", "name": "任务处理与AI", "title": "任务处理与 AI 调用"},
+    {"id": "task_info", "name": "任务信息", "title": "任务处理与 AI 调用 · 信息"},
+    {"id": "task_result", "name": "提醒与成功", "title": "任务处理 · 提醒与成功"},
     {"id": "issue", "name": "异常与后续处理", "title": "异常与后续处理"},
 )
 SECTION_IDS = tuple(section["id"] for section in SECTIONS)
-SECTION_TITLES = {section["id"]: section["title"] for section in SECTIONS}
+SECTION_TITLES = {
+    **{section["id"]: section["title"] for section in SECTIONS},
+    "task": "任务处理与 AI 调用",
+}
 LEVEL_NAMES = {"error": "错误", "warning": "提醒", "success": "成功", "info": "信息"}
 OPERATION_NAMES = {
     "scan": "扫描全部单元", "scan_unit": "扫描当前单元", "scan_homework": "扫描我的作业",
@@ -39,25 +48,56 @@ def section_title(section_id):
     return SECTION_TITLES.get(section_id, section_id)
 
 
-def classify_section(message, *, operation=None, ready=False, fallback="startup"):
-    """根据消息内容和当前操作推断日志所属阶段（不会返回 issue）。"""
+def resolve_section(section, level="info"):
+    """把阶段名和日志级别映射到具体日志分区。
+
+    任务处理阶段（task）按级别拆分：
+    - info -> task_info（任务信息）
+    - warning / success -> task_result（提醒与成功）
+    - error -> 保留 task 作为来源阶段，并由 issue=True 归入「异常与后续处理」
+    """
+    if section == "task":
+        if level in ("warning", "success"):
+            return "task_result"
+        if level == "error":
+            return "task"
+        return "task_info"
+    return section
+
+
+def classify_section(message, *, operation=None, ready=False, fallback="startup", level="info"):
+    """根据消息内容、当前操作和级别推断日志所属分区（不会返回 issue）。"""
     text = str(message or "")
     if any(word in text for word in _STARTUP_KEYWORDS):
-        return "startup"
-    if operation == "restart":
-        return "startup"
-    if operation in ("scan", "scan_unit", "scan_homework"):
-        return "scan"
-    if operation in ("run", "quick", "rescore"):
-        return "task"
-    if not ready:
-        return "startup"
-    return fallback if fallback in SECTION_IDS else "task"
+        stage = "startup"
+    elif operation == "restart":
+        stage = "startup"
+    elif operation in ("scan", "scan_unit", "scan_homework"):
+        stage = "scan"
+    elif operation in ("run", "quick", "rescore"):
+        stage = "task"
+    elif not ready:
+        stage = "startup"
+    elif fallback in ("task", "task_info", "task_result"):
+        stage = "task"
+    elif fallback in SECTION_IDS:
+        stage = fallback
+    else:
+        stage = "task"
+    return resolve_section(stage, level)
 
 
 def entry_in_section(entry, section_id):
     if section_id == "issue":
         return entry.get("section") == "issue" or bool(entry.get("issue"))
+    if section_id == "task_info":
+        return entry.get("section") == "task_info" or (
+            entry.get("section") == "task" and entry.get("level") == "info"
+        )
+    if section_id == "task_result":
+        return entry.get("section") == "task_result" or (
+            entry.get("section") == "task" and entry.get("level") in ("warning", "success")
+        )
     return entry.get("section") == section_id
 
 
@@ -72,6 +112,7 @@ def section_summaries(entries, incidents=()):
         summaries.append(dict(
             section, count=len(rows),
             errors=sum(row.get("level") == "error" for row in rows),
+            warnings=sum(row.get("level") == "warning" for row in rows),
             incidents=len(incidents) if section["id"] == "issue" else 0,
         ))
     return summaries
@@ -99,9 +140,15 @@ def format_section_copy(section_id, entries, incidents=(), *, version="", now=No
     """生成按区复制的文本：带分区、版本和级别标记，便于直接粘贴给 AI。"""
     now = now or datetime.now()
     rows = section_entries(entries, section_id)
+    if section_id == "task_result":
+        warn_count = sum(row.get("level") == "warning" for row in rows)
+        ok_count = sum(row.get("level") == "success" for row in rows)
+        count_text = f"共 {len(rows)} 条（提醒 {warn_count} 条，成功 {ok_count} 条）"
+    else:
+        count_text = f"共 {len(rows)} 条"
     lines = [
         f"【UnipusAI-Helper 运行日志 · {section_title(section_id)}】",
-        f"版本 {version or '未知'} | 复制时间 {now:%Y-%m-%d %H:%M:%S} | 共 {len(rows)} 条",
+        f"版本 {version or '未知'} | 复制时间 {now:%Y-%m-%d %H:%M:%S} | {count_text}",
         "格式：时间 [类型] 内容",
         "",
     ]

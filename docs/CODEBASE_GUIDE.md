@@ -2,6 +2,8 @@
 
 这份说明面向后续维护：先按用户看到的现象定位模块，再沿函数调用链确认问题，不必一开始通读整个仓库。代码结构会变化，函数名比行号更适合作为长期搜索入口。
 
+> 近期代码改动与跨对话交接记录请先查看 [docs/handoff/README.md](handoff/README.md)。
+
 ## 项目概览
 
 UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，以 Selenium 控制 Edge 或 Chrome 中的 U 校园页面，可调用 OpenAI 兼容模型，也可尝试获取平台官方答案。课程扫描、界面、配置、浏览器适配等职责已拆到 `unipus_helper/`；登录、题目识别与执行、媒体处理和批量求解大多仍集中在根目录的 `UnipusAI_Helper.py`。

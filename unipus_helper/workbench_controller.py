@@ -22,7 +22,7 @@ from .course_catalog import CourseCatalogMixin
 from .homework import (answer_homework, is_homework_task, is_submitted_homework, read_homework_scores,
                        scan_homework)
 from .log_sections import (build_incident_report, classify_section, environment_lines,
-                           scrub_paths, section_title)
+                           resolve_section, scrub_paths, section_title)
 from .task_grading import (confirm_task_score, keeps_confirmed_score, refresh_score_display, selectable_task,
                            task_score_diagnostic)
 
@@ -196,10 +196,11 @@ class WorkbenchController(CourseCatalogMixin):
                 message = str(message).replace(secret, "••••")
         return str(message)
 
-    def _current_section(self, message=""):
+    def _current_section(self, message="", *, level="info"):
         return classify_section(message, operation=getattr(self, "_operation", None),
                                 ready=getattr(self, "_ready", False),
-                                fallback=getattr(self, "_last_section", "startup"))
+                                fallback=getattr(self, "_last_section", "startup"),
+                                level=level)
 
     def _append_log(self, entry):
         """调用方需持有 self._lock。每个分区各自保留最近 MAX_LOGS_PER_SECTION 条。"""
@@ -212,13 +213,13 @@ class WorkbenchController(CourseCatalogMixin):
         return entry
 
     def _add_log(self, message, level="info", *, section=None, exc=None):
-        """section 取 startup / scan / task / issue；不指定时按当前操作和内容推断。
+        """section 取 startup / scan / task_info / task_result / issue（传 task 时按级别自动拆分）。
 
-        错误级别的日志会同时出现在「异常与后续处理」区，并自动生成可复制的诊断报告。
+        错误级别的日志会进入「异常与后续处理」区，并自动生成可复制的诊断报告。
         """
         message = self._redact(message)
         with self._lock:
-            section = section or self._current_section(message)
+            section = resolve_section(section, level) if section else self._current_section(message, level=level)
             if section != "issue":
                 self._last_section = section
             self._append_log({"time": datetime.now().strftime("%H:%M:%S"), "message": str(message),
@@ -293,7 +294,7 @@ class WorkbenchController(CourseCatalogMixin):
                 message, stack = captured.popleft()
             except IndexError:
                 return
-            self._record_incident(message, section=self._current_section(message), stack=stack)
+            self._record_incident(message, section=self._current_section(message, level="error"), stack=stack)
 
     def _collect_logs(self):
         while not self._closed.is_set():
@@ -836,9 +837,9 @@ class WorkbenchController(CourseCatalogMixin):
         elif task.get("skip_reason") == "no_ai":
             self._add_log(f"已跳过（未配置 AI 接口，保留未完成）：{task.get('l1_title', '')}", "warning")
         elif task.get("skip_reason") == "already_completed":
-            self._add_log(f"已跳过（任务此前已完成）：{task.get('l1_title', '')}", "info")
+            self._add_log(f"已跳过（任务此前已完成）：{task.get('l1_title', '')}", "warning")
         else:
-            self._add_log(f"已跳过（无需作答）：{task.get('l1_title', '')}", "info")
+            self._add_log(f"已跳过（无需作答）：{task.get('l1_title', '')}", "warning")
 
     def _task_skip_finished(self, task):
         with self._lock:
@@ -1023,6 +1024,8 @@ class WorkbenchController(CourseCatalogMixin):
             driver = self.bot.restart_browser()
             config = getattr(self.bot, "config", None) or getattr(self.solver, "config", None)
             solver = type(self.solver)(driver, config) if self.solver else None
+            if solver is not None and hasattr(self.bot, "_save_login_cookies"):
+                solver.on_login_refreshed = self.bot._save_login_cookies
             with self._lock:
                 self.driver = driver
                 self.solver = solver

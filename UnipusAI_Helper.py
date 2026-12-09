@@ -6465,14 +6465,26 @@ class AnswerExecutor:
 
     def _dismiss_record_popup(self):
         try:
-            self.driver.execute_script("""
+            self.driver.execute_script(r"""
+                const vis = el => {
+                    if (!el || !el.getClientRects || !el.getClientRects().length) return false;
+                    const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                    return !st || (st.display !== 'none' && st.visibility !== 'hidden');
+                };
+                const blocked = /退出|登出|注销|重新登录|登录已|登录失效|登录过期|其他地方|其他设备|异地|提交|交卷|重置|删除|离开|取消作答/;
                 const selectors = ['.system-info-cloud-ok-button',
                                    '.know-box .iKnow',
                                    '.ant-modal-close',
                                    '.ant-modal-confirm-btns .ant-btn-primary'];
                 for (const sel of selectors) {
                     const btn = document.querySelector(sel);
-                    if (btn) { btn.click(); }
+                    if (!vis(btn)) continue;
+                    if (sel === '.ant-modal-confirm-btns .ant-btn-primary') {
+                        const modal = btn.closest('.ant-modal-confirm, .ant-modal-content, .ant-modal');
+                        const text = ((modal && modal.innerText) || '').replace(/\s+/g, '');
+                        if (blocked.test(text)) continue;
+                    }
+                    btn.click();
                 }
             """)
             time.sleep(0.4)
@@ -10598,6 +10610,10 @@ def _format_webdriver_error(exc: Exception, driver=None) -> str:
     return ' | '.join(parts)
 
 
+class _SsoRedirectError(Exception):
+    """访问课程目录时被平台重定向到 SSO 登录页。"""
+
+
 def _wait_for_unit_container(driver, course_home_url: str, stop_requested=None,
                              max_attempts: int = 3, per_attempt_timeout: int = 18):
     last_summary = ''
@@ -10609,10 +10625,25 @@ def _wait_for_unit_container(driver, course_home_url: str, stop_requested=None,
             if stop_requested is not None and stop_requested.wait(1.0):
                 raise TimeoutException('单元切换已停止')
         try:
-            container = WebDriverWait(driver, per_attempt_timeout).until(
-                EC.presence_of_element_located(
-                    (By.CSS_SELECTOR, '[class*="unitTabScrollContainer"]'))
-            )
+            current_url = getattr(driver, 'current_url', '')
+        except Exception:
+            current_url = ''
+        if AISolver._is_sso_login_url(current_url):
+            raise _SsoRedirectError(current_url)
+        try:
+            def _locate_or_sso(drv):
+                if stop_requested is not None and stop_requested.is_set():
+                    raise TimeoutException('单元切换已停止')
+                try:
+                    cur = getattr(drv, 'current_url', '')
+                except Exception:
+                    cur = ''
+                if AISolver._is_sso_login_url(cur):
+                    raise _SsoRedirectError(cur)
+                return EC.presence_of_element_located(
+                    (By.CSS_SELECTOR, '[class*="unitTabScrollContainer"]'))(drv)
+
+            container = WebDriverWait(driver, per_attempt_timeout).until(_locate_or_sso)
             children = container.find_elements(By.CSS_SELECTOR, ':scope > *')
             if isinstance(children, (list, tuple)) and len(children) == 0:
                 for _ in range(10):
@@ -10632,6 +10663,12 @@ def _wait_for_unit_container(driver, course_home_url: str, stop_requested=None,
         except TimeoutException:
             if stop_requested is not None and stop_requested.is_set():
                 raise
+            try:
+                cur = getattr(driver, 'current_url', '')
+            except Exception:
+                cur = ''
+            if AISolver._is_sso_login_url(cur):
+                raise _SsoRedirectError(cur)
             state = describe_directory_page_state(driver)
             body_head = state.get('body_head') if isinstance(state, dict) else ''
             last_summary = (body_head or state.get('title') or state.get('url') or '未知状态')[:60]
@@ -10915,7 +10952,7 @@ class AISolver:
 
     def _tab_failure_status(self) -> str:
         outcome = getattr(self, '_last_tab_outcome', '')
-        if outcome in ('redo_unavailable', 'redo_unconfirmed', 'already_completed'):
+        if outcome in ('redo_unavailable', 'redo_unconfirmed', 'already_completed', 'auth_failed'):
             return outcome
         if outcome == 'skipped_record':
             return 'skipped_record'
@@ -11084,6 +11121,7 @@ class AISolver:
         skipped_tasks: List[str] = []
         failed_tasks: List[str] = []
         aborted = False
+        auth_failed = False
         consecutive_driver_timeouts = 0
 
         for task_idx, tab in enumerate(selected_tabs):
@@ -11209,7 +11247,7 @@ class AISolver:
                         tab.pop('_low_score_retry', None)
                         tab.pop('_low_score_retry_score', None)
                     if retry_status != 'done':
-                        if retry_status in ('redo_unavailable', 'redo_unconfirmed'):
+                        if retry_status in ('redo_unavailable', 'redo_unconfirmed', 'auth_failed'):
                             status = retry_status
                         break
                     consecutive_driver_timeouts = 0
@@ -11222,6 +11260,11 @@ class AISolver:
                     if aborted:
                         break
                     if retry_status == 'stopped':
+                        break
+                    if retry_status == 'auth_failed':
+                        auth_failed = True
+                        failed_tasks.append(task_label)
+                        print("  登录状态已失效且自动重新登录未完成，已暂停批量处理；当前和剩余任务已保留勾选")
                         break
                     if retry_status in ('redo_unavailable', 'redo_unconfirmed'):
                         status = retry_status
@@ -11310,6 +11353,11 @@ class AISolver:
                         on_task_skipped(tab)
                     except Exception as exc:
                         print(f"  跳过回调异常: {str(exc)[:60]}")
+            elif status == 'auth_failed':
+                auth_failed = True
+                failed_tasks.append(task_label)
+                print("  登录状态已失效且自动重新登录未完成，已暂停批量处理；当前和剩余任务已保留勾选")
+                break
             elif status == 'skipped':
                 skipped_tasks.append(task_label)
                 print("  已跳过当前任务，继续处理剩余任务")
@@ -11328,6 +11376,9 @@ class AISolver:
         if aborted:
             print("浏览器连接异常，已中断批量处理；当前和剩余任务保留勾选。"
                   "请检查浏览器，必要时点击「重启浏览器」，核对当前任务页面的进度后再继续。")
+        elif auth_failed:
+            print("登录状态已失效且未能自动恢复，已暂停批量处理；当前和剩余任务保留勾选。"
+                  "请在任务栏点开课程浏览器重新登录，或点击「重启浏览器」后再继续。")
         elif self._should_stop():
             print("批量处理已停止")
         else:
@@ -11498,10 +11549,17 @@ class AISolver:
     REDO_ENTRY_POLL_SECONDS = 0.5
 
     def _wait_completed_task_redo_entry(self):
-        """轮询查找重做入口：返回 True/False/None，或 'publish' 表示交给 iPublish 流程处理。"""
+        """轮询查找重做入口：返回 True/False/None/'auth_failed'，或 'publish' 表示交给 iPublish 流程处理。"""
         deadline = time.monotonic() + self.REDO_ENTRY_WAIT_SECONDS
         stop_event = getattr(self, 'stop_requested', None)
+        relogin_tried = False
         while True:
+            if AISolver._is_currently_on_sso(self):
+                if relogin_tried or not self._recover_sso_login():
+                    return 'auth_failed'
+                relogin_tried = True
+                deadline = time.monotonic() + self.REDO_ENTRY_WAIT_SECONDS
+                continue
             if self._is_publish_page():
                 return 'publish'
             redo_ready = self._prepare_completed_task_redo()
@@ -11531,6 +11589,9 @@ class AISolver:
             return False
         print(f"    已确认低分任务“{tab_name or '已完成任务'}”，扫描结果并查找重做入口")
         redo_ready = self._wait_completed_task_redo_entry()
+        if redo_ready == 'auth_failed':
+            self._last_tab_outcome = 'auth_failed'
+            return False
         if redo_ready == 'publish':
             # iPublish 题目在 iframe 内，交给 _process_publish_content 进入 iframe 后按题组查找重做入口
             print("    检测到新版 ipublish 播放器，进入作答框架后再查找重做入口")
@@ -11564,75 +11625,116 @@ class AISolver:
         return round(value, 1) if 0 <= value <= 100 else None
 
     def _click_directory_task(self, tab: Dict, tab_name: str, course_home_url: str) -> str:
-        """在课程目录页切换到任务所在单元并点击任务；返回 'clicked' / 'skipped' / 'stopped'。"""
-        if '_unit_idx' in tab:
-            try:
-                unit_container = _wait_for_unit_container(
-                    self.driver, course_home_url, self.stop_requested
-                )
-                unit_tabs = unit_container.find_elements(By.CSS_SELECTOR, ':scope > *')
-                if tab.get('_unit_id'):
-                    unit_tabs = [unit for unit in unit_tabs
-                                 if unit.get_attribute('id') == f"id-{tab['_unit_id']}-tab"]
-                    unit_index = 0
-                else:
-                    unit_index = tab['_unit_idx']
-                if unit_index < 0 or unit_index >= len(unit_tabs):
-                    print("    目标Unit不存在，跳过")
-                    return 'skipped'
-                if self._should_stop():
-                    return 'stopped'
-                select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0)
-            except Exception as e:
-                if (AISolver._is_window_closed_error(e)
-                        or AISolver._is_fatal_driver_error(e)
-                        or AISolver._is_driver_timeout_error(e)):
-                    raise
-                err_summary = _format_webdriver_error(e, self.driver)
-                print(f"    切换Unit失败: {err_summary}")
-                logger.warning(f"切换Unit失败 ({tab.get('display') or tab_name}): {err_summary}")
-                return 'skipped'
+        """在课程目录页切换到任务所在单元并点击任务；返回 'clicked' / 'skipped' / 'stopped' / 'auth_failed'。"""
+        relogin_tried = False
+        while True:
+            if self._should_stop():
+                return 'stopped'
+            if AISolver._is_currently_on_sso(self):
+                if relogin_tried or not self._recover_sso_login():
+                    return 'stopped' if self._should_stop() else 'auth_failed'
+                relogin_tried = True
+                if course_home_url:
+                    self.driver.get(course_home_url)
+                    if self.stop_requested.wait(1.0):
+                        return 'stopped'
+                continue
 
-        chapter_clicked = False
-        try:
-            from unipus_helper.course_catalog import CourseCatalogMixin
-            task_rows = self.driver.execute_script(CourseCatalogMixin.READ_TASKS_JS) or []
-            expected_section = tab.get('_section_title', tab.get('section', ''))
-            matching_indices = {row['index'] for row in task_rows
-                                if (row.get('name') or '').strip() == tab_name
-                                and (row.get('section') or '').strip() == expected_section}
-            chapters = self.driver.find_elements(
-                By.CSS_SELECTOR, '[class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]'
-            )
-            name_occurrence = 0
-            for dom_index, ch in enumerate(chapters):
-                if self._should_stop():
-                    return 'stopped'
+            if '_unit_idx' in tab:
                 try:
-                    if not ch.is_displayed():
-                        continue
-                    name_elem = ch.find_element(
-                        By.CSS_SELECTOR, '[class*="taskTypeName"], [class*="nodeTypeName"]')
-                    if name_elem.text.strip() == tab_name:
-                        if name_occurrence == tab.get('_name_occurrence', 0):
-                            if dom_index not in matching_indices:
-                                print("    任务所在章节与扫描结果不一致，跳过")
-                                return 'skipped'
-                            self.driver.execute_script("arguments[0].click();", name_elem)
-                            chapter_clicked = True
-                            break
-                        name_occurrence += 1
-                except Exception:
+                    unit_container = _wait_for_unit_container(
+                        self.driver, course_home_url, self.stop_requested
+                    )
+                    unit_tabs = unit_container.find_elements(By.CSS_SELECTOR, ':scope > *')
+                    if tab.get('_unit_id'):
+                        unit_tabs = [unit for unit in unit_tabs
+                                     if unit.get_attribute('id') == f"id-{tab['_unit_id']}-tab"]
+                        unit_index = 0
+                    else:
+                        unit_index = tab['_unit_idx']
+                    if unit_index < 0 or unit_index >= len(unit_tabs):
+                        print("    目标Unit不存在，跳过")
+                        return 'skipped'
+                    if self._should_stop():
+                        return 'stopped'
+                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0)
+                except _SsoRedirectError:
+                    if relogin_tried or not self._recover_sso_login():
+                        return 'stopped' if self._should_stop() else 'auth_failed'
+                    relogin_tried = True
+                    if course_home_url:
+                        self.driver.get(course_home_url)
+                        if self.stop_requested.wait(1.0):
+                            return 'stopped'
                     continue
-        except Exception as e:
-            print(f"    重新定位章节失败: {_format_webdriver_error(e, self.driver)}")
+                except Exception as e:
+                    if (AISolver._is_window_closed_error(e)
+                            or AISolver._is_fatal_driver_error(e)
+                            or AISolver._is_driver_timeout_error(e)):
+                        raise
+                    if AISolver._is_currently_on_sso(self):
+                        if relogin_tried or not self._recover_sso_login():
+                            return 'stopped' if self._should_stop() else 'auth_failed'
+                        relogin_tried = True
+                        if course_home_url:
+                            self.driver.get(course_home_url)
+                            if self.stop_requested.wait(1.0):
+                                return 'stopped'
+                        continue
+                    err_summary = _format_webdriver_error(e, self.driver)
+                    print(f"    切换Unit失败: {err_summary}")
+                    logger.warning(f"切换Unit失败 ({tab.get('display') or tab_name}): {err_summary}")
+                    return 'skipped'
 
-        if self._should_stop():
-            return 'stopped'
-        if not chapter_clicked:
-            print("  点击章节失败，跳过")
-            return 'skipped'
-        return 'clicked'
+            chapter_clicked = False
+            try:
+                from unipus_helper.course_catalog import CourseCatalogMixin
+                task_rows = self.driver.execute_script(CourseCatalogMixin.READ_TASKS_JS) or []
+                expected_section = tab.get('_section_title', tab.get('section', ''))
+                matching_indices = {row['index'] for row in task_rows
+                                    if (row.get('name') or '').strip() == tab_name
+                                    and (row.get('section') or '').strip() == expected_section}
+                chapters = self.driver.find_elements(
+                    By.CSS_SELECTOR, '[class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]'
+                )
+                name_occurrence = 0
+                for dom_index, ch in enumerate(chapters):
+                    if self._should_stop():
+                        return 'stopped'
+                    try:
+                        if not ch.is_displayed():
+                            continue
+                        name_elem = ch.find_element(
+                            By.CSS_SELECTOR, '[class*="taskTypeName"], [class*="nodeTypeName"]')
+                        if name_elem.text.strip() == tab_name:
+                            if name_occurrence == tab.get('_name_occurrence', 0):
+                                if dom_index not in matching_indices:
+                                    print("    任务所在章节与扫描结果不一致，跳过")
+                                    return 'skipped'
+                                self.driver.execute_script("arguments[0].click();", name_elem)
+                                chapter_clicked = True
+                                break
+                            name_occurrence += 1
+                    except Exception:
+                        continue
+            except Exception as e:
+                print(f"    重新定位章节失败: {_format_webdriver_error(e, self.driver)}")
+
+            if self._should_stop():
+                return 'stopped'
+            if not chapter_clicked:
+                if AISolver._is_currently_on_sso(self):
+                    if relogin_tried or not self._recover_sso_login():
+                        return 'stopped' if self._should_stop() else 'auth_failed'
+                    relogin_tried = True
+                    if course_home_url:
+                        self.driver.get(course_home_url)
+                        if self.stop_requested.wait(1.0):
+                            return 'stopped'
+                    continue
+                print("  点击章节失败，跳过")
+                return 'skipped'
+            return 'clicked'
 
     # 新版播放器：每个题组标题栏里有「计分 / 得分：N 分」，只读取当前任务范围内的题组。
     PUBLISH_GROUP_SCORE_JS = r"""
@@ -11683,9 +11785,19 @@ class AISolver:
                 return None, '已停止'
             opened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
             if opened != 'clicked':
-                return None, '已停止' if opened == 'stopped' else '未能在课程目录中打开该任务'
+                if opened == 'stopped':
+                    return None, '已停止'
+                if opened == 'auth_failed':
+                    return None, '登录状态已失效，未能重新登录'
+                return None, '未能在课程目录中打开该任务'
             if self.stop_requested.wait(3):
                 return None, '已停止'
+            AISolver._wait_auth_redirect_settle(self)
+            if AISolver._is_currently_on_sso(self):
+                if not self._recover_sso_login():
+                    return None, '已停止' if self._should_stop() else '登录状态已失效，未能重新登录'
+                if self.stop_requested.wait(2):
+                    return None, '已停止'
             deadline = time.monotonic() + self.PAGE_SCORE_WAIT_SECONDS
             if self._is_publish_page():
                 if not self._publish_prepare_scope(tab_name, timeout=20.0, announce=False):
@@ -11749,6 +11861,33 @@ class AISolver:
                 return opened
             if self.stop_requested.wait(3):
                 return 'stopped'
+            AISolver._wait_auth_redirect_settle(self)
+            if AISolver._is_currently_on_sso(self):
+                if not self._recover_sso_login():
+                    return 'stopped' if self._should_stop() else 'auth_failed'
+                if self.stop_requested.wait(2.0):
+                    return 'stopped'
+                AISolver._wait_auth_redirect_settle(self)
+                if AISolver._is_currently_on_sso(self):
+                    return 'auth_failed'
+                # 若 SSO 重新登录后落到了首页或目录页，重新从目录打开当前任务
+                try:
+                    landed_url = getattr(self.driver, 'current_url', '')
+                except Exception:
+                    landed_url = ''
+                if isinstance(landed_url, str) and landed_url.startswith('https://ucloud.unipus.cn/') and course_home_url:
+                    if landed_url != course_home_url:
+                        self.driver.get(course_home_url)
+                        if self.stop_requested.wait(1.0):
+                            return 'stopped'
+                    reopened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
+                    if reopened != 'clicked':
+                        return reopened
+                    if self.stop_requested.wait(3):
+                        return 'stopped'
+                    AISolver._wait_auth_redirect_settle(self)
+                    if AISolver._is_currently_on_sso(self):
+                        return 'auth_failed'
             if not self._prepare_selected_low_score_redo(tab_name):
                 return self._tab_failure_status()
             success = self._process_tab_with_accumulation(tab_name, task_idx, 0)
@@ -12958,6 +13097,17 @@ class AISolver:
         self._last_tab_outcome = ''
         if self._should_stop():
             return False
+        relogin_tried = False
+        if AISolver._is_currently_on_sso(self):
+            if not self._recover_sso_login():
+                self._last_tab_outcome = 'auth_failed'
+                return False
+            relogin_tried = True
+            if self.stop_requested.wait(2.0):
+                return False
+            if AISolver._is_currently_on_sso(self):
+                self._last_tab_outcome = 'auth_failed'
+                return False
         direction_part = self._generate_content_hash_from_direction()
         if direction_part == "empty":
             direction_part = "no_direction"
@@ -12992,6 +13142,22 @@ class AISolver:
             if self._should_stop():
                 print("    已请求停止，当前任务提前结束")
                 return False
+            if AISolver._is_currently_on_sso(self):
+                if relogin_tried or not self._recover_sso_login():
+                    self._last_tab_outcome = 'auth_failed'
+                    return False
+                relogin_tried = True
+                if self.stop_requested.wait(2.0):
+                    return False
+                if AISolver._is_currently_on_sso(self):
+                    self._last_tab_outcome = 'auth_failed'
+                    return False
+                if self._is_publish_page():
+                    success = self._process_publish_content(tab_name)
+                    if success:
+                        self.processed_hashes.add(content_hash)
+                    return success
+                continue
 
             if not self._is_skipped_record_only_page():
                 official_covers = self._answer_api_covers_current_page()
@@ -13473,6 +13639,13 @@ class AISolver:
                 if total_record_skipped > 0 and total_answered > 0:
                     print("    本页跟读/录音题已按配置跳过，其余页面已完成")
                     break
+                if AISolver._is_currently_on_sso(self):
+                    if not relogin_tried and self._recover_sso_login():
+                        relogin_tried = True
+                        if not self.stop_requested.wait(2.0) and not AISolver._is_currently_on_sso(self):
+                            continue
+                    self._last_tab_outcome = 'auth_failed'
+                    return False
                 non_answer = getattr(self.parser, 'non_answer_containers', 0)
                 if (isinstance(non_answer, int) and non_answer > 0
                         and not self.parser.incomplete and not self._page_needs_answer()):
@@ -14098,6 +14271,7 @@ class AISolver:
 
     SSO_LOGIN_HOSTS = ('sso.unipus.cn', 'uai.unipus.cn')
     SSO_RELOGIN_TIMEOUT = 180.0
+    SSO_AUTOFILL_RETRY_SECONDS = 8.0
 
     _SSO_AUTOFILL_JS = r"""
         const username = arguments[0], password = arguments[1];
@@ -14109,56 +14283,168 @@ class AISolver:
             el.dispatchEvent(new Event('input', {bubbles: true}));
             el.dispatchEvent(new Event('change', {bubbles: true}));
         };
-        const pass = Array.from(document.querySelectorAll('input[type="password"]')).find(visible);
+        const modalAgree = Array.from(document.querySelectorAll('.usso-modal-agreement .usso-btn-primary')).find(visible);
+        if (modalAgree) modalAgree.click();
+
+        const passById = document.querySelector('#password');
+        const pass = (passById && visible(passById))
+            ? passById
+            : Array.from(document.querySelectorAll('input[type="password"]')).find(visible);
         if (!pass) return 'no_form';
         const scope = pass.form || document;
-        const user = Array.from(scope.querySelectorAll(
-            'input[type="text"], input[type="tel"], input[type="email"], input:not([type])'))
-            .find(el => visible(el) && !el.disabled && !el.readOnly);
+        const userById = document.querySelector('#username');
+        const user = (userById && visible(userById) && !userById.disabled && !userById.readOnly)
+            ? userById
+            : Array.from(scope.querySelectorAll(
+                'input[type="text"], input[type="tel"], input[type="email"], input:not([type])'))
+                .find(el => visible(el) && !el.disabled && !el.readOnly);
         if (!user) return 'no_form';
-        setValue(user, username);
-        setValue(pass, password);
-        for (const box of document.querySelectorAll('input[type="checkbox"]')) {
-            const holder = box.closest('label, div, p, span') || box.parentElement;
-            const text = (holder && holder.innerText) || '';
-            if (!box.checked && /阅读|同意|协议/.test(text)) box.click();
+        if (user.value !== username) setValue(user, username);
+        if (pass.value !== password) setValue(pass, password);
+
+        let clickedAgreement = false;
+        const agreeInput = document.querySelector('#agreement');
+        if (agreeInput && !agreeInput.checked) {
+            const customBox = document.querySelector('label.usso-agreements-checkbox .usso-checkbox');
+            if (customBox && visible(customBox)) {
+                customBox.click();
+                clickedAgreement = true;
+            } else {
+                agreeInput.click();
+                clickedAgreement = true;
+            }
+        } else {
+            for (const box of document.querySelectorAll('input[type="checkbox"]')) {
+                const holder = box.closest('label, div, p, span') || box.parentElement;
+                const text = (holder && holder.innerText) || '';
+                if (!box.checked && /阅读|同意|协议/.test(text)) {
+                    const proxy = holder && holder.querySelector('.usso-checkbox, .ant-checkbox-input');
+                    if (proxy && visible(proxy)) proxy.click(); else box.click();
+                    clickedAgreement = true;
+                }
+            }
         }
-        const isLogin = el => /^登录$/.test((el.innerText || el.value || '').replace(/\s+/g, ''));
+        const modalAgreeAfter = Array.from(document.querySelectorAll('.usso-modal-agreement .usso-btn-primary')).find(visible);
+        if (modalAgreeAfter) {
+            modalAgreeAfter.click();
+            clickedAgreement = true;
+        }
+
+        const compact = el => (el.innerText || el.value || '').replace(/\s+/g, '');
+        const isLoginText = el => /^(?:立即|账号|确认)?登录$/.test(compact(el));
+        const usable = el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+        const preferred = Array.from(document.querySelectorAll(
+            '[id^="rc-tabs-"][id$="-panel-1"] form button, #login, .usso-btn-login, button[type="submit"], input[type="submit"]'))
+            .filter(el => usable(el) && (scope === document || scope.contains(el)
+                || el.matches('[id^="rc-tabs-"][id$="-panel-1"] form button, #login, .usso-btn-login')))
+            .filter(el => {
+                const txt = compact(el);
+                return !txt || isLoginText(el) || (/登录/.test(txt) && !/密码登录|验证码登录|第三方|扫码|注册|忘记/.test(txt));
+            });
         const candidates = Array.from(document.querySelectorAll(
             'button, input[type="submit"], input[type="button"], [role="button"], a, div, span'))
-            .filter(el => visible(el) && !el.disabled && isLogin(el));
-        const button = candidates.find(el => el.matches('button, input, [role="button"], a'))
+            .filter(el => usable(el) && isLoginText(el));
+        const button = preferred[0]
+            || candidates.find(el => el.matches('button, input, [role="button"], a'))
             || candidates.find(el => !candidates.some(other => other !== el && el.contains(other)));
-        if (!button) return 'no_button';
+        if (!button) return clickedAgreement ? 'waiting_button' : 'no_button';
         button.click();
         return 'submitted';
     """
 
-    def _on_sso_login_page(self) -> bool:
-        parts = urlsplit(self._publish_current_url())
-        return (parts.hostname or '') in self.SSO_LOGIN_HOSTS and parts.path.startswith('/sso/')
+    @classmethod
+    def _is_sso_login_url(cls, url: str) -> bool:
+        if not isinstance(url, str) or not url:
+            return False
+        parts = urlsplit(url)
+        host = (parts.hostname or '').lower()
+        path = parts.path or ''
+        if host in cls.SSO_LOGIN_HOSTS:
+            return path.startswith('/sso/') or path.startswith('/cas/login')
+        return False
 
-    def _recover_sso_login(self) -> bool:
-        """内容页被平台踢回 SSO 登录页时重新登录：先用配置账号自动填写，失败则等待用户在浏览器里手动登录。"""
-        print("    新版播放器要求重新登录 U校园（平台登录会话已失效），正在恢复登录…")
-        logger.warning("iPublish 内容页跳转到 SSO 登录页: %s",
-                       urlsplit(self._publish_current_url()).hostname)
+    @classmethod
+    def _is_auth_redirect_url(cls, url: str) -> bool:
+        if not isinstance(url, str) or not url:
+            return False
+        parts = urlsplit(url)
+        host = (parts.hostname or '').lower()
+        path = parts.path or ''
+        return host == 'ucontent.unipus.cn' and path.startswith('/cas-auth/login')
+
+    def _on_sso_login_page(self) -> bool:
+        return self._is_sso_login_url(self._publish_current_url())
+
+    def _is_currently_on_sso(self) -> bool:
+        try:
+            if self._on_sso_login_page() is True:
+                return True
+        except Exception:
+            pass
+        try:
+            return AISolver._is_sso_login_url(getattr(self.driver, 'current_url', ''))
+        except Exception:
+            return False
+
+    def _wait_auth_redirect_settle(self, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not self._should_stop() and time.monotonic() < deadline:
+            try:
+                cur = getattr(self.driver, 'current_url', '')
+            except Exception:
+                return
+            if not AISolver._is_auth_redirect_url(cur):
+                return
+            if self.stop_requested.wait(0.5):
+                return
+
+    def _try_confirm_sso_agreement_modal(self) -> None:
+        try:
+            for btn in self.driver.find_elements(By.CSS_SELECTOR, '.usso-modal-agreement .usso-btn-primary'):
+                if btn.is_displayed():
+                    btn.click()
+                    break
+        except Exception:
+            pass
+
+    def _recover_sso_login(self, context_label: str = '') -> bool:
+        """页面被平台踢回 SSO 登录页时重新登录：先用配置账号自动填写，失败则等待用户在浏览器里手动登录。"""
+        label = context_label or '页面'
+        print(f"    {label}要求重新登录 U校园（平台登录会话已失效），正在恢复登录…")
+        logger.warning("页面跳转到 SSO 登录页 (%s): %s",
+                       label, urlsplit(self._publish_current_url()).hostname)
         username = str(getattr(self.config, 'username', '') or '')
         password = str(getattr(self.config, 'password', '') or '')
         autofill = 'no_credentials'
+        retry_deadline = time.monotonic() + min(self.SSO_AUTOFILL_RETRY_SECONDS, self.SSO_RELOGIN_TIMEOUT)
         if username and password:
-            try:
-                autofill = self.driver.execute_script(self._SSO_AUTOFILL_JS, username, password)
-            except Exception as exc:
-                autofill = f'error:{type(exc).__name__}'
+            while True:
+                try:
+                    autofill = self.driver.execute_script(self._SSO_AUTOFILL_JS, username, password)
+                except Exception as exc:
+                    autofill = f'error:{type(exc).__name__}'
+                if autofill == 'submitted':
+                    self._try_confirm_sso_agreement_modal()
+                    break
+                if autofill not in ('no_form', 'no_button', 'waiting_button'):
+                    break
+                if not self._on_sso_login_page() or time.monotonic() >= retry_deadline:
+                    break
+                if self.stop_requested.wait(0.5):
+                    return False
         if autofill == 'submitted':
-            print("    已用配置的账号自动提交登录；如出现验证码或协议确认，请在浏览器中手动完成")
-        else:
+            print("    已用配置的账号自动提交登录；如出现验证码或协议确认，请在任务栏点开课程浏览器手动完成")
+        elif self._on_sso_login_page():
             print("    无法自动登录，请在任务栏点开课程浏览器，手动登录 U校园，登录后会自动继续")
         logger.info("SSO 重新登录自动填写结果: %s", autofill)
         deadline = time.monotonic() + self.SSO_RELOGIN_TIMEOUT
         while time.monotonic() < deadline:
             if not self._on_sso_login_page():
+                current_url = self._publish_current_url()
+                if self._is_auth_redirect_url(current_url):
+                    if self.stop_requested.wait(0.5):
+                        return False
+                    continue
                 print("    已恢复登录，继续处理当前任务")
                 callback = getattr(self, 'on_login_refreshed', None)
                 if callable(callback):
@@ -14167,6 +14453,8 @@ class AISolver:
                     except Exception as exc:
                         logger.debug("保存刷新后的登录会话失败: %s", str(exc)[:120])
                 return True
+            if username and password and autofill == 'submitted':
+                self._try_confirm_sso_agreement_modal()
             if self.stop_requested.wait(0.5):
                 return False
         print(f"    {int(self.SSO_RELOGIN_TIMEOUT)} 秒内未完成重新登录")
@@ -14181,6 +14469,7 @@ class AISolver:
             if self._on_sso_login_page():
                 if relogin_tried or not self._recover_sso_login():
                     reason = '登录已失效，重新登录未完成'
+                    self._last_tab_outcome = 'auth_failed'
                     break
                 relogin_tried = True
                 deadline = time.monotonic() + timeout
@@ -15190,6 +15479,15 @@ class AISolver:
         self._inline_learning_tried = False
         self._reading_ctx_tried = False
         self._pending_reading_context = None
+
+        if AISolver._is_currently_on_sso(self):
+            if not self._recover_sso_login():
+                print("\n" + "=" * 60)
+                print(" 登录状态已失效且未完成重新登录，当前页面未处理完成")
+                print("=" * 60)
+                return False
+            if self.stop_requested.wait(2.0):
+                return False
 
         quick_tab_name = f"quick_current_page_{int(time.time())}"
         self.ai_client.force_reset(f"{chapter_name}_{quick_tab_name}")
@@ -16710,10 +17008,27 @@ class UCampusBot:
     def _sync_auth_state(self, legacy_token: Optional[str], configured_jwt: Optional[str]) -> Dict[str, Any]:
         cookie = self.driver.get_cookie("jwt") or {}
         cookie_jwt = cookie.get("value") or ""
-        return self.driver.execute_script("""
+        return self.driver.execute_script(r"""
             const configuredLegacy = arguments[0];
             const configuredJwt = arguments[1];
             const cookieJwt = arguments[2] || '';
+            const jwtExp = token => {
+                try {
+                    const raw = String(token || '').replace(/^Bearer\s+/i, '');
+                    const part = raw.split('.')[1];
+                    if (!part) return null;
+                    const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+                    const pad = b64 + '='.repeat((4 - b64.length % 4) % 4);
+                    const data = JSON.parse(atob(pad));
+                    return typeof data.exp === 'number' ? data.exp : null;
+                } catch (_) { return null; }
+            };
+            const nowSec = Date.now() / 1000;
+            const isExpired = token => {
+                const exp = jwtExp(token);
+                return exp !== null && exp < nowSec + 60;
+            };
+
             let legacy = null;
             const legacyRaw = localStorage.getItem('__token');
             if (legacyRaw) {
@@ -16725,13 +17040,37 @@ class UCampusBot:
             try { portal = JSON.parse(localStorage.getItem('PORTAL_STATE_PERSISTENT') || '{}') || {}; }
             catch (_) {}
 
-            const liveJwt = legacy && legacy.jwt;
-            const portalJwt = portal.Authorization || (portal.tokenInfo && portal.tokenInfo.jwt);
-            const existingJwt = liveJwt || portalJwt || cookieJwt || '';
-            let jwt = existingJwt || configuredJwt || '';
-            let source = liveJwt ? 'legacy' : portalJwt ? 'portal' : cookieJwt ? 'cookie' : configuredJwt ? 'configured' : 'none';
+            const liveJwt = (legacy && legacy.jwt) || '';
+            const portalJwt = portal.Authorization || (portal.tokenInfo && portal.tokenInfo.jwt) || '';
 
-            if (!existingJwt && configuredLegacy) {
+            const candidates = [
+                {source: 'legacy', token: liveJwt},
+                {source: 'portal', token: portalJwt},
+                {source: 'cookie', token: cookieJwt},
+            ].filter(item => !!item.token);
+            const valid = candidates.filter(item => !isExpired(item.token));
+
+            let chosen = null;
+            if (valid.length) {
+                chosen = valid[0];
+                // 持久配置目录里 localStorage 可能残留旧会话的未过期 token，而新登录后 cookie 已更新：
+                // 若 cookieJwt 有效且过期时间更新，优先采用 cookieJwt，避免旧 token 触发 401 踢出登录。
+                const cookieEntry = valid.find(item => item.source === 'cookie');
+                if (cookieEntry && chosen.source !== 'cookie') {
+                    const cExp = jwtExp(cookieEntry.token);
+                    const chosenExp = jwtExp(chosen.token);
+                    if (cExp !== null && chosenExp !== null && cExp > chosenExp) {
+                        chosen = cookieEntry;
+                    }
+                }
+            } else if (candidates.length) {
+                chosen = candidates[0];
+            }
+
+            let jwt = (chosen && chosen.token) || configuredJwt || '';
+            let source = chosen ? chosen.source : (configuredJwt ? 'configured' : 'none');
+
+            if (!chosen && configuredLegacy) {
                 try {
                     legacy = JSON.parse(configuredLegacy);
                     jwt = legacy.jwt || jwt;
@@ -16741,12 +17080,20 @@ class UCampusBot:
             }
 
             if (jwt) {
-                if (!portalJwt) {
+                if (!portalJwt || portalJwt !== jwt) {
                     portal.Authorization = jwt;
                     portal.tokenInfo = Object.assign({}, portal.tokenInfo || {}, {jwt});
                     localStorage.setItem('PORTAL_STATE_PERSISTENT', JSON.stringify(portal));
                 }
-                if (!cookieJwt) {
+                if (legacy && legacy.jwt && legacy.jwt !== jwt) {
+                    const legacyExp = jwtExp(legacy.jwt);
+                    const jwtExpVal = jwtExp(jwt);
+                    if (isExpired(legacy.jwt) || (jwtExpVal !== null && legacyExp !== null && jwtExpVal > legacyExp)) {
+                        legacy.jwt = jwt;
+                        localStorage.setItem('__token', JSON.stringify(legacy));
+                    }
+                }
+                if (!cookieJwt || (cookieJwt !== jwt && isExpired(cookieJwt))) {
                     document.cookie = 'jwt=' + jwt + '; domain=.unipus.cn; path=/; Secure; SameSite=None';
                 }
             }
@@ -16909,7 +17256,18 @@ class PopupWatcher:
             self._stop_event.wait(1.5)
 
     def _click_known_buttons(self):
-        js = """
+        js = r"""
+        const host = (location && location.hostname) || '';
+        if (host === 'sso.unipus.cn' || host === 'uai.unipus.cn') return false;
+        const blockedModal = /退出|登出|注销|重新登录|登录已|登录失效|登录过期|其他地方|其他设备|异地|提交|交卷|重置|删除|离开|取消作答/;
+        function isVisible(w, el) {
+            if (!el || !el.getClientRects || !el.getClientRects().length) return false;
+            try {
+                const st = w.getComputedStyle ? w.getComputedStyle(el) : null;
+                if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+            } catch (e) {}
+            return !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+        }
         function findBtn(w) {
             const selectors = [
                 '.know-box .iKnow',
@@ -16917,13 +17275,21 @@ class PopupWatcher:
                 '.system-info-cloud-ok-button'
             ];
             for (let sel of selectors) {
-                const b = w.document.querySelector(sel);
-                if (b) return b;
+                const nodes = w.document.querySelectorAll(sel);
+                for (let b of nodes) {
+                    if (!isVisible(w, b)) continue;
+                    if (sel === '.ant-modal-confirm-btns .ant-btn-primary') {
+                        const modal = b.closest('.ant-modal-confirm, .ant-modal-content, .ant-modal');
+                        const text = ((modal && modal.innerText) || '').replace(/\s+/g, '');
+                        if (blockedModal.test(text)) continue;
+                    }
+                    return b;
+                }
             }
             return null;
         }
         function clickBtn(btn) {
-            ['mouseover','mousedown','mouseup','click'].forEach(ev => {
+            ['mouseover','mousedown','mouseup'].forEach(ev => {
                 btn.dispatchEvent(new MouseEvent(ev, {bubbles:true}));
             });
             btn.click();

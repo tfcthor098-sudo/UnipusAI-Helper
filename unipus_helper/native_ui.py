@@ -579,6 +579,8 @@ class NativeBridge(QObject):
 
     @Slot(str)
     def chooseLogSection(self, section):
+        if section == "task":
+            section = "task_info"
         if section in SECTION_IDS:
             self._log_section = section
             self.refresh(force=True)

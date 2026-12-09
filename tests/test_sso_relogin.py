@@ -4,10 +4,13 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import quote
 
-from UnipusAI_Helper import AISolver
+import UnipusAI_Helper as app
+from UnipusAI_Helper import AISolver, PopupWatcher, _SsoRedirectError, _wait_for_unit_container
+from unipus_helper import homework
+from unipus_helper.workbench_controller import WorkbenchController
 
 SSO_URL = ('https://sso.unipus.cn/sso/login?service=https%3A%2F%2Fucontent.unipus.cn%3A443'
            '%2Fcas-auth%2Flogin%2F%3Fnext%3Dhttps%253A%252F%252Fucontent.unipus.cn%252F_ipublishpc_default')
@@ -76,6 +79,273 @@ class SsoReloginTests(unittest.TestCase):
         # 重新登录后仍停在 SSO 页：只重试一次，不会无限循环
         self.assertFalse(solver._publish_prepare_scope('Quiz', timeout=5))
         solver._recover_sso_login.assert_called_once()
+        self.assertEqual(solver._last_tab_outcome, 'auth_failed')
+
+    def test_autofill_retries_until_form_and_button_ready_and_waits_for_cas_callback(self):
+        cas_url = 'https://ucontent.unipus.cn/cas-auth/login/?ticket=ST-1'
+        solver = make_solver([SSO_URL, SSO_URL, SSO_URL, cas_url, CONTENT_URL])
+        solver.stop_requested.wait = Mock(return_value=False)
+        solver.driver.execute_script.side_effect = ['no_form', 'waiting_button', 'submitted']
+        solver.driver.find_elements.return_value = []
+
+        self.assertTrue(solver._recover_sso_login())
+        self.assertEqual(solver.driver.execute_script.call_count, 3)
+        solver.on_login_refreshed.assert_called_once()
+
+    def test_detects_cas_login_and_uai_sso_urls(self):
+        for url in (
+            SSO_URL,
+            'https://sso.unipus.cn/cas/login?service=https%3A%2F%2Fucontent.unipus.cn',
+            'https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome',
+        ):
+            self.assertTrue(AISolver._is_sso_login_url(url), url)
+        for url in (
+            CONTENT_URL,
+            'https://ucloud.unipus.cn/app/cmgt/resource-detail/1',
+            'https://example.com/sso/login',
+            '',
+            None,
+        ):
+            self.assertFalse(AISolver._is_sso_login_url(url), repr(url))
+
+
+class TaskAuthRecoveryTests(unittest.TestCase):
+    COURSE_URL = 'https://ucloud.unipus.cn/app/cmgt/resource-detail/20001421420'
+    OLD_PLAYER_URL = 'https://ucontent.unipus.cn/_explorationpc_default/pc.html?courseResourceId=20001421420#/course-v2:x'
+    UAI_SSO_URL = 'https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome'
+
+    def test_wait_for_unit_container_aborts_immediately_on_sso_redirect(self):
+        driver = MagicMock()
+        driver.current_url = self.UAI_SSO_URL
+        with self.assertRaises(_SsoRedirectError):
+            _wait_for_unit_container(driver, self.COURSE_URL, threading.Event(), max_attempts=3, per_attempt_timeout=1)
+        driver.get.assert_not_called()
+
+    def test_click_directory_task_recovers_from_sso_and_retries_instead_of_skipping(self):
+        solver = object.__new__(AISolver)
+        solver.driver = MagicMock()
+        solver.driver.current_url = self.UAI_SSO_URL
+        solver.stop_requested = threading.Event()
+        solver.stop_requested.wait = Mock(return_value=False)
+
+        def recover():
+            solver.driver.current_url = 'https://ucloud.unipus.cn/home'
+            return True
+
+        def fake_get(url):
+            solver.driver.current_url = url
+
+        solver._recover_sso_login = Mock(side_effect=recover)
+        solver.driver.get.side_effect = fake_get
+
+        unit_tab = MagicMock()
+        unit_tab.get_attribute.return_value = 'id-u1-tab'
+        unit_container = MagicMock()
+        unit_container.find_elements.return_value = [unit_tab]
+        name_elem = MagicMock()
+        name_elem.text = 'Exercise'
+        chapter = MagicMock()
+        chapter.is_displayed.return_value = True
+        chapter.find_element.return_value = name_elem
+        solver.driver.find_elements.return_value = [chapter]
+        solver.driver.execute_script.side_effect = [
+            [{'index': 0, 'name': 'Exercise', 'section': 'Skill sharpening'}],
+            None,
+        ]
+
+        tab = {'_unit_idx': 0, '_unit_id': 'u1', '_section_title': 'Skill sharpening', '_name_occurrence': 0}
+        with patch.object(app, '_wait_for_unit_container', return_value=unit_container), \
+                patch.object(app, 'select_course_unit'):
+            result = AISolver._click_directory_task(solver, tab, 'Exercise', self.COURSE_URL)
+
+        self.assertEqual(result, 'clicked')
+        solver._recover_sso_login.assert_called_once()
+        solver.driver.get.assert_called_with(self.COURSE_URL)
+
+    def test_click_directory_task_returns_auth_failed_when_relogin_fails(self):
+        solver = object.__new__(AISolver)
+        solver.driver = MagicMock()
+        solver.driver.current_url = self.COURSE_URL
+        solver.stop_requested = threading.Event()
+        solver.stop_requested.wait = Mock(return_value=False)
+        solver._recover_sso_login = Mock(return_value=False)
+
+        tab = {'_unit_idx': 0, '_unit_id': 'u1'}
+        with patch.object(app, '_wait_for_unit_container', side_effect=_SsoRedirectError(self.UAI_SSO_URL)):
+            result = AISolver._click_directory_task(solver, tab, 'Exercise', self.COURSE_URL)
+
+        self.assertEqual(result, 'auth_failed')
+        solver._recover_sso_login.assert_called_once()
+
+    def test_process_selected_tab_recovers_sso_after_clicking_old_player_task(self):
+        solver = object.__new__(AISolver)
+        solver.driver = MagicMock()
+        solver.driver.current_url = self.COURSE_URL
+        solver.stop_requested = threading.Event()
+        solver.stop_requested.wait = Mock(return_value=False)
+        solver.ai_client = MagicMock()
+        solver._ensure_active_window = Mock(return_value=True)
+        solver._prepare_selected_low_score_redo = Mock(return_value=True)
+        solver._process_tab_with_accumulation = Mock(return_value=True)
+
+        def fake_click(_self, _tab, _name, _url):
+            solver.driver.current_url = SSO_URL
+            return 'clicked'
+
+        def fake_recover():
+            solver.driver.current_url = self.OLD_PLAYER_URL
+            return True
+
+        solver._recover_sso_login = Mock(side_effect=fake_recover)
+        tab = {'_element': object(), 'l1_title': 'Exercise', 'section': 'Overview', 'display': 'Exercise'}
+        with patch.object(AISolver, '_click_directory_task', side_effect=fake_click):
+            status = AISolver._process_selected_tab(solver, tab, 0, 1, 'Ch', self.COURSE_URL)
+
+        self.assertEqual(status, 'done')
+        solver._recover_sso_login.assert_called_once()
+        solver._process_tab_with_accumulation.assert_called_once()
+
+    def test_process_selected_tab_reopens_task_if_sso_lands_on_ucloud_home(self):
+        solver = object.__new__(AISolver)
+        solver.driver = MagicMock()
+        solver.driver.current_url = self.COURSE_URL
+        solver.stop_requested = threading.Event()
+        solver.stop_requested.wait = Mock(return_value=False)
+        solver.ai_client = MagicMock()
+        solver._ensure_active_window = Mock(return_value=True)
+        solver._prepare_selected_low_score_redo = Mock(return_value=True)
+        solver._process_tab_with_accumulation = Mock(return_value=True)
+
+        clicks = []
+
+        def fake_click(_self, _tab, _name, _url):
+            clicks.append(1)
+            solver.driver.current_url = self.UAI_SSO_URL if len(clicks) == 1 else self.OLD_PLAYER_URL
+            return 'clicked'
+
+        def fake_recover():
+            solver.driver.current_url = 'https://ucloud.unipus.cn/home'
+            return True
+
+        solver._recover_sso_login = Mock(side_effect=fake_recover)
+        tab = {'_element': object(), 'l1_title': 'Exercise', 'section': 'Overview', 'display': 'Exercise'}
+        with patch.object(AISolver, '_click_directory_task', side_effect=fake_click):
+            status = AISolver._process_selected_tab(solver, tab, 0, 1, 'Ch', self.COURSE_URL)
+
+        self.assertEqual(status, 'done')
+        self.assertEqual(len(clicks), 2)
+        solver.driver.get.assert_called_with(self.COURSE_URL)
+
+    def test_process_selected_tabs_stops_batch_on_auth_failed_without_skipping_rest(self):
+        solver = MagicMock(spec=AISolver)
+        solver.driver = MagicMock()
+        solver.driver.current_url = self.COURSE_URL
+        solver.stop_requested = threading.Event()
+        solver.stop_requested.wait = Mock(return_value=False)
+        solver._should_stop.return_value = False
+        solver._ensure_active_window.return_value = True
+        solver.processed_hashes = set()
+        solver.ai_client = MagicMock()
+        solver._process_selected_tab.side_effect = ['auth_failed', 'done']
+        tabs = [
+            {'id': 't1', 'l1_title': 'Task 1', 'display': 'Task 1'},
+            {'id': 't2', 'l1_title': 'Task 2', 'display': 'Task 2'},
+        ]
+        skipped = []
+        done = []
+        result = AISolver.process_selected_tabs(
+            solver, tabs,
+            on_task_done=lambda t: done.append(t['id']),
+            on_task_skipped=lambda t: skipped.append(t['id']),
+        )
+        self.assertTrue(result)
+        self.assertEqual(solver._process_selected_tab.call_count, 1)
+        self.assertEqual(skipped, [])
+        self.assertEqual(done, [])
+
+    def test_current_tab_content_never_marks_sso_page_as_skipped_no_answer(self):
+        solver = object.__new__(AISolver)
+        solver.driver = MagicMock()
+        solver.driver.current_url = self.OLD_PLAYER_URL
+        solver.stop_requested = threading.Event()
+        solver.stop_requested.wait = Mock(return_value=False)
+        solver.processed_hashes = set()
+        solver.content_handlers = []
+        solver._generate_content_hash_from_direction = Mock(return_value='dir')
+        solver._is_publish_page = Mock(return_value=False)
+        solver._answer_api_reset_tab = Mock()
+        solver._prepare_selected_low_score_redo = Mock(return_value=True)
+        solver._is_skipped_record_only_page = Mock(return_value=True)
+        solver._extract_passage = Mock(return_value='')
+        solver._harvest_vocabulary = Mock()
+        solver._generate_questions_signature = Mock(return_value='sig')
+        solver._page_needs_answer = Mock(return_value=False)
+        solver._recover_sso_login = Mock(return_value=False)
+        solver.parser = MagicMock()
+        solver.parser.incomplete = False
+        solver.parser.non_answer_containers = 2
+
+        def parse_after_kick():
+            solver.driver.current_url = SSO_URL
+            return ([], '')
+
+        solver.parser.parse_all.side_effect = parse_after_kick
+        ok = AISolver._process_current_tab_content(solver, 'ch', 'tab', 0, 0)
+        self.assertFalse(ok)
+        self.assertEqual(solver._last_tab_outcome, 'auth_failed')
+        self.assertEqual(solver._tab_failure_status(), 'auth_failed')
+
+    def test_popup_watcher_script_blocks_sso_and_logout_confirm_modals(self):
+        driver = MagicMock()
+        watcher = PopupWatcher(driver)
+        watcher._click_known_buttons()
+        script = driver.execute_script.call_args.args[0]
+        self.assertIn('sso.unipus.cn', script)
+        self.assertIn('uai.unipus.cn', script)
+        self.assertIn('退出|登出|注销|重新登录', script)
+        self.assertNotIn("'mouseover','mousedown','mouseup','click'", script)
+
+    def test_restart_browser_wires_on_login_refreshed(self):
+        bot = MagicMock()
+        bot.restart_browser.return_value = MagicMock()
+        bot._login.return_value = True
+        bot.config = SimpleNamespace(username='u', password='p')
+        controller = WorkbenchController(driver=MagicMock(), solver=MagicMock(), bot=bot, app_globals={})
+        controller.solver = SimpleNamespace(config=bot.config)
+        created = []
+
+        class FakeSolver:
+            def __init__(self, drv, cfg):
+                self.driver = drv
+                self.config = cfg
+                self.on_login_refreshed = None
+                created.append(self)
+
+            def request_stop(self):
+                pass
+
+        controller.solver = FakeSolver(MagicMock(), bot.config)
+        created.clear()
+        controller._restart_browser()
+        self.assertEqual(len(created), 1)
+        self.assertIs(created[0].on_login_refreshed, bot._save_login_cookies)
+        controller.close()
+
+    def test_homework_list_recovers_from_sso_redirect(self):
+        driver = MagicMock()
+        driver.current_url = self.UAI_SSO_URL
+        driver.execute_script.return_value = {'cards': 1, 'empty': False, 'total': 1, 'activeTab': '待作答'}
+
+        def recover():
+            driver.current_url = homework.HOMEWORK_LIST_URL
+            return True
+
+        recover_mock = Mock(side_effect=recover)
+        state = homework._wait_list_loaded(driver, threading.Event(), timeout=5, recover_login=recover_mock)
+        self.assertIsInstance(state, dict)
+        self.assertEqual(state['cards'], 1)
+        recover_mock.assert_called_once()
+        driver.get.assert_called_with(homework.HOMEWORK_LIST_URL)
 
 
 class PublishRouteTests(unittest.TestCase):
@@ -158,6 +428,42 @@ class SsoAutofillBrowserTests(unittest.TestCase):
     def test_reports_missing_form(self):
         self.driver.get('data:text/html;charset=utf-8,' + quote('<p>loading</p>'))
         self.assertEqual(self.driver.execute_script(AISolver._SSO_AUTOFILL_JS, 'u', 'p'), 'no_form')
+
+    def test_fills_uai_sso_form_with_custom_checkbox_and_agreement_modal(self):
+        html = '''<!doctype html><meta charset="utf-8">
+        <div id="rc-tabs-0-panel-1">
+          <form onsubmit="window.submitted=[username.value,password.value,window.agreed];return false">
+            <input id="username" type="text">
+            <input id="password" type="password">
+            <label class="usso-agreements-checkbox">
+              <input id="agreement" type="checkbox" style="display:none">
+              <span class="usso-checkbox" onclick="modal.style.display='block'"></span>
+              我已阅读并同意协议
+            </label>
+            <button id="submitBtn" type="submit" disabled>立即登录</button>
+          </form>
+        </div>
+        <div id="modal" class="usso-modal-agreement" style="display:none">
+          <button class="usso-btn-primary" onclick="window.agreed=true;agreement.checked=true;submitBtn.disabled=false;modal.style.display='none'">同意</button>
+        </div>'''
+        self.driver.get('data:text/html;charset=utf-8,' + quote(html))
+        result = self.driver.execute_script(AISolver._SSO_AUTOFILL_JS, 'alice', 'pw123')
+        self.assertEqual(result, 'submitted')
+        self.assertEqual(self.driver.execute_script('return window.submitted'), ['alice', 'pw123', True])
+
+    def test_popup_watcher_skips_logout_confirm_and_clicks_benign_notice(self):
+        html = '''<!doctype html><meta charset="utf-8">
+        <div class="ant-modal-confirm">
+          <div class="ant-modal-content">确定要退出登录吗？</div>
+          <div class="ant-modal-confirm-btns">
+            <button id="logoutOk" class="ant-btn-primary" onclick="window.logoutClicked=true">确定</button>
+          </div>
+        </div>
+        <div class="know-box"><button id="iknow" class="iKnow" onclick="window.iknowClicks=(window.iknowClicks||0)+1">我知道了</button></div>'''
+        self.driver.get('data:text/html;charset=utf-8,' + quote(html))
+        PopupWatcher(self.driver)._click_known_buttons()
+        self.assertIsNone(self.driver.execute_script('return window.logoutClicked || null'))
+        self.assertEqual(self.driver.execute_script('return window.iknowClicks'), 1)
 
 
 if __name__ == '__main__':
