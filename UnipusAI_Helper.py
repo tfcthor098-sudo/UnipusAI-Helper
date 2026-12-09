@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from unipus_helper.paths import PROJECT_ROOT, app_data_dir
 from unipus_helper.question_progress import QuestionProgress
+from unipus_helper import window_guard
 
 BASE_DIR = str(PROJECT_ROOT)
 
@@ -10978,7 +10979,7 @@ class AISolver:
             return False
         for handle in reversed(handles):
             try:
-                self.driver.switch_to.window(handle)
+                window_guard.switch_to_window(self.driver, handle)
                 _ = self.driver.current_url
                 UCampusBot._apply_background_keepalive(self.driver)
                 print("  检测到当前标签页已关闭，已自动切换到存活标签页继续")
@@ -12100,7 +12101,7 @@ class AISolver:
             original = None
 
         try:
-            self.driver.switch_to.new_window('tab')
+            window_guard.new_tab(self.driver)
 
             def open_unit():
                 self.driver.get(directory_url)
@@ -12212,7 +12213,7 @@ class AISolver:
             try:
                 if original:
                     self.driver.close()
-                    self.driver.switch_to.window(original)
+                    window_guard.switch_to_window(self.driver, original)
             except Exception:
                 pass
 
@@ -14153,7 +14154,7 @@ class AISolver:
         if autofill == 'submitted':
             print("    已用配置的账号自动提交登录；如出现验证码或协议确认，请在浏览器中手动完成")
         else:
-            print("    无法自动登录，请在弹出的浏览器中手动登录 U校园，登录后会自动继续")
+            print("    无法自动登录，请在任务栏点开课程浏览器，手动登录 U校园，登录后会自动继续")
         logger.info("SSO 重新登录自动填写结果: %s", autofill)
         deadline = time.monotonic() + self.SSO_RELOGIN_TIMEOUT
         while time.monotonic() < deadline:
@@ -16116,6 +16117,71 @@ class UCampusBot:
             logger.warning("浏览器配置目录不可用，改用临时目录")
         return path
 
+    _BROWSER_PROCESS_NAMES = ('chrome.exe', 'msedge.exe')
+    _DRIVER_PROCESS_NAMES = ('chromedriver.exe', 'msedgedriver.exe')
+
+    def _release_stale_profile(self, profile_dir: Optional[str]) -> None:
+        """结束仍占用本程序浏览器配置目录的残留浏览器。
+
+        课程浏览器平时最小化在后台（调试脚本还会用无头模式），程序崩溃或被强制结束后残留的浏览器不容易被发现，
+        会一直锁住配置目录；无头模式下 Chrome 不报「目录被占用」，只报启动崩溃，后面的重试判断不出来。
+        配置目录只归本程序使用，占用者只能是本程序之前留下的浏览器。
+        """
+        if sys.platform != 'win32' or not profile_dir:
+            return
+        lock = os.path.join(profile_dir, 'lockfile')
+        if not os.path.exists(lock):
+            return
+        try:
+            os.remove(lock)
+            return  # 上次异常退出留下的锁文件，没有进程占用
+        except OSError:
+            pass
+        script = (
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+            "Get-CimInstance Win32_Process | ForEach-Object { [Console]::Out.WriteLine("
+            "\"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name)`t$($_.CommandLine)\") }"
+        )
+        try:
+            result = subprocess.run(
+                ['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
+                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            listing = result.stdout or ''
+        except Exception as exc:
+            logger.debug(f"枚举残留浏览器进程失败: {str(exc)[:120]}")
+            return
+        processes = {}
+        for line in listing.splitlines():
+            parts = line.split('\t', 3)
+            if len(parts) == 4 and parts[0].isdigit():
+                processes[parts[0]] = (parts[1], parts[2].lower(), parts[3])
+        marker = re.compile(r'--user-data-dir="?' + re.escape(os.path.normpath(profile_dir)) + r'"?(?:\s|$)',
+                            re.IGNORECASE)
+        targets = []
+        for pid, (parent, name, command) in processes.items():
+            if name in self._BROWSER_PROCESS_NAMES and '--type=' not in command and marker.search(command):
+                targets.append(pid)
+                parent_info = processes.get(parent)
+                if parent_info and parent_info[1] in self._DRIVER_PROCESS_NAMES:
+                    targets.append(parent)
+        if not targets:
+            return
+        print(" 发现上次残留的后台浏览器仍占用配置目录，正在结束...")
+        logger.info(f"结束占用配置目录的残留浏览器进程: {targets}")
+        for pid in targets:
+            try:
+                subprocess.run(['taskkill', '/PID', pid, '/T', '/F'], capture_output=True, timeout=10,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            except Exception as exc:
+                logger.debug(f"结束进程 {pid} 失败: {str(exc)[:100]}")
+        deadline = time.monotonic() + 5
+        while os.path.exists(lock) and time.monotonic() < deadline:
+            try:
+                os.remove(lock)
+            except OSError:
+                time.sleep(0.2)
+
     @staticmethod
     def _is_profile_in_use_error(exc: BaseException) -> bool:
         message = str(exc).lower()
@@ -16134,10 +16200,14 @@ class UCampusBot:
         options.add_argument('--no-first-run')
         options.add_argument('--no-default-browser-check')
         options.add_argument('--hide-crash-restore-bubble')
-        if os.environ.get('UNIPUS_HEADLESS', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+        headless = os.environ.get('UNIPUS_HEADLESS', '').strip().lower() in ('1', 'true', 'yes', 'on')
+        if headless:
             options.add_argument('--headless=new')
             options.add_argument('--disable-gpu')
             options.add_argument('--no-sandbox')
+        elif window_guard.supported():
+            # 启动在屏幕外，随后最小化到任务栏：浏览器静默启动，需要时从任务栏点开。
+            options.add_argument(window_guard.LAUNCH_POSITION_ARG)
         options.add_experimental_option("excludeSwitches", ["enable-automation"])
         prefs = {'credentials_enable_service': False, 'profile.password_manager_enabled': False}
         if getattr(self.browser, 'key', '') == 'edge':
@@ -16209,6 +16279,8 @@ class UCampusBot:
         except Exception as exc:
             logger.warning(f"录音注入脚本安装失败: {str(exc)[:100]}")
         self._apply_background_keepalive(driver)
+        if not headless:
+            window_guard.minimize_on_launch(driver)
         return driver
 
     @staticmethod
@@ -16233,6 +16305,10 @@ class UCampusBot:
             os.environ.setdefault('SE_CACHE_PATH', selenium_cache)
 
         profile_dir = self._persistent_profile_dir()
+        try:
+            self._release_stale_profile(profile_dir)
+        except Exception as exc:
+            logger.debug(f"清理残留浏览器失败: {str(exc)[:120]}")
 
         # Selenium Manager 联网核对驱动版本在国内网络下可能要二十多秒；先只用本地缓存的 driver，
         # 缓存缺失或浏览器升级导致版本不匹配时再走下面的联网解析。
@@ -16429,7 +16505,7 @@ class UCampusBot:
                     )))
                 login_btn.click()
 
-                gui_log_queue.put(" 如果遇到验证码，请在弹出的浏览器中手动进行人机验证。")
+                gui_log_queue.put(" 如果遇到验证码，请在任务栏点开课程浏览器，手动完成人机验证。")
                 gui_log_queue.put("【等待】正在智能轮询登录状态...")
                 WebDriverWait(self.driver, 120).until(
                     lambda driver: driver.current_url.startswith("https://ucloud.unipus.cn/"))

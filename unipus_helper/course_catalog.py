@@ -7,6 +7,7 @@ from selenium.common.exceptions import StaleElementReferenceException, TimeoutEx
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
+from . import window_guard
 from .task_grading import (READ_GRADING_JS, SCORE_REASONS, assign_task_records, build_record_index,
                            build_unit_names, grading_text, keeps_confirmed_score, refresh_score_display,
                            score_text, task_score_reasons)
@@ -597,7 +598,7 @@ class CourseCatalogMixin:
         try:
             if self._directory_resource(self.driver.current_url) != resource:
                 original = self.driver.current_window_handle
-                self.driver.switch_to.new_window('tab')
+                window_guard.new_tab(self.driver)
                 temporary = self.driver.current_window_handle
                 if temporary == original:
                     return {}, {}, dict.fromkeys(unit_ids, 'RECORD_PAGE')
@@ -616,7 +617,7 @@ class CourseCatalogMixin:
                     if self.driver.current_window_handle == temporary:
                         self.driver.close()
                 finally:
-                    self.driver.switch_to.window(original)
+                    window_guard.switch_to_window(self.driver, original)
 
     def _course_task_record_updates(self, tasks):
         courses = {}

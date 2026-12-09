@@ -12,6 +12,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlsplit
 
+from . import window_guard
 from .question_progress import QuestionProgress
 
 HOMEWORK_LIST_URL = 'https://ucloud.unipus.cn/app/homework/my-homework'
@@ -628,23 +629,25 @@ def open_homework(driver, task, stop_event=None, log=print):
         log(f'    「我的作业 → 待作答」中没有找到「{title}」，可能已提交或已截止')
         return False, None
     before = set(driver.window_handles)
-    try:
-        from selenium.webdriver.common.action_chains import ActionChains
-        ActionChains(driver).move_to_element(button).click().perform()
-    except Exception:
-        driver.execute_script('arguments[0].click()', button)
     handle = None
-    for _ in range(20):
-        if _sleep(stop_event, 0.5):
-            return False, None
-        new = [h for h in driver.window_handles if h not in before]
-        if new:
-            handle = new[-1]
-            driver.switch_to.window(handle)
-            break
-        if is_homework_answer_url(driver.current_url):
-            handle = driver.current_window_handle
-            break
+    # 作答按钮会新开标签页（window.open 会把最小化的浏览器还原到前台），整段放在后台保护里。
+    with window_guard.keep_in_background(driver):
+        try:
+            from selenium.webdriver.common.action_chains import ActionChains
+            ActionChains(driver).move_to_element(button).click().perform()
+        except Exception:
+            driver.execute_script('arguments[0].click()', button)
+        for _ in range(20):
+            if _sleep(stop_event, 0.5):
+                return False, None
+            new = [h for h in driver.window_handles if h not in before]
+            if new:
+                handle = new[-1]
+                driver.switch_to.window(handle)
+                break
+            if is_homework_answer_url(driver.current_url):
+                handle = driver.current_window_handle
+                break
     if handle is None:
         log('    点击作答按钮后没有打开作答页')
         return False, None
@@ -788,9 +791,9 @@ def answer_homework(solver, task, log=print):
     finally:
         try:
             if handle and origin and handle != origin and handle in driver.window_handles:
-                driver.switch_to.window(handle)
+                window_guard.switch_to_window(driver, handle)
                 driver.close()
             if origin and origin in driver.window_handles:
-                driver.switch_to.window(origin)
+                window_guard.switch_to_window(driver, origin)
         except Exception:
             pass

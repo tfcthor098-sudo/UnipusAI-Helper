@@ -148,6 +148,66 @@ class PersistentProfileTests(unittest.TestCase):
             self.assertTrue(os.path.isdir(profile))
 
 
+@unittest.skipUnless(os.name == 'nt', 'Windows only')
+class StaleProfileCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.profile = self.enterContext(tempfile.TemporaryDirectory())
+        self.lock = os.path.join(self.profile, 'lockfile')
+        with open(self.lock, 'w'):
+            pass
+        self.bot = _make_bot()
+
+    def test_no_lockfile_does_nothing(self):
+        os.remove(self.lock)
+        with patch.object(app.subprocess, 'run') as run:
+            self.bot._release_stale_profile(self.profile)
+        run.assert_not_called()
+
+    def test_unlocked_stale_lockfile_is_removed_without_scanning(self):
+        with patch.object(app.subprocess, 'run') as run:
+            self.bot._release_stale_profile(self.profile)
+        run.assert_not_called()
+        self.assertFalse(os.path.exists(self.lock))
+
+    def test_locked_profile_kills_only_its_browser_and_driver(self):
+        other = self.profile + 'x'
+        listing = "\n".join([
+            f'10\t1\tchromedriver.exe\tchromedriver.exe --port=1',
+            f'11\t10\tchrome.exe\t"chrome.exe" --headless=new --user-data-dir="{self.profile}" about:blank',
+            f'12\t11\tchrome.exe\t"chrome.exe" --type=renderer --user-data-dir="{self.profile}"',
+            f'20\t1\tchrome.exe\t"chrome.exe" --user-data-dir="{other}"',
+            f'30\t1\tchrome.exe\t"chrome.exe" --source-shortcut-location=taskbar',
+        ])
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            if args[0] == 'powershell':
+                return SimpleNamespace(stdout=listing)
+            return SimpleNamespace(stdout='')
+
+        real_remove = os.remove
+        state = {'locked': True}
+
+        def fake_remove(path):
+            if path == self.lock and state['locked']:
+                raise PermissionError(path)
+            real_remove(path)
+
+        def fake_run_and_unlock(args, **kwargs):
+            if args[0] == 'taskkill':
+                state['locked'] = False
+            return fake_run(args, **kwargs)
+
+        with patch.object(app.subprocess, 'run', side_effect=fake_run_and_unlock), \
+                patch.object(app.os, 'remove', side_effect=fake_remove):
+            self.bot._release_stale_profile(self.profile)
+        killed = [args[2] for args in calls if args[0] == 'taskkill']
+        self.assertEqual(sorted(killed), ['10', '11'])
+        self.assertFalse(os.path.exists(self.lock))
+
+
 class LoginEntryTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch('UnipusAI_Helper.time.sleep'))
