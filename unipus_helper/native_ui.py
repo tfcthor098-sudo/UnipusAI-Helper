@@ -16,8 +16,8 @@ from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from shiboken6 import delete as delete_qt_object
 
-from .log_sections import (SECTION_IDS, format_section_copy, section_entries, section_summaries,
-                           section_title)
+from .log_sections import (SECTION_IDS, format_section_copy, format_selected_entries, section_entries,
+                           section_summaries, section_title)
 from .paths import PROJECT_ROOT, QML_DIR
 from .record_skip import normalize_skip_record_mode
 from .system_tray import SystemTray
@@ -275,6 +275,116 @@ class TaskListModel(QAbstractListModel):
                 self.dataChanged.emit(self.index(i), self.index(i), roles)
 
 
+class LogListModel(QAbstractListModel):
+    """当前日志分区的增量模型。
+
+    250ms 轮询追加日志时只做 beginInsertRows / beginRemoveRows / dataChanged，
+    不销毁已有 delegate，正在进行的鼠标框选手势也不会被打断。
+    行身份以日志全局递增 id（logId）为准。
+    """
+    fields = ("logId", "time", "level", "message", "source", "incidentId", "section")
+    roles = {Qt.UserRole + i + 1: name.encode() for i, name in enumerate(fields)}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rows = []
+        self._positions = {}
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def roleNames(self):
+        return self.roles
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or index.row() >= len(self.rows):
+            return None
+        name = self.roles.get(role)
+        return self.rows[index.row()].get(name.decode()) if name else None
+
+    @staticmethod
+    def _row(entry):
+        return {"logId": int(entry.get("id", 0)), "time": entry.get("time", ""),
+                "level": entry.get("level", "info"), "message": str(entry.get("message", "")),
+                "source": entry.get("source", "") or "", "incidentId": int(entry.get("incidentId") or 0),
+                "section": entry.get("section", "") or ""}
+
+    def _reindex(self):
+        self._positions = {row["logId"]: i for i, row in enumerate(self.rows)}
+
+    def update(self, entries):
+        new_rows = [self._row(entry) for entry in entries]
+        new_ids = [row["logId"] for row in new_rows]
+        new_set = set(new_ids)
+        # 1) 删除已不在本区的行（上限裁剪、切换分区），按连续区间从后往前删
+        removed = [i for i, row in enumerate(self.rows) if row["logId"] not in new_set]
+        ranges = []
+        for i in removed:
+            if ranges and ranges[-1][1] == i - 1:
+                ranges[-1][1] = i
+            else:
+                ranges.append([i, i])
+        for start, end in reversed(ranges):
+            self.beginRemoveRows(QModelIndex(), start, end)
+            del self.rows[start:end + 1]
+            self.endRemoveRows()
+        # 2) 剩余旧行必须是新列表的前缀，否则（顺序异常）整体重置
+        kept = [row["logId"] for row in self.rows]
+        if kept != new_ids[:len(kept)]:
+            self.beginResetModel()
+            self.rows = new_rows
+            self.endResetModel()
+            self._reindex()
+            return
+        # 3) 内容变化（如诊断报告提示行补全摘要）只发 dataChanged
+        for i, row in enumerate(new_rows[:len(kept)]):
+            previous = self.rows[i]
+            roles = [role for role, name in self.roles.items()
+                     if previous.get(name.decode()) != row.get(name.decode())]
+            if roles:
+                self.rows[i] = row
+                self.dataChanged.emit(self.index(i), self.index(i), roles)
+        # 4) 新日志追加到尾部
+        if len(new_rows) > len(kept):
+            self.beginInsertRows(QModelIndex(), len(kept), len(new_rows) - 1)
+            self.rows.extend(new_rows[len(kept):])
+            self.endInsertRows()
+        self._reindex()
+
+    @Slot(int, result=int)
+    def idAt(self, row):
+        return self.rows[row]["logId"] if 0 <= row < len(self.rows) else -1
+
+    @Slot(int, result=int)
+    def indexOfId(self, log_id):
+        return self._positions.get(int(log_id), -1)
+
+    @Slot(int, int, result="QVariantList")
+    def idsBetween(self, first, last):
+        if not self.rows:
+            return []
+        first, last = sorted((first, last))
+        first = max(0, first)
+        last = min(len(self.rows) - 1, last)
+        return [row["logId"] for row in self.rows[first:last + 1]]
+
+    @Slot(result="QVariantList")
+    def allIds(self):
+        return [row["logId"] for row in self.rows]
+
+    @Slot("QVariantList", result="QVariantList")
+    def existingIds(self, ids):
+        result = []
+        for value in ids or ():
+            try:
+                log_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if log_id in self._positions:
+                result.append(log_id)
+        return result
+
+
 def task_section_label(section, title):
     parts = []
     for part in section.split("/"):
@@ -327,6 +437,7 @@ class NativeBridge(QObject):
         self._notice = ""
         self._accounts = []
         self.task_model = TaskListModel(self)
+        self.log_model = LogListModel(self)
         self.refresh()
         self.timer = QTimer(self)
         self.timer.setInterval(250)
@@ -364,6 +475,10 @@ class NativeBridge(QObject):
     @Property("QVariantList", notify=accountsChanged)
     def accounts(self):
         return self._accounts
+
+    @Property(QObject, constant=True)
+    def logModel(self):
+        return self.log_model
 
     def _result(self, result):
         if not result.get("ok"):
@@ -494,6 +609,18 @@ class NativeBridge(QObject):
             self._notice = f"已复制异常诊断报告 #{incident['number']}，可直接粘贴给 AI 分析"
         self.noticeChanged.emit()
 
+    @Slot("QVariantList", result=int)
+    def copySelectedLogs(self, log_ids):
+        raw = self._raw_state or {}
+        text, count = format_selected_entries(self._log_section, raw.get("logs", []), log_ids)
+        if count:
+            QGuiApplication.clipboard().setText(text)
+            self._notice = f"已复制选中的 {count} 条日志"
+        else:
+            self._notice = "所选日志已过期或不在当前分区，请重新选择"
+        self.noticeChanged.emit()
+        return count
+
     def _section_view(self, state):
         logs = state.get("logs", [])
         rows = [dict(row, source=section_title(row.get("section"))
@@ -513,6 +640,7 @@ class NativeBridge(QObject):
             return
         self._raw_state = state
         state = self._section_view(state)
+        self.log_model.update(state["logs"])
         tasks = state["tasks"]
         units = []
         for unit in dict.fromkeys(t["unit"] for t in tasks):
@@ -605,6 +733,7 @@ class NativeModernGUI(WorkbenchController):
         engine.rootContext().setContextProperty("configEditor", config_editor)
         engine.rootContext().setContextProperty("workbench", bridge)
         engine.rootContext().setContextProperty("taskModel", bridge.task_model)
+        engine.rootContext().setContextProperty("logModel", bridge.log_model)
         pulse = QTimer()
         pulse.timeout.connect(lambda: None)
         pulse.start(100)

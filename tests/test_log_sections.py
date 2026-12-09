@@ -10,8 +10,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtGui import QGuiApplication
 
-from unipus_helper.log_sections import classify_section, format_section_copy, section_entries
-from unipus_helper.native_ui import NativeBridge
+from unipus_helper.log_sections import (classify_section, format_section_copy, format_selected_entries,
+                                        section_entries)
+from unipus_helper.native_ui import LogListModel, NativeBridge
 from unipus_helper.workbench_controller import MAX_LOGS_PER_SECTION, WorkbenchController
 
 
@@ -154,6 +155,109 @@ class SectionCopyTests(unittest.TestCase):
         self.assertNotIn("异常诊断报告", task_text)
 
 
+class SelectedCopyTests(unittest.TestCase):
+    ENTRIES = [
+        {"id": 1, "time": "10:00:00", "level": "info", "section": "task", "issue": False, "message": "第一条"},
+        {"id": 2, "time": "10:00:01", "level": "error", "section": "task", "issue": True, "message": "坏了"},
+        {"id": 3, "time": "10:00:01", "level": "error", "section": "issue", "issue": True,
+         "incidentId": 1, "message": "已生成异常诊断报告 #1（任务处理与 AI 调用）：坏了"},
+        {"id": 4, "time": "10:00:05", "level": "success", "section": "task", "issue": False, "message": "第四条"},
+    ]
+
+    def test_selected_entries_keep_time_order_and_ignore_other_sections(self):
+        text, count = format_selected_entries("task", self.ENTRIES, [4, "1", 3, 99])
+        self.assertEqual(count, 2)
+        self.assertEqual(text, "10:00:00 [信息] 第一条\n10:00:05 [成功] 第四条\n")
+
+    def test_issue_section_adds_source_except_report_summary_line(self):
+        text, count = format_selected_entries("issue", self.ENTRIES, [3, 2])
+        self.assertEqual(count, 2)
+        self.assertEqual(text.splitlines(), [
+            "10:00:01 [错误] [任务处理与 AI 调用] 坏了",
+            "10:00:01 [错误] 已生成异常诊断报告 #1（任务处理与 AI 调用）：坏了",
+        ])
+
+    def test_nothing_selected_returns_empty_text(self):
+        self.assertEqual(format_selected_entries("task", self.ENTRIES, []), ("", 0))
+
+
+class LogListModelTests(unittest.TestCase):
+    @staticmethod
+    def rows(ids, extra=None):
+        extra = extra or {}
+        return [dict({"id": i, "time": "10:00:00", "level": "info", "message": f"日志 {i}"}, **extra.get(i, {}))
+                for i in ids]
+
+    def setUp(self):
+        self.model = LogListModel()
+        self.events = []
+        self.model.rowsInserted.connect(lambda _p, a, b: self.events.append(("insert", a, b)))
+        self.model.rowsRemoved.connect(lambda _p, a, b: self.events.append(("remove", a, b)))
+        self.model.dataChanged.connect(lambda a, b, _r: self.events.append(("change", a.row(), b.row())))
+        self.model.modelReset.connect(lambda: self.events.append(("reset",)))
+
+    def ids(self):
+        return self.model.allIds()
+
+    def test_append_and_head_trim_are_incremental(self):
+        self.model.update(self.rows(range(1, 6)))
+        self.assertEqual(self.events, [("insert", 0, 4)])
+        self.events.clear()
+        self.model.update(self.rows(range(1, 9)))
+        self.assertEqual(self.events, [("insert", 5, 7)])
+        self.events.clear()
+        # 超过上限时头部旧日志被裁剪、尾部追加
+        self.model.update(self.rows(range(3, 11)))
+        self.assertEqual(self.events, [("remove", 0, 1), ("insert", 6, 7)])
+        self.assertEqual(self.ids(), list(range(3, 11)))
+        self.assertEqual(self.model.indexOfId(3), 0)
+        self.assertEqual(self.model.indexOfId(1), -1)
+        self.assertEqual(self.model.idsBetween(5, 2), [5, 6, 7, 8])
+        self.assertEqual(self.model.existingIds([1, 4, 10, "x"]), [4, 10])
+        self.assertNotIn(("reset",), self.events)
+
+    def test_middle_removal_and_content_update(self):
+        self.model.update(self.rows([1, 2, 3, 4, 5]))
+        self.events.clear()
+        self.model.update(self.rows([1, 3, 5, 6], {5: {"message": "已补全摘要"}}))
+        self.assertEqual(self.events, [("remove", 3, 3), ("remove", 1, 1), ("change", 2, 2), ("insert", 3, 3)])
+        self.assertEqual(self.ids(), [1, 3, 5, 6])
+        index = self.model.index(2)
+        message_role = next(role for role, name in self.model.roleNames().items() if name == b"message")
+        self.assertEqual(self.model.data(index, message_role), "已补全摘要")
+
+    def test_section_switch_replaces_rows_and_out_of_order_resets(self):
+        self.model.update(self.rows([1, 2]))
+        self.model.update(self.rows([7, 9]))
+        self.assertEqual(self.ids(), [7, 9])
+        self.events.clear()
+        self.model.update(self.rows([9, 7]))
+        self.assertEqual(self.events, [("reset",)])
+        self.model.update([])
+        self.assertEqual(self.model.rowCount(), 0)
+
+    def test_500_entry_trim_keeps_model_in_sync_with_controller(self):
+        controller = make_controller()
+        self.addCleanup(controller._closed.set)
+        bridge = NativeBridge(controller)
+        bridge.timer.stop()
+        bridge.chooseLogSection("task")
+        for index in range(MAX_LOGS_PER_SECTION):
+            controller._add_log(f"任务日志 {index}", section="task")
+        bridge.refresh()
+        first_ids = bridge.log_model.allIds()
+        self.assertEqual(len(first_ids), MAX_LOGS_PER_SECTION)
+        events = []
+        bridge.log_model.modelReset.connect(lambda: events.append("reset"))
+        for index in range(7):
+            controller._add_log(f"新日志 {index}", section="task")
+        bridge.refresh()
+        expected = [row["id"] for row in section_entries(controller.snapshot()["logs"], "task")]
+        self.assertEqual(bridge.log_model.allIds(), expected)
+        self.assertEqual(bridge.log_model.allIds()[:-7], first_ids[7:])
+        self.assertEqual(events, [])
+
+
 class BridgeSectionTests(unittest.TestCase):
     def test_bridge_filters_by_section_and_copies_section_and_incident(self):
         app = QGuiApplication.instance() or QGuiApplication([])
@@ -186,6 +290,32 @@ class BridgeSectionTests(unittest.TestCase):
         bridge.copyIncident(incident_id)
         self.assertIn("异常诊断报告 #1", app.clipboard().text())
         self.assertIn("诊断报告", bridge.notice)
+
+    def test_bridge_copies_selected_logs_and_updates_notice(self):
+        app = QGuiApplication.instance() or QGuiApplication([])
+        controller = make_controller()
+        self.addCleanup(controller._closed.set)
+        controller._operation = "run"
+        for message in ("第一步", "第二步", "第三步"):
+            controller._add_log(message)
+        controller._operation = None
+        bridge = NativeBridge(controller)
+        bridge.timer.stop()
+        bridge.chooseLogSection("task")
+        ids = bridge.log_model.allIds()
+        self.assertEqual(len(ids), 3)
+
+        self.assertEqual(bridge.copySelectedLogs([ids[2], ids[0]]), 2)
+        lines = app.clipboard().text().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].endswith("[信息] 第一步"))
+        self.assertTrue(lines[1].endswith("[信息] 第三步"))
+        self.assertEqual(bridge.notice, "已复制选中的 2 条日志")
+
+        app.clipboard().setText("原内容")
+        self.assertEqual(bridge.copySelectedLogs([987654]), 0)
+        self.assertEqual(app.clipboard().text(), "原内容")
+        self.assertIn("重新选择", bridge.notice)
 
 
 if __name__ == "__main__":

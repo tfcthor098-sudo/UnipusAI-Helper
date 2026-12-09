@@ -27,6 +27,11 @@ ApplicationWindow {
     readonly property var appState: workbench.state
     readonly property var summary: workbench.summary
     readonly property bool busy: !!appState.busy
+    // 日志选区操作按钮：顶部操作栏放得下时放在「复制本区日志」旁，否则浮在日志列表左下角。
+    // 按窗口宽度估算可用空间（不读工具栏自身宽度），避免显示按钮撑宽布局后形成循环。
+    readonly property real toolbarAvailableWidth: width - (width < 1100 ? 224 : 244) - 2 * pageMargin
+    readonly property bool logSelectionInToolbar: toolbarAvailableWidth >= logSectionsRow.implicitWidth + copyLogsButton.implicitWidth
+        + clearLogSelectionButton.implicitWidth + copySelectedLogsButton.implicitWidth + 12 * 4
     ConfigEditor { id: settingsWindow; visible: false }
 
     // 系统托盘：Python 端创建托盘后把 trayEnabled 置真，关闭窗口改为隐藏到托盘；
@@ -244,7 +249,7 @@ ApplicationWindow {
                     hint: "直接处理课程浏览器中已打开的题目"; enabled: window.appState.ready && !window.busy; onClicked: quickDialog.open()
                 }
                 RowLayout {
-                    objectName: "logSections"; visible: window.currentPage === 1; spacing: 4
+                    id: logSectionsRow; objectName: "logSections"; visible: window.currentPage === 1; spacing: 4
                     Repeater {
                         model: window.appState.logSections || []
                         Button {
@@ -269,7 +274,20 @@ ApplicationWindow {
                     implicitHeight: window.compactHeight ? 36 : 40
                     enabled: !window.busy; onClicked: workbench.restartBrowser()
                 }
-                ActionButton { objectName: "copyLogs"; visible: window.currentPage === 1; enabled: (window.appState.logs || []).length > 0; text: "复制本区日志"; iconName: "copy"; implicitHeight: 40; hint: "复制当前分区的日志，异常区会附带全部诊断报告，可直接粘贴给 AI"; onClicked: workbench.copyLogs() }
+                ActionButton {
+                    id: clearLogSelectionButton; objectName: "clearLogSelection"
+                    visible: window.currentPage === 1 && activity.selectedCount > 0 && window.logSelectionInToolbar
+                    text: "取消选择"; quiet: true; implicitHeight: 40; hint: "清空当前选中的日志行（Esc）"
+                    onClicked: { activity.clearSelection(); activity.forceActiveFocus() }
+                }
+                ActionButton {
+                    id: copySelectedLogsButton; objectName: "copySelectedLogs"
+                    visible: window.currentPage === 1 && activity.selectedCount > 0 && window.logSelectionInToolbar
+                    text: "复制所选（" + activity.selectedCount + " 条）"; iconName: "copy"; implicitHeight: 40
+                    hint: "复制选中的日志行（Ctrl+C）；在列表中拖动框选，Shift/Ctrl 单击可连选或增减"
+                    onClicked: { activity.copySelection(); activity.forceActiveFocus() }
+                }
+                ActionButton { id: copyLogsButton; objectName: "copyLogs"; visible: window.currentPage === 1; enabled: (window.appState.logs || []).length > 0; text: "复制本区日志"; iconName: "copy"; implicitHeight: 40; hint: "复制当前分区的日志，异常区会附带全部诊断报告，可直接粘贴给 AI"; onClicked: workbench.copyLogs() }
             }
             Rectangle {
                 visible: !!window.appState.error || workbench.notice !== ""
@@ -403,9 +421,25 @@ ApplicationWindow {
                 visible: window.currentPage === 1; Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0
                 color: Theme.surface; radius: 12; border.color: Theme.line
                 LogView {
-                    id: activity; objectName: "allActivity"; anchors.fill: parent; anchors.margins: 12; entries: window.appState.logs || []
+                    id: activity; objectName: "allActivity"; anchors.fill: parent; anchors.margins: 12
+                    logModel: workbench.logModel; sectionKey: workbench.activeLogSection
                     emptyText: workbench.activeLogSection === "issue" ? "暂无异常" : "本区暂无日志"
                     onCopyIncidentRequested: function(incidentId) { workbench.copyIncident(incidentId) }
+                    onCopySelectionRequested: function(logIds) { workbench.copySelectedLogs(logIds) }
+                }
+                Row {
+                    objectName: "logSelectionFloating"; visible: activity.selectedCount > 0 && !window.logSelectionInToolbar
+                    anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 24; spacing: 8
+                    ActionButton {
+                        objectName: "copySelectedLogsFloating"; primary: true; iconName: "copy"
+                        text: "复制所选（" + activity.selectedCount + " 条）"
+                        hint: "复制选中的日志行（Ctrl+C）；在列表中拖动框选，Shift/Ctrl 单击可连选或增减"
+                        onClicked: { activity.copySelection(); activity.forceActiveFocus() }
+                    }
+                    ActionButton {
+                        objectName: "clearLogSelectionFloating"; text: "取消选择"; hint: "清空当前选中的日志行（Esc）"
+                        onClicked: { activity.clearSelection(); activity.forceActiveFocus() }
+                    }
                 }
                 ActionButton {
                     objectName: "latestLogs"; visible: !activity.followTail && !activity.atYEnd && activity.count > 0

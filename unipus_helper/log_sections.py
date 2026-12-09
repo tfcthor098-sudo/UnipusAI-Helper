@@ -116,6 +116,24 @@ def format_section_copy(section_id, entries, incidents=(), *, version="", now=No
     return "\n".join(lines).rstrip() + "\n"
 
 
+def format_selected_entries(section_id, entries, selected_ids):
+    """把当前分区中被选中的日志按原始时间顺序拼成文本，返回 (文本, 实际条数)。
+
+    选区按日志全局唯一 id 记录；已被上限裁剪掉的 id 会被自然忽略。
+    异常区的非报告行附带来源阶段；诊断报告提示行只输出摘要，完整报告由行尾「复制报告」按钮复制。
+    """
+    wanted = set()
+    for value in selected_ids or ():
+        try:
+            wanted.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    rows = [row for row in section_entries(entries, section_id) if row.get("id") in wanted]
+    lines = [format_entry_line(row, with_source=section_id == "issue" and not row.get("incidentId"))
+             for row in rows]
+    return ("\n".join(lines) + "\n" if lines else ""), len(rows)
+
+
 def environment_lines(config=None, driver=None, globals_=None):
     globals_ = globals_ or {}
     lines = [
