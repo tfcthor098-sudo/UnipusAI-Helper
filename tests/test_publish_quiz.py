@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from unipus_helper.question_progress import QuestionProgress
 
-from selenium.common.exceptions import InvalidSessionIdException, StaleElementReferenceException
+from selenium.common.exceptions import InvalidSessionIdException, StaleElementReferenceException, TimeoutException
 
 from UnipusAI_Helper import (
     AISolver,
@@ -244,6 +244,69 @@ class BlankSlicingAndGroupPromptTests(QuietQuizTests):
             ],
         )
 
+    def test_publish_rebinds_replaced_fill_group_after_ai_without_requesting_again(self):
+        for group_type in ('fill_blanks_group', 'fill_blanks_choice_group'):
+            with self.subTest(group_type=group_type):
+                self._check_fill_group_replacement(group_type)
+
+    def test_publish_does_not_fill_if_reloaded_question_changed(self):
+        self._check_fill_group_replacement('fill_blanks_group', changed=True)
+
+    def test_publish_does_not_fill_after_switching_tasks(self):
+        self._check_fill_group_replacement('fill_blanks_group', switched=True)
+
+    def _check_fill_group_replacement(self, group_type, *, changed=False, switched=False):
+        solver = self._solver()
+        original_group, new_group = MagicMock(), MagicMock()
+        original = Question(1, 'We need (1).', QuestionType.FILL_IN, MagicMock(),
+                            inputs=[MagicMock()], blank_count=1)
+        fresh = Question(1, 'Choose (1).' if changed else original.text, QuestionType.FILL_IN,
+                         MagicMock(), inputs=[MagicMock()], blank_count=1)
+        solver._publish_group_in_scope = AISolver._publish_group_in_scope.__get__(solver)
+        solver._publish_scope_url = 'https://example.test/course-v3:unit/first'
+        solver.driver.current_url = solver._publish_scope_url
+        solver._publish_scope = MagicMock(title='Sample exercise')
+        replaced = False
+
+        def select(driver, states):
+            if replaced and any(state['element'] is original_group for state in states):
+                raise StaleElementReferenceException('old iframe element')
+            return states
+
+        def respond(*args, **kwargs):
+            nonlocal replaced
+            replaced = True
+            if switched:
+                solver.driver.current_url = 'https://example.test/course-v3:unit/second'
+            return '1. practice'
+
+        solver._publish_scope.select.side_effect = select
+        solver._ai_available = lambda: True
+        solver.ai_client.ask.side_effect = respond
+        solver.publish_parser.unsupported = []
+        solver.publish_parser.collect_groups.return_value = [{'element': new_group}]
+        solver.publish_parser.group_key.return_value = 'fill-group-1'
+        solver.publish_parser.group_submitted.return_value = False
+        solver.publish_parser.group_direction.return_value = ''
+        solver.publish_parser.parse_group.side_effect = [[original], [fresh]]
+        solver.publish_parser._question_nodes.return_value = [original.element]
+
+        with patch('UnipusAI_Helper.PublishFrameContext') as context, \
+                patch('UnipusAI_Helper.time.sleep'):
+            context.return_value.enter.return_value = True
+            context.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            result = solver._publish_answer_group(original_group, group_type, 'fill-group-1')
+
+        solver.ai_client.ask.assert_called_once()
+        if changed or switched:
+            self.assertFalse(result)
+            solver.publish_executor.execute.assert_not_called()
+            solver.publish_executor.submit.assert_not_called()
+        else:
+            self.assertEqual(result, 'submitted')
+            solver.publish_executor.execute.assert_called_once_with(fresh, '1.practice')
+            self.assertIs(solver.publish_executor.submit.call_args.args[0], new_group)
+
 
     def test_tenth_blank_failure_is_reported_as_partial_not_submitted(self):
         solver = self._solver()
@@ -391,7 +454,7 @@ class PublishQuizFlowTests(QuietQuizTests):
                 return [link]
             if value == '[class*="acknowledge_btn__"]':
                 return []
-            if value == "//span[normalize-space(.)='提交']":
+            if value == AISolver.QUIZ_SUBMIT_XPATH:
                 return [submit_btn]
             return []
 
@@ -417,10 +480,16 @@ class PublishQuizFlowTests(QuietQuizTests):
         self.assertEqual(solver._last_tab_outcome, 'skipped_no_ai')
         safe_click.assert_not_called()
 
-    def test_completed_unit_quiz_marks_unavailable_redo(self):
+    def test_completed_unit_quiz_distinguishes_unavailable_and_unconfirmed_redo(self):
+        for redo_result, expected_outcome in ((False, 'redo_unavailable'),
+                                              (None, 'redo_unconfirmed')):
+            with self.subTest(redo_result=redo_result):
+                self._assert_completed_unit_quiz_redo_state(redo_result, expected_outcome)
+
+    def _assert_completed_unit_quiz_redo_state(self, redo_result, expected_outcome):
         solver = self._build_solver()
         solver._redo_current_attempt = True
-        solver._prepare_completed_task_redo = MagicMock(return_value=False)
+        solver._prepare_completed_task_redo = MagicMock(return_value=redo_result)
         solver._quiz_result_score = None
         frame, _ = self._setup_quiz_entry_mocks(solver, ['最终得分：20 分'])
         find_elements = solver.driver.find_elements.side_effect
@@ -438,9 +507,13 @@ class PublishQuizFlowTests(QuietQuizTests):
 
         self.assertFalse(result)
         self.assertEqual(solver._quiz_result_score, 20.0)
-        self.assertEqual(solver._last_tab_outcome, 'redo_unavailable')
+        self.assertEqual(solver._last_tab_outcome, expected_outcome)
         solver._prepare_completed_task_redo.assert_called_once_with()
         solver.ai_client.ask.assert_not_called()
+
+    def test_quiz_result_requires_final_score_when_editable_questions_remain(self):
+        self.assertIsNone(AISolver._parse_quiz_result_score('再次作答'))
+        self.assertEqual(AISolver._parse_quiz_result_score('最终得分：20'), 20.0)
 
     def test_mixed_quiz_passages_scoping_and_submission(self):
         solver = self._build_solver()
@@ -694,7 +767,7 @@ class PublishQuizFlowTests(QuietQuizTests):
                 self.assertIn('测试未提交', coverage)
                 solver.publish_executor.execute.assert_called_once_with(question, 'A')
                 safe_click.assert_called_once()
-                self.assertNotIn("//span[normalize-space(.)='提交']",
+                self.assertNotIn(AISolver.QUIZ_SUBMIT_XPATH,
                                  [call.args[1] for call in solver.driver.find_elements.call_args_list])
                 self.assertIn('等待答题卡更新超时', output.getvalue())
                 self.assertIn(expected_detail, output.getvalue())
@@ -732,6 +805,99 @@ class PublishQuizFlowTests(QuietQuizTests):
                 solver._publish_wait_quiz_progress()
         solver.driver.find_element.assert_called_once()
         wait_progress.assert_not_called()
+
+    def _submit_solver(self, body_texts, dialog_steps, confirm_timeout=0.0, result_timeout=5.0):
+        solver = self._build_solver()
+        solver.QUIZ_CONFIRM_TIMEOUT = confirm_timeout
+        solver.QUIZ_RESULT_TIMEOUT = result_timeout
+        submit_btn = MagicMock()
+        solver.driver.find_elements.side_effect = lambda by, value: (
+            [submit_btn] if value == AISolver.QUIZ_SUBMIT_XPATH else []
+        )
+        texts = iter(body_texts)
+        solver.driver.find_element.side_effect = lambda by, value: SimpleNamespace(text=next(texts, ''))
+        steps = iter(dialog_steps)
+        solver.driver.execute_script.side_effect = lambda *args: next(steps, None)
+        return solver, submit_btn
+
+    def _run_submit(self, solver, frame):
+        output = io.StringIO()
+        with patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True) as safe_click, \
+                patch.object(solver.stop_requested, 'wait', return_value=False), \
+                contextlib.redirect_stdout(output):
+            result = solver._publish_submit_quiz(frame)
+        return result, output.getvalue(), safe_click
+
+    def test_submit_confirms_dialog_inside_quiz_frame(self):
+        solver, submit_btn = self._submit_solver(
+            ['作答中', '最终得分：88'],
+            [{'kind': 'confirm', 'text': '确定提交吗？', 'button': '确定'}],
+        )
+        frame = MagicMock()
+        result, output, safe_click = self._run_submit(solver, frame)
+
+        self.assertEqual(result, '最终得分：88')
+        safe_click.assert_called_once_with(solver.driver, submit_btn)
+        solver.driver.switch_to.parent_frame.assert_not_called()
+        self.assertIn('测试页点击确认「确定」', output)
+
+    def test_submit_confirms_dialog_in_parent_document(self):
+        solver, _ = self._submit_solver(
+            ['作答中', '最终得分：90'],
+            [None, {'kind': 'confirm', 'text': '确定提交吗？', 'button': '确定'}],
+        )
+        frame = MagicMock()
+        result, output, _ = self._run_submit(solver, frame)
+
+        self.assertEqual(result, '最终得分：90')
+        solver.driver.switch_to.parent_frame.assert_called_once_with()
+        solver.driver.switch_to.frame.assert_called_once_with(frame)
+        self.assertIn('外层页面点击确认', output)
+
+    def test_submit_without_confirm_dialog_reports_instead_of_raising(self):
+        solver, _ = self._submit_solver(['作答中'], [None, {'kind': 'modal', 'text': '答题卡'}])
+        result, output, _ = self._run_submit(solver, MagicMock())
+
+        self.assertEqual(result, '')
+        self.assertIn('未出现确认弹窗', output)
+        self.assertIn('答题卡', output)
+
+    def test_submit_stops_on_platform_validation_message(self):
+        solver, _ = self._submit_solver(
+            ['作答中'], [{'kind': 'validation', 'text': '还有 1 题未作答'}], confirm_timeout=5.0,
+        )
+        result, output, _ = self._run_submit(solver, MagicMock())
+
+        self.assertEqual(result, '')
+        self.assertIn('平台提示未答完', output)
+        solver.driver.switch_to.parent_frame.assert_not_called()
+
+    def test_submit_missing_button_does_not_click(self):
+        solver, _ = self._submit_solver(['作答中'], [])
+        solver.driver.find_elements.side_effect = lambda by, value: []
+        result, output, safe_click = self._run_submit(solver, MagicMock())
+
+        self.assertEqual(result, '')
+        safe_click.assert_not_called()
+        self.assertIn('未找到测试提交按钮', output)
+
+    def test_quiz_timeout_error_prints_exception_type_without_stacktrace(self):
+        solver = self._build_solver()
+        frame, _ = self._setup_quiz_entry_mocks(solver, ['未作答'])
+        solver.publish_parser.collect_groups.side_effect = TimeoutException(
+            '', stacktrace=['chromedriver!GetHandleVerifier'])
+        output = io.StringIO()
+        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True), \
+                patch('UnipusAI_Helper.WebDriverWait') as wait_cls, \
+                contextlib.redirect_stdout(output):
+            ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            wait_cls.return_value.until.side_effect = [True, frame, True]
+            result = solver._publish_process_quiz()
+
+        self.assertFalse(result)
+        self.assertIn('单元测试处理失败: TimeoutException', output.getvalue())
+        self.assertNotIn('Stacktrace', output.getvalue())
 
 
 if __name__ == '__main__':

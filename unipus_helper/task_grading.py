@@ -21,7 +21,7 @@ READ_GRADING_JS = """
     const timer = setTimeout(() => controller.abort(), 12000);
     const get = async path => {
         const response = await fetch(path, {
-            headers, credentials: 'same-origin', signal: controller.signal
+            headers, credentials: 'same-origin', cache: 'no-store', signal: controller.signal
         });
         if (response.status === 401 || response.status === 403) throw new Error('RECORD_AUTH');
         if (!response.ok) throw new Error('RECORD_HTTP');
@@ -275,6 +275,7 @@ def assign_task_records(tasks, index):
         record = index.get(key) if key[0] and counts[key] == 1 else None
         task['is_scored'] = record['scored'] if record else None
         task['score'] = record['score'] if record else None
+        task['record_score'] = task['score']
         task['progress'] = record['progress'] if record else None
         if task.get('status') == 'unknown' and isinstance(task['progress'], int):
             status_text = (task.get('status_text') or '').strip()
@@ -289,6 +290,34 @@ def assign_task_records(tasks, index):
                 task['status'] = 'doing'
                 if is_placeholder:
                     task['status_text'] = '进行中'
+
+
+# 平台学习记录在重做后可能不更新（仍返回首次成绩），答题页面/播放器上看到的分数才是当前成绩。
+CONFIRMED_SCORE_SOURCES = ('player', 'page')
+
+
+def confirm_task_score(task, score, source):
+    """记录页面/播放器确认的分数，并记下当时学习记录里的分数，用来判断学习记录之后是否更新过。"""
+    task['page_score_record'] = task.get('record_score')
+    task['score'] = score
+    task['score_source'] = source
+
+
+def refresh_score_display(task):
+    display = task.get('display')
+    if not isinstance(display, str):
+        return
+    display = re.sub(r' · 已有 [0-9.]+ 分$', '', display)
+    if type(task.get('score')) in (int, float):
+        display += f" · 已有 {score_text(task['score'])} 分"
+    task['display'] = display
+
+
+def keeps_confirmed_score(task, record_score):
+    """学习记录自页面确认后没有变化时，保留页面/播放器确认的分数，不被旧记录覆盖。"""
+    return (task.get('score_source') in CONFIRMED_SCORE_SOURCES
+            and type(task.get('score')) in (int, float)
+            and record_score == task.get('page_score_record'))
 
 
 def grading_text(scored):

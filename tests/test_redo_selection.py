@@ -23,6 +23,7 @@ class RedoSelectionTests(unittest.TestCase):
             {"id": "high", "status": "done", "score": 80},
             {"id": "pending", "status": "todo", "score": 10},
             {"id": "unavailable", "status": "done", "score": 20, "redo_unavailable": True},
+            {"id": "unconfirmed", "status": "done", "score": 20, "redo_unconfirmed": True},
             {"id": "ungraded", "status": "done", "score": 0, "is_scored": False},
         ]
         controller = controller_with_tasks(tasks)
@@ -30,15 +31,17 @@ class RedoSelectionTests(unittest.TestCase):
         result = controller.select_tasks("redo", [task["id"] for task in tasks])
 
         self.assertTrue(result["ok"])
-        self.assertEqual(controller._selected, {"low"})
+        self.assertEqual(controller._selected, {"low", "unconfirmed"})
         self.assertTrue(tasks[0]["redo_requested"])
         self.assertNotIn("redo_requested", tasks[3])
+        self.assertTrue(tasks[4]["redo_requested"])
 
     def test_done_tasks_cannot_be_selected_as_general_or_bulk_selection(self):
         tasks = [
             {"id": "low", "status": "done", "score": 20},
             {"id": "high", "status": "done", "score": 95},
             {"id": "unavailable", "status": "done", "score": 20, "redo_unavailable": True},
+            {"id": "unconfirmed", "status": "done", "score": 20, "redo_unconfirmed": True},
             {"id": "pending", "status": "todo"},
         ]
         controller = controller_with_tasks(tasks)
@@ -46,7 +49,7 @@ class RedoSelectionTests(unittest.TestCase):
         controller.set_selection(["high", "unavailable", "pending"], True)
         controller.select_tasks("all", [task["id"] for task in tasks])
 
-        self.assertEqual(controller._selected, {"low", "pending"})
+        self.assertEqual(controller._selected, {"low", "unconfirmed", "pending"})
         self.assertTrue(tasks[0]["redo_requested"])
         self.assertNotIn("redo_requested", tasks[2])
 

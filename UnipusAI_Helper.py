@@ -25,7 +25,7 @@ from logging.handlers import RotatingFileHandler
 from typing import List, Optional, Dict, Any, Tuple, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from unipus_helper.paths import PROJECT_ROOT
+from unipus_helper.paths import PROJECT_ROOT, app_data_dir
 from unipus_helper.question_progress import QuestionProgress
 
 BASE_DIR = str(PROJECT_ROOT)
@@ -89,6 +89,17 @@ def ensure_writable_temp_dir() -> str:
     return ''
 
 
+def _writable_data_dir(*candidates: str) -> Optional[str]:
+    """按顺序创建候选目录，返回第一个可用的；都不可用时返回 None。"""
+    for candidate in dict.fromkeys(c for c in candidates if c):
+        try:
+            os.makedirs(candidate, exist_ok=True)
+            return candidate
+        except OSError:
+            continue
+    return None
+
+
 _SELENIUM_ENV_LOCK = threading.Lock()
 
 
@@ -121,6 +132,7 @@ from unipus_helper.record_skip import (normalize_skip_record_mode,
                                        should_skip_publish_group_fast,
                                        should_skip_record_question)
 from unipus_helper.study_pacing import estimate_reading_seconds
+from unipus_helper.task_grading import confirm_task_score
 from unipus_helper.transcript_fill import build_evidence_prompt, requires_media, verify_evidence_response
 from openai import OpenAI
 from selenium.common.exceptions import (InvalidSessionIdException, JavascriptException, NoSuchDriverException,
@@ -5304,6 +5316,20 @@ class PromptBuilder:
         return lines
 
 
+REDO_LABELS = (
+    '重做', '重新做题', '重答', '重新作答', '再次作答', '重新答题', '再次答题',
+    '重新提交', '再次提交', '重新交卷', '再次交卷', '重新测试', '再次测试',
+    '再试一次', 'redo', 'retake', 'retake quiz', 'try again', 'retry',
+    'resubmit', 're-submit', 'submit again',
+)
+_COMPACT_REDO_LABELS = {''.join(label.split()).casefold() for label in REDO_LABELS}
+REDO_RESTRICTION_PHRASES = ('任务不支持重做', '不能重做', '不可重做', '无法重做')
+
+
+def _is_redo_label(text: str) -> bool:
+    return ''.join(text.split()).casefold() in _COMPACT_REDO_LABELS
+
+
 class AnswerExecutor:
 
     ANSWER_LABEL_PATTERN = r'(?:My voice文字作答|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)'
@@ -6899,6 +6925,8 @@ class AnswerExecutor:
         text = cls._button_text(element)
         if cls._is_navigation_button(element):
             return False
+        if _is_redo_label(element.text or element.get_attribute('aria-label') or element.get_attribute('value') or ''):
+            return False
         if any(k in text for k in ['已提交', '已完成', '提交成功', '保存成功', 'submitted']):
             return False
         if any(k in text for k in ['提交', '确认提交', '完成', 'submit', 'done', 'finish']):
@@ -7525,7 +7553,18 @@ class PublishPlayer:
                 text = element.get_attribute('textContent') or ''
             except Exception:
                 text = ''
+        if not text:
+            try:
+                text = element.get_attribute('aria-label') or element.get_attribute('value') or ''
+            except Exception:
+                text = ''
         return re.sub(r'\s+', '', text)
+
+    @classmethod
+    def button_is_submitted(cls, button) -> bool:
+        text = cls.button_text(button)
+        return (_is_redo_label(text) or text.casefold() in _COMPACT_REDO_LABELS
+                or any(keyword in text for keyword in cls.SUBMITTED_KEYWORDS))
 
 
 _PUBLISH_IFRAME_DEPTHS: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
@@ -7817,14 +7856,11 @@ class PublishQuestionParser:
                     return button
             except Exception:
                 continue
-        return buttons[0] if buttons else None
+        return None
 
     def group_submitted(self, group) -> bool:
         button = self.submit_button(group)
-        if button is None:
-            return False
-        text = PublishPlayer.button_text(button)
-        return any(keyword in text for keyword in PublishPlayer.SUBMITTED_KEYWORDS)
+        return button is not None and PublishPlayer.button_is_submitted(button)
 
     def group_key(self, group) -> str:
         group_id = group.get_attribute('id') or ''
@@ -9207,12 +9243,11 @@ class PublishAnswerExecutor(AnswerExecutor):
                     return button
             except Exception:
                 continue
-        return buttons[0] if buttons else None
+        return None
 
     @staticmethod
     def button_is_submitted(button) -> bool:
-        text = PublishPlayer.button_text(button)
-        return any(keyword in text for keyword in PublishPlayer.SUBMITTED_KEYWORDS)
+        return PublishPlayer.button_is_submitted(button)
 
     REJECTION_HINTS = ('正确率未达到', '正确率不足', '正确率未达', '未达到60%', '未达到 60%')
 
@@ -10879,7 +10914,7 @@ class AISolver:
 
     def _tab_failure_status(self) -> str:
         outcome = getattr(self, '_last_tab_outcome', '')
-        if outcome in ('redo_unavailable', 'already_completed'):
+        if outcome in ('redo_unavailable', 'redo_unconfirmed', 'already_completed'):
             return outcome
         if outcome == 'skipped_record':
             return 'skipped_record'
@@ -11173,7 +11208,7 @@ class AISolver:
                         tab.pop('_low_score_retry', None)
                         tab.pop('_low_score_retry_score', None)
                     if retry_status != 'done':
-                        if retry_status == 'redo_unavailable':
+                        if retry_status in ('redo_unavailable', 'redo_unconfirmed'):
                             status = retry_status
                         break
                     consecutive_driver_timeouts = 0
@@ -11187,10 +11222,11 @@ class AISolver:
                         break
                     if retry_status == 'stopped':
                         break
-                    if retry_status == 'redo_unavailable':
+                    if retry_status in ('redo_unavailable', 'redo_unconfirmed'):
                         status = retry_status
                         if score is not None:
-                            tab.update(score=score, score_source='player', session_score=score)
+                            confirm_task_score(tab, score, 'player')
+                            tab['session_score'] = score
                     else:
                         retry_failed = True
                 if status == 'done':
@@ -11201,10 +11237,11 @@ class AISolver:
                     tab['status'] = 'done'
                     tab['status_text'] = '已完成（低分，重做未确认）' if retry_failed else '已完成'
                     tab.pop('redo_unavailable', None)
-                    tab['session_score'] = score
+                    tab.pop('redo_unconfirmed', None)
+                    if score is not None or not was_completed:
+                        tab['session_score'] = score
                     if score is not None:
-                        tab['score'] = score
-                        tab['score_source'] = 'player'
+                        confirm_task_score(tab, score, 'player')
                         print(f"  本次得分 {score:g}（播放器）")
                     elif was_completed and type(tab.get('score')) in (int, float):
                         print(f"  本次未刷新成绩，保留已确认的 {tab['score']:g} 分")
@@ -11229,13 +11266,17 @@ class AISolver:
                         on_task_skipped(tab)
                     except Exception as exc:
                         print(f"  跳过回调异常: {str(exc)[:60]}")
-            elif status == 'redo_unavailable':
+            elif status in ('redo_unavailable', 'redo_unconfirmed'):
                 tab['status'] = 'done'
-                tab['status_text'] = '已完成（低分，无法重做）'
+                confirmed_unavailable = status == 'redo_unavailable'
+                tab['status_text'] = ('已完成（低分，平台限制重做）' if confirmed_unavailable
+                                      else '已完成（低分，重做入口未确认）')
                 tab['score_abnormal'] = True
-                tab['redo_unavailable'] = True
+                tab['redo_unavailable'] = confirmed_unavailable
+                tab['redo_unconfirmed'] = not confirmed_unavailable
                 already_completed_count += 1
-                print("  无法重新作答，已结束该任务并继续处理后续任务")
+                print("  " + ("平台限制重新作答" if confirmed_unavailable else "未确认重新作答入口")
+                      + "，已结束该任务并继续处理后续任务")
                 finish = on_task_skip_finished or on_task_done
                 if finish:
                     try:
@@ -11346,8 +11387,8 @@ class AISolver:
         except Exception:
             return ''
 
-    def _prepare_completed_task_redo(self, roots=None) -> bool:
-        js = """
+    def _prepare_completed_task_redo(self, roots=None) -> Optional[bool]:
+        js = r"""
         const visible = node => node && (node.offsetParent !== null || node.getClientRects().length);
         const answerSelectors = [
             '[class*="analysis"]', '[class*="answer-detail"]', '[class*="answerDetail"]',
@@ -11360,29 +11401,63 @@ class AISolver:
             .filter(visible).map(node => node.innerText || node.textContent || '')
             .filter(text => text.trim()).join('\\n').slice(0, 1800);
         const answerMatch = answers.match(/(?:正确答案|参考答案|标准答案|正确选项|答案解析|correct answer|answer key)[\\s\\S]{0,1500}/i);
-        const labels = /重做|重新作答|再次作答|重新答题|再试一次|redo|retake|try again|retry/i;
+        const labels = /^(?:重做|重新做题|重答|重新作答|再次作答|重新答题|再次答题|重新提交|再次提交|重新交卷|再次交卷|重新测试|再次测试|再试一次|redo|retake(?: quiz)?|try again|retry|resubmit|re-submit|submit again)$/i;
         const excluded = /无法重做|不可重做|不能重做|not available|cannot retry/i;
-        const buttons = scopes.flatMap(root => Array.from(root.querySelectorAll('button, [role="button"], a')))
-            .filter(node => visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true')
-            .filter(node => !excluded.test(node.innerText || node.getAttribute('aria-label') || node.title || ''))
-            .filter(node => labels.test(node.innerText || node.getAttribute('aria-label') || node.title || ''));
+        const buttons = scopes.flatMap(root => Array.from(root.querySelectorAll('button, [role="button"], a, [data-ipublish-event-type="question-submit"]')))
+            .filter(node => visible(node) && !node.disabled && node.getAttribute('aria-disabled') !== 'true'
+                && !node.closest('[aria-disabled="true"], fieldset[disabled]'))
+            .filter(node => !excluded.test((node.innerText || node.getAttribute('aria-label') || node.title || '').trim()))
+            .filter(node => labels.test((node.innerText || node.getAttribute('aria-label') || node.title || '').replace(/\\s+/g, ' ').trim()));
+        const restrictionText = scopes.map(root => {
+            const scope = root.nodeType === 9 ? root.body : root;
+            return scope ? scope.innerText || scope.textContent || '' : '';
+        }).join(' ');
         const button = buttons.length === 1 ? buttons[0] : null;
         if (button) button.click();
-        return {hint: answerMatch ? answerMatch[0].slice(0, 1500) : '', clicked: !!button};
+        return {hint: answerMatch ? answerMatch[0].slice(0, 1500) : '', clicked: !!button,
+            restrictionText};
         """
         try:
             result = self.driver.execute_script(js, roots or [])
         except Exception:
-            return False
+            return None
         hint = result.get('hint', '') if isinstance(result, dict) else ''
         clicked = bool(result.get('clicked')) if isinstance(result, dict) else False
+        restriction_text = result.get('restrictionText', '') if isinstance(result, dict) else ''
         if hint:
             self._retry_hint = hint
             print("  已扫描上次作答结果，识别到平台答案，将提供给 AI 参考")
         if clicked:
             print("  已打开平台重新作答入口")
             self.stop_requested.wait(1.0)
-        return clicked
+            return True
+        explicitly_restricted = any(phrase in restriction_text for phrase in REDO_RESTRICTION_PHRASES)
+        explicitly_restricted = explicitly_restricted or bool(
+            re.search(r'not available|cannot retry', restriction_text, re.IGNORECASE))
+        return False if explicitly_restricted else None
+
+    REDO_ENTRY_WAIT_SECONDS = 8.0
+    REDO_ENTRY_POLL_SECONDS = 0.5
+
+    def _wait_completed_task_redo_entry(self):
+        """轮询查找重做入口：返回 True/False/None，或 'publish' 表示交给 iPublish 流程处理。"""
+        deadline = time.monotonic() + self.REDO_ENTRY_WAIT_SECONDS
+        stop_event = getattr(self, 'stop_requested', None)
+        while True:
+            if self._is_publish_page():
+                return 'publish'
+            redo_ready = self._prepare_completed_task_redo()
+            if redo_ready is not None:
+                return redo_ready
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            interval = min(self.REDO_ENTRY_POLL_SECONDS, remaining)
+            if stop_event is not None:
+                if stop_event.wait(interval):
+                    return None
+            else:
+                time.sleep(interval)
 
     def _prepare_selected_low_score_redo(self, tab_name: str = '') -> bool:
         if not getattr(self, '_redo_current_attempt', False):
@@ -11396,8 +11471,13 @@ class AISolver:
             self._last_tab_outcome = 'already_completed'
             return False
         print(f"    已确认低分任务“{tab_name or '已完成任务'}”，扫描结果并查找重做入口")
-        if not self._prepare_completed_task_redo():
-            self._last_tab_outcome = 'redo_unavailable'
+        redo_ready = self._wait_completed_task_redo_entry()
+        if redo_ready == 'publish':
+            # iPublish 题目在 iframe 内，交给 _process_publish_content 进入 iframe 后按题组查找重做入口
+            print("    检测到新版 ipublish 播放器，进入作答框架后再查找重做入口")
+            return True
+        if redo_ready is not True:
+            self._last_tab_outcome = 'redo_unavailable' if redo_ready is False else 'redo_unconfirmed'
             return False
         self._redo_prepared_for_attempt = True
         return True
@@ -11423,6 +11503,150 @@ class AISolver:
             return None
         value = float(match.group(1))
         return round(value, 1) if 0 <= value <= 100 else None
+
+    def _click_directory_task(self, tab: Dict, tab_name: str, course_home_url: str) -> str:
+        """在课程目录页切换到任务所在单元并点击任务；返回 'clicked' / 'skipped' / 'stopped'。"""
+        if '_unit_idx' in tab:
+            try:
+                unit_container = _wait_for_unit_container(
+                    self.driver, course_home_url, self.stop_requested
+                )
+                unit_tabs = unit_container.find_elements(By.CSS_SELECTOR, ':scope > *')
+                if tab.get('_unit_id'):
+                    unit_tabs = [unit for unit in unit_tabs
+                                 if unit.get_attribute('id') == f"id-{tab['_unit_id']}-tab"]
+                    unit_index = 0
+                else:
+                    unit_index = tab['_unit_idx']
+                if unit_index < 0 or unit_index >= len(unit_tabs):
+                    print("    目标Unit不存在，跳过")
+                    return 'skipped'
+                if self._should_stop():
+                    return 'stopped'
+                select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0)
+            except Exception as e:
+                if (AISolver._is_window_closed_error(e)
+                        or AISolver._is_fatal_driver_error(e)
+                        or AISolver._is_driver_timeout_error(e)):
+                    raise
+                err_summary = _format_webdriver_error(e, self.driver)
+                print(f"    切换Unit失败: {err_summary}")
+                logger.warning(f"切换Unit失败 ({tab.get('display') or tab_name}): {err_summary}")
+                return 'skipped'
+
+        chapter_clicked = False
+        try:
+            from unipus_helper.course_catalog import CourseCatalogMixin
+            task_rows = self.driver.execute_script(CourseCatalogMixin.READ_TASKS_JS) or []
+            expected_section = tab.get('_section_title', tab.get('section', ''))
+            matching_indices = {row['index'] for row in task_rows
+                                if (row.get('name') or '').strip() == tab_name
+                                and (row.get('section') or '').strip() == expected_section}
+            chapters = self.driver.find_elements(
+                By.CSS_SELECTOR, '[class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]'
+            )
+            name_occurrence = 0
+            for dom_index, ch in enumerate(chapters):
+                if self._should_stop():
+                    return 'stopped'
+                try:
+                    if not ch.is_displayed():
+                        continue
+                    name_elem = ch.find_element(
+                        By.CSS_SELECTOR, '[class*="taskTypeName"], [class*="nodeTypeName"]')
+                    if name_elem.text.strip() == tab_name:
+                        if name_occurrence == tab.get('_name_occurrence', 0):
+                            if dom_index not in matching_indices:
+                                print("    任务所在章节与扫描结果不一致，跳过")
+                                return 'skipped'
+                            self.driver.execute_script("arguments[0].click();", name_elem)
+                            chapter_clicked = True
+                            break
+                        name_occurrence += 1
+                except Exception:
+                    continue
+        except Exception as e:
+            print(f"    重新定位章节失败: {_format_webdriver_error(e, self.driver)}")
+
+        if self._should_stop():
+            return 'stopped'
+        if not chapter_clicked:
+            print("  点击章节失败，跳过")
+            return 'skipped'
+        return 'clicked'
+
+    # 新版播放器：每个题组标题栏里有「计分 / 得分：N 分」，只读取当前任务范围内的题组。
+    PUBLISH_GROUP_SCORE_JS = r"""
+        const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+        return arguments[0].map(group => {
+            const head = group.querySelector('[class*="title-container"], [class*="titleContainer"], [class*="title-content"]');
+            const headText = clean(head ? head.innerText : '');
+            const wraps = [...group.querySelectorAll('[class*="scoreWrap"], [class*="scoreText"]')];
+            const scoreText = wraps.map(w => clean(w.innerText)).join(' ') || headText;
+            const hit = scoreText.match(/得分\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)/);
+            return {score: hit ? parseFloat(hit[1]) : null,
+                    scored: /(^|[^不])计分/.test(headText) || !!hit};
+        });
+    """
+    PAGE_SCORE_WAIT_SECONDS = 15.0
+
+    def _read_publish_scope_score(self):
+        """返回 (分数, 说明)；当前任务范围内有计分题组未显示分数时返回 None。"""
+        with PublishFrameContext(self.driver) as context:
+            if not context.entered:
+                return None, '未能进入任务内容'
+            groups = self._publish_scoped_groups(self.publish_parser.collect_groups())
+            if not groups:
+                return None, '任务范围内没有题目组'
+            items = self.driver.execute_script(self.PUBLISH_GROUP_SCORE_JS, [g['element'] for g in groups])
+        items = [item for item in items or [] if isinstance(item, dict) and item.get('scored')]
+        scores = [round(float(item['score']), 1) for item in items
+                  if type(item.get('score')) in (int, float) and 0 <= item['score'] <= 100]
+        if not items:
+            return None, '任务范围内没有计分题组'
+        if len(scores) != len(items):
+            return None, f'{len(items)} 个计分题组中只有 {len(scores)} 个显示了分数'
+        score = round(sum(scores) / len(scores), 1)
+        detail = '' if len(scores) == 1 else '各题组 ' + ' / '.join(f'{v:g}' for v in scores) + '，取平均'
+        return score, detail
+
+    def read_task_page_score(self, tab: Dict, course_home_url: str):
+        """只读：从课程目录打开任务，读取任务页面上显示的分数，不作答也不提交。返回 (分数或 None, 说明)。"""
+        tab_name = tab.get('l1_title', '')
+        if tab.get('_element') is None or not course_home_url:
+            return None, '该任务不是从课程目录扫描得到，无法打开任务页面'
+        if not self._ensure_active_window():
+            raise NoSuchWindowException('target window already closed: 没有可用的浏览器窗口，请点击「重启浏览器」后继续')
+        self._publish_scope = None
+        try:
+            self.driver.get(course_home_url)
+            if self.stop_requested.wait(1.0):
+                return None, '已停止'
+            opened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
+            if opened != 'clicked':
+                return None, '已停止' if opened == 'stopped' else '未能在课程目录中打开该任务'
+            if self.stop_requested.wait(3):
+                return None, '已停止'
+            deadline = time.monotonic() + self.PAGE_SCORE_WAIT_SECONDS
+            if self._is_publish_page():
+                if not self._publish_prepare_scope(tab_name, timeout=20.0, announce=False):
+                    return None, '无法确认任务范围'
+                read = self._read_publish_scope_score
+            else:
+                read = lambda: (self._read_task_score(), '')
+            detail = '任务页面未显示分数'
+            while not self._should_stop():
+                try:
+                    score, detail = read()
+                except (ValueError, StaleElementReferenceException) as exc:
+                    score, detail = None, str(exc)[:80] or '任务页面仍在加载'
+                if score is not None:
+                    return score, detail
+                if time.monotonic() >= deadline or self.stop_requested.wait(1.0):
+                    break
+            return None, detail or '任务页面未显示分数'
+        finally:
+            self._publish_scope = None
 
     def _process_selected_tab(self, tab: Dict, task_idx: int, total: int,
                               chapter_name: str, course_home_url: str) -> str:
@@ -11461,73 +11685,9 @@ class AISolver:
             }
 
         if '_element' in tab and tab['_element'] is not None:
-            if '_unit_idx' in tab:
-                try:
-                    unit_container = _wait_for_unit_container(
-                        self.driver, course_home_url, self.stop_requested
-                    )
-                    unit_tabs = unit_container.find_elements(By.CSS_SELECTOR, ':scope > *')
-                    if tab.get('_unit_id'):
-                        unit_tabs = [unit for unit in unit_tabs
-                                     if unit.get_attribute('id') == f"id-{tab['_unit_id']}-tab"]
-                        unit_index = 0
-                    else:
-                        unit_index = tab['_unit_idx']
-                    if unit_index < 0 or unit_index >= len(unit_tabs):
-                        print("    目标Unit不存在，跳过")
-                        return 'skipped'
-                    if self._should_stop():
-                        return 'stopped'
-                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0)
-                except Exception as e:
-                    if (AISolver._is_window_closed_error(e)
-                            or AISolver._is_fatal_driver_error(e)
-                            or AISolver._is_driver_timeout_error(e)):
-                        raise
-                    err_summary = _format_webdriver_error(e, self.driver)
-                    print(f"    切换Unit失败: {err_summary}")
-                    logger.warning(f"切换Unit失败 ({tab.get('display') or tab_name}): {err_summary}")
-                    return 'skipped'
-
-            chapter_clicked = False
-            try:
-                from unipus_helper.course_catalog import CourseCatalogMixin
-                task_rows = self.driver.execute_script(CourseCatalogMixin.READ_TASKS_JS) or []
-                expected_section = tab.get('_section_title', tab.get('section', ''))
-                matching_indices = {row['index'] for row in task_rows
-                                    if (row.get('name') or '').strip() == tab_name
-                                    and (row.get('section') or '').strip() == expected_section}
-                chapters = self.driver.find_elements(
-                    By.CSS_SELECTOR, '[class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]'
-                )
-                name_occurrence = 0
-                for dom_index, ch in enumerate(chapters):
-                    if self._should_stop():
-                        return 'stopped'
-                    try:
-                        if not ch.is_displayed():
-                            continue
-                        name_elem = ch.find_element(
-                            By.CSS_SELECTOR, '[class*="taskTypeName"], [class*="nodeTypeName"]')
-                        if name_elem.text.strip() == tab_name:
-                            if name_occurrence == tab.get('_name_occurrence', 0):
-                                if dom_index not in matching_indices:
-                                    print("    任务所在章节与扫描结果不一致，跳过")
-                                    return 'skipped'
-                                self.driver.execute_script("arguments[0].click();", name_elem)
-                                chapter_clicked = True
-                                break
-                            name_occurrence += 1
-                    except Exception:
-                        continue
-            except Exception as e:
-                print(f"    重新定位章节失败: {_format_webdriver_error(e, self.driver)}")
-
-            if self._should_stop():
-                return 'stopped'
-            if not chapter_clicked:
-                print("  点击章节失败，跳过")
-                return 'skipped'
+            opened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
+            if opened != 'clicked':
+                return opened
             if self.stop_requested.wait(3):
                 return 'stopped'
             if not self._prepare_selected_low_score_redo(tab_name):
@@ -13312,13 +13472,14 @@ class AISolver:
                              if state['kind'] != 'skip' and self.publish_parser.group_submitted(state['element'])]
                 if len(submitted) > 1:
                     print('    当前任务含多个已提交题组，无法安全确定重做范围')
-                    self._last_tab_outcome = 'redo_unavailable'
+                    self._last_tab_outcome = 'redo_unconfirmed'
                     return False
                 if submitted:
                     target = submitted[0]
                     target_key = self.publish_parser.group_key(target)
-                    if not self._prepare_completed_task_redo(roots=[target]):
-                        self._last_tab_outcome = 'redo_unavailable'
+                    redo_ready = self._prepare_completed_task_redo(roots=[target])
+                    if redo_ready is not True:
+                        self._last_tab_outcome = 'redo_unavailable' if redo_ready is False else 'redo_unconfirmed'
                         return False
 
                     def reopened_group(_driver):
@@ -13332,15 +13493,17 @@ class AISolver:
                         WebDriverWait(self.driver, 10, ignored_exceptions=(StaleElementReferenceException,)).until(
                             reopened_group)
                     except TimeoutException:
-                        self._last_tab_outcome = 'redo_unavailable'
+                        self._last_tab_outcome = 'redo_unconfirmed'
                         return False
                     if self._should_stop():
                         return False
                     self._publish_redo_group_key = target_key
                 elif not any(state['kind'] != 'skip'
-                             and self.publish_parser.submit_button(state['element']) is not None
+                             and (button := self.publish_parser.submit_button(state['element'])) is not None
+                             and button.is_displayed() and button.is_enabled()
+                             and not self.publish_parser.group_submitted(state['element'])
                              for state in scoped_groups):
-                    self._last_tab_outcome = 'redo_unavailable'
+                    self._last_tab_outcome = 'redo_unconfirmed'
                     return False
         videos = self._publish_play_task_media()
         if videos is None:
@@ -13574,6 +13737,138 @@ class AISolver:
         print(f'    无法确认测试全部答完，不提交（{reason}；{detail}）')
         return False
 
+    QUIZ_SUBMIT_XPATH = ("//span[normalize-space(.)='提交' or normalize-space(.)='交卷']"
+                         " | //button[normalize-space(.)='提交' or normalize-space(.)='交卷']")
+    QUIZ_CONFIRM_TIMEOUT = 15.0
+    QUIZ_RESULT_TIMEOUT = 30.0
+    QUIZ_RESULT_RE = re.compile(r'最终得分\s*[:：]?\s*\d')
+    # 在当前文档中查找可见的弹窗：作答校验提示直接返回，确认弹窗点击确认按钮。
+    _QUIZ_CONFIRM_JS = r"""
+        const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+        const vis = el => {
+            if (!el || !el.getClientRects || !el.getClientRects().length) return false;
+            const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            return !style || (style.display !== 'none' && style.visibility !== 'hidden');
+        };
+        const containers = [...document.querySelectorAll(
+            '[role="dialog"], .ant-modal, .ant-modal-confirm, .ant-popover, ' +
+            '[class*="modal"], [class*="Modal"], [class*="dialog"], [class*="Dialog"]'
+        )].filter(el => vis(el) && !/mask/i.test(String(el.className || '')));
+        let seen = '';
+        for (let i = containers.length - 1; i >= 0; i--) {
+            const modal = containers[i];
+            const text = clean(modal.innerText);
+            if (!text) continue;
+            seen = seen || text.slice(0, 120);
+            const realModal = modal.matches('[role="dialog"], .ant-modal, .ant-modal-confirm, .ant-popover');
+            if (realModal && /还有.{0,12}(未|没有)作答|请先作答|未答完/.test(text)) {
+                return {kind: 'validation', text: text.slice(0, 120)};
+            }
+            const btns = [...modal.querySelectorAll('button, [role="button"], a')].filter(vis);
+            for (const b of btns) {
+                const label = clean(b.innerText).replace(/\s+/g, '');
+                if (/^(确定|确认|确认提交|确定提交|确认交卷|我知道了|好的|ok)$/i.test(label)) {
+                    b.click();
+                    return {kind: 'confirm', text: text.slice(0, 120), button: label};
+                }
+            }
+        }
+        return seen ? {kind: 'modal', text: seen} : null;
+    """
+
+    def _publish_quiz_dialog_step(self):
+        try:
+            res = self.driver.execute_script(self._QUIZ_CONFIRM_JS)
+        except (JavascriptException, StaleElementReferenceException):
+            return None
+        return res if isinstance(res, dict) and res.get('kind') else None
+
+    def _publish_quiz_body_text(self) -> str:
+        try:
+            text = self.driver.find_element(By.TAG_NAME, 'body').text
+        except (NoSuchElementException, StaleElementReferenceException):
+            return ''
+        return text if isinstance(text, str) else ''
+
+    def _publish_reenter_quiz_frame(self, frame):
+        try:
+            self.driver.switch_to.frame(frame)
+            return frame
+        except (StaleElementReferenceException, NoSuchElementException):
+            pass
+        frames = self.driver.find_elements(By.CSS_SELECTOR, 'iframe[src*="/learner/testing/"]')
+        if not frames:
+            raise NoSuchElementException('提交后找不到测试 iframe')
+        self.driver.switch_to.frame(frames[0])
+        return frames[0]
+
+    def _publish_submit_quiz(self, frame) -> str:
+        """在测试 iframe 内点提交，再在测试 iframe 与其父文档中寻找确认弹窗，返回成绩页文本；失败返回空串。"""
+        candidates = self.driver.find_elements(By.XPATH, self.QUIZ_SUBMIT_XPATH)
+        visible = []
+        for element in candidates:
+            try:
+                if element.is_displayed():
+                    visible.append(element)
+            except StaleElementReferenceException:
+                continue
+        submit = (visible or candidates or [None])[-1]
+        if submit is None:
+            print('    未找到测试提交按钮，不提交')
+            return ''
+        if not WebDriverHelper.safe_click(self.driver, submit):
+            print('    点击测试提交按钮失败')
+            return ''
+
+        confirm_timeout = float(getattr(self, 'QUIZ_CONFIRM_TIMEOUT', 15.0))
+        result_timeout = float(getattr(self, 'QUIZ_RESULT_TIMEOUT', 30.0))
+        start = time.monotonic()
+        confirmed_at = None
+        last_click = None
+        confirm_clicks = 0
+        last_modal = ''
+        while not self._should_stop():
+            text = self._publish_quiz_body_text()
+            if self.QUIZ_RESULT_RE.search(text):
+                return text
+            now = time.monotonic()
+            # 两次点击确认之间留出弹窗关闭动画时间，避免对同一个弹窗重复确认。
+            if confirm_clicks < 3 and (last_click is None or now - last_click >= 1.5):
+                step = self._publish_quiz_dialog_step()
+                where = '测试页'
+                if step is None or step.get('kind') == 'modal':
+                    inner = step
+                    self.driver.switch_to.parent_frame()
+                    try:
+                        step = self._publish_quiz_dialog_step()
+                    finally:
+                        frame = self._publish_reenter_quiz_frame(frame)
+                    where = '外层页面'
+                    if step is None or step.get('kind') == 'modal':
+                        step = step or inner
+                kind = (step or {}).get('kind')
+                if kind == 'validation':
+                    print(f"    平台提示未答完，不提交: {step.get('text', '')[:60]}")
+                    return ''
+                if kind == 'confirm':
+                    confirm_clicks += 1
+                    last_click = now
+                    confirmed_at = confirmed_at or now
+                    print(f"    已在{where}点击确认「{step.get('button', '')}」: {step.get('text', '')[:40]}")
+                elif kind == 'modal':
+                    last_modal = step.get('text', '')
+            elapsed = now - start
+            if confirmed_at is None and elapsed >= confirm_timeout:
+                detail = f'，页面弹窗内容: {last_modal[:60]}' if last_modal else ''
+                print(f'    点击提交后 {confirm_timeout:.0f}s 内未出现确认弹窗，也未生成成绩{detail}')
+                return ''
+            if confirmed_at is not None and now - confirmed_at >= result_timeout:
+                print(f'    已确认提交，但 {result_timeout:.0f}s 内未看到最终得分')
+                return ''
+            if self.stop_requested.wait(0.5):
+                break
+        return ''
+
     def _publish_process_quiz(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
@@ -13601,41 +13896,55 @@ class AISolver:
                 frame = WebDriverWait(self.driver, 15).until(EC.presence_of_element_located(
                     (By.CSS_SELECTOR, 'iframe[src*="/learner/testing/"]')))
                 self.driver.switch_to.frame(frame)
-                def is_quiz_result(text):
-                    return '最终得分' in text or '再次作答' in text
+                def is_quiz_result(text, driver=None):
+                    if not re.search(r'最终得分\s*[:：]?\s*\d+(?:\.\d+)?', text):
+                        return False
+                    if driver is None:
+                        return True
+                    groups = driver.find_elements(By.CSS_SELECTOR, PublishPlayer.GROUP_CSS)
+                    editable_group = False
+                    for group in groups:
+                        if not group.is_displayed():
+                            continue
+                        button = self.publish_parser.submit_button(group)
+                        if button is not None and button.is_displayed() and button.is_enabled():
+                            editable_group = True
+                            break
+                    return not editable_group
 
                 def quiz_ready(driver):
                     text = driver.find_element(By.TAG_NAME, 'body').text
-                    if is_quiz_result(text):
+                    if is_quiz_result(text, driver):
                         return text
                     return bool(driver.find_elements(By.CSS_SELECTOR, PublishPlayer.GROUP_CSS))
 
                 ready = WebDriverWait(self.driver, 20).until(quiz_ready)
                 text = ready if isinstance(ready, str) else self.driver.find_element(By.TAG_NAME, 'body').text
-                if is_quiz_result(text):
+                if is_quiz_result(text, self.driver):
                     self._quiz_result_score = self._parse_quiz_result_score(text)
                     if getattr(self, '_redo_current_attempt', False) is not True:
                         print('    单元测试已有成绩，保留现有结果')
                         self._track_question_coverage('平台已有测试成绩，但当前流程未读取历史答卷。')
                         return True
-                    if not self._prepare_completed_task_redo():
-                        self._last_tab_outcome = 'redo_unavailable'
+                    redo_ready = self._prepare_completed_task_redo()
+                    if redo_ready is not True:
+                        self._last_tab_outcome = 'redo_unavailable' if redo_ready is False else 'redo_unconfirmed'
                         return False
-                    self._quiz_result_score = None
 
                     def editable_quiz(driver):
                         if self._should_stop():
                             return True
-                        return quiz_ready(driver) is True
+                        return not is_quiz_result(driver.find_element(By.TAG_NAME, 'body').text, driver)
 
                     try:
                         WebDriverWait(self.driver, 20, ignored_exceptions=(StaleElementReferenceException,)).until(
                             editable_quiz)
                     except TimeoutException:
-                        self._last_tab_outcome = 'redo_unavailable'
+                        self._last_tab_outcome = 'redo_unconfirmed'
                         return False
                     if self._should_stop():
                         return False
+                    self._quiz_result_score = None
                 groups = self.publish_parser.collect_groups()
                 parsed = []
                 active_passages: List[str] = []
@@ -13700,20 +14009,10 @@ class AISolver:
                 if not self._publish_wait_quiz_progress() or self._should_stop():
                     self._track_question_coverage('未确认答题卡全部答完，测试未提交。')
                     return False
-                submit = self.driver.find_elements(By.XPATH, "//span[normalize-space(.)='提交']")
-                if not submit or not WebDriverHelper.safe_click(self.driver, submit[-1]):
+                text = self._publish_submit_quiz(frame)
+                if not text:
+                    self._track_question_coverage('已填写完整，但未确认测试提交成功。')
                     return False
-                self.driver.switch_to.parent_frame()
-                confirm = WebDriverWait(self.driver, 10).until(EC.element_to_be_clickable(
-                    (By.XPATH, "//button[normalize-space(.)='确 定' or normalize-space(.)='确定']")))
-                if not WebDriverHelper.safe_click(self.driver, confirm):
-                    return False
-                self.driver.switch_to.frame(frame)
-                def result_text(driver):
-                    text = driver.find_element(By.TAG_NAME, 'body').text
-                    return text if '最终得分' in text else ''
-
-                text = WebDriverWait(self.driver, 30).until(result_text)
                 self._quiz_result_score = self._parse_quiz_result_score(text)
                 for _, _, _, _, progress_keys in parsed:
                     for progress_key in progress_keys:
@@ -13723,14 +14022,100 @@ class AISolver:
             except Exception as exc:
                 if AISolver._is_fatal_driver_error(exc) or AISolver._is_window_closed_error(exc):
                     raise
-                print(f'    单元测试处理失败: {str(exc)[:100]}')
+                raw = exc.msg if isinstance(exc, WebDriverException) else str(exc)
+                message = (raw or '').strip().split('\n', 1)[0][:100]
+                print(f'    单元测试处理失败: {type(exc).__name__}' + (f': {message}' if message else ''))
                 return False
 
-    def _publish_prepare_scope(self, task_name: str = '', timeout: float = 30.0) -> bool:
+    SSO_LOGIN_HOSTS = ('sso.unipus.cn', 'uai.unipus.cn')
+    SSO_RELOGIN_TIMEOUT = 180.0
+
+    _SSO_AUTOFILL_JS = r"""
+        const username = arguments[0], password = arguments[1];
+        const visible = node => node && (node.offsetParent !== null || node.getClientRects().length);
+        const setValue = (el, value) => {
+            el.focus();
+            const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value');
+            if (desc && desc.set) desc.set.call(el, value); else el.value = value;
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+        };
+        const pass = Array.from(document.querySelectorAll('input[type="password"]')).find(visible);
+        if (!pass) return 'no_form';
+        const scope = pass.form || document;
+        const user = Array.from(scope.querySelectorAll(
+            'input[type="text"], input[type="tel"], input[type="email"], input:not([type])'))
+            .find(el => visible(el) && !el.disabled && !el.readOnly);
+        if (!user) return 'no_form';
+        setValue(user, username);
+        setValue(pass, password);
+        for (const box of document.querySelectorAll('input[type="checkbox"]')) {
+            const holder = box.closest('label, div, p, span') || box.parentElement;
+            const text = (holder && holder.innerText) || '';
+            if (!box.checked && /阅读|同意|协议/.test(text)) box.click();
+        }
+        const isLogin = el => /^登录$/.test((el.innerText || el.value || '').replace(/\s+/g, ''));
+        const candidates = Array.from(document.querySelectorAll(
+            'button, input[type="submit"], input[type="button"], [role="button"], a, div, span'))
+            .filter(el => visible(el) && !el.disabled && isLogin(el));
+        const button = candidates.find(el => el.matches('button, input, [role="button"], a'))
+            || candidates.find(el => !candidates.some(other => other !== el && el.contains(other)));
+        if (!button) return 'no_button';
+        button.click();
+        return 'submitted';
+    """
+
+    def _on_sso_login_page(self) -> bool:
+        parts = urlsplit(self._publish_current_url())
+        return (parts.hostname or '') in self.SSO_LOGIN_HOSTS and parts.path.startswith('/sso/')
+
+    def _recover_sso_login(self) -> bool:
+        """内容页被平台踢回 SSO 登录页时重新登录：先用配置账号自动填写，失败则等待用户在浏览器里手动登录。"""
+        print("    新版播放器要求重新登录 U校园（平台登录会话已失效），正在恢复登录…")
+        logger.warning("iPublish 内容页跳转到 SSO 登录页: %s",
+                       urlsplit(self._publish_current_url()).hostname)
+        username = str(getattr(self.config, 'username', '') or '')
+        password = str(getattr(self.config, 'password', '') or '')
+        autofill = 'no_credentials'
+        if username and password:
+            try:
+                autofill = self.driver.execute_script(self._SSO_AUTOFILL_JS, username, password)
+            except Exception as exc:
+                autofill = f'error:{type(exc).__name__}'
+        if autofill == 'submitted':
+            print("    已用配置的账号自动提交登录；如出现验证码或协议确认，请在浏览器中手动完成")
+        else:
+            print("    无法自动登录，请在弹出的浏览器中手动登录 U校园，登录后会自动继续")
+        logger.info("SSO 重新登录自动填写结果: %s", autofill)
+        deadline = time.monotonic() + self.SSO_RELOGIN_TIMEOUT
+        while time.monotonic() < deadline:
+            if not self._on_sso_login_page():
+                print("    已恢复登录，继续处理当前任务")
+                callback = getattr(self, 'on_login_refreshed', None)
+                if callable(callback):
+                    try:
+                        callback()
+                    except Exception as exc:
+                        logger.debug("保存刷新后的登录会话失败: %s", str(exc)[:120])
+                return True
+            if self.stop_requested.wait(0.5):
+                return False
+        print(f"    {int(self.SSO_RELOGIN_TIMEOUT)} 秒内未完成重新登录")
+        return False
+
+    def _publish_prepare_scope(self, task_name: str = '', timeout: float = 30.0, announce: bool = True) -> bool:
         self._publish_scope = None
         deadline = time.monotonic() + timeout
         reason = '未能进入任务内容'
+        relogin_tried = False
         while not self._should_stop() and time.monotonic() < deadline:
+            if self._on_sso_login_page():
+                if relogin_tried or not self._recover_sso_login():
+                    reason = '登录已失效，重新登录未完成'
+                    break
+                relogin_tried = True
+                deadline = time.monotonic() + timeout
+                continue
             try:
                 route = self._publish_current_url()
                 frame = PublishPlayer.find_frame(self.driver)
@@ -13756,7 +14141,8 @@ class AISolver:
                         raise ValueError('任务仍在切换中')
                     self._publish_scope = scope
                     self._publish_scope_url = route
-                    print(f"    作答范围：{scope.title or '当前独立题目页'}，到本任务末尾即停止")
+                    if announce:
+                        print(f"    作答范围：{scope.title or '当前独立题目页'}，到本任务末尾即停止")
                     return True
             except Exception as exc:
                 reason = str(exc)
@@ -13769,7 +14155,25 @@ class AISolver:
         scope = getattr(self, '_publish_scope', None)
         if scope is None:
             return groups
+        route = getattr(self, '_publish_scope_url', '')
+        if route:
+            current = self._publish_current_url()
+            if current != route:
+                # 播放器在播放/滚动时会改写地址栏（hash、查询参数），只要仍是同一课程外壳就继续；
+                # 任务边界由 scope.select 按 iframe 文档地址与起止锚点精确校验。
+                if self._publish_route_key(current) != self._publish_route_key(route):
+                    logger.warning("iPublish 课程路由变化: %s -> %s",
+                                   self._publish_route_key(route), self._publish_route_key(current))
+                    raise ValueError('当前课程页面已切换，停止处理本任务')
+                logger.debug("iPublish 地址栏变化但课程路由未变，继续当前任务")
         return scope.select(self.driver, groups)
+
+    @staticmethod
+    def _publish_route_key(url: str):
+        parts = urlsplit(url or '')
+        fragment = parts.fragment.split('?', 1)[0]
+        course = fragment.split('/courseware', 1)[0]
+        return (parts.hostname or '', parts.path.rstrip('/'), course)
 
     def _publish_group_in_scope(self, group) -> bool:
         try:
@@ -14010,13 +14414,27 @@ class AISolver:
                     self._track_pending_questions(progress_keys, '未配置 AI 接口，未填写')
                     self._publish_processed_groups.add(key)
                     return 'skipped_no_ai'
+                scoped = getattr(self, '_publish_scope', None) is not None
+                if scoped:
+                    # A collapsed group may only expose its question IDs after rendering.
+                    key = parser.group_key(group)
                 prepared_items = self._publish_prepare_ai_items(
                     group, questions, direction, progress_keys, group_type=group_type,
                 )
                 if prepared_items is None:
                     return False
 
-                for (question, answer), progress_key in zip(prepared_items, progress_keys):
+                if scoped:
+                    try:
+                        group, questions = self._publish_rebind_ai_group(key, group_type, questions)
+                    except (ValueError, TimeoutException) as exc:
+                        reason = str(exc) if isinstance(exc, ValueError) else '未能重新定位已加载的原题组'
+                        self._publish_hold_for_review(progress_keys, reason)
+                        return False
+                    if group is None:
+                        return False
+
+                for question, (_, answer), progress_key in zip(questions, prepared_items, progress_keys):
                     if self._should_stop() or not self._publish_group_in_scope(group):
                         return False
                     if not answer:
@@ -14113,10 +14531,41 @@ class AISolver:
 
     def _publish_find_group_by_key(self, key: str):
         parser = self.publish_parser
-        for state in self._publish_scoped_groups(parser.collect_groups()):
-            if parser.group_key(state['element']) == key:
-                return state['element']
-        return None
+        matches = [state['element'] for state in self._publish_scoped_groups(parser.collect_groups())
+                   if parser.group_key(state['element']) == key]
+        return matches[0] if len(matches) == 1 else None
+
+    def _publish_rebind_ai_group(self, key: str, group_type: str, original_questions: List[Question]):
+        parser = self.publish_parser
+
+        def question_content(question):
+            return (question.number, question.q_type, ' '.join(question.text.split()),
+                    question.directions, question.answer_count, len(question.inputs),
+                    question.banked_options,
+                    [(option.letter, option.text) for option in question.options])
+
+        expected = [question_content(question) for question in original_questions]
+
+        def locate(driver):
+            if self._should_stop():
+                return None, []
+            PublishPlayer.reset(driver)
+            if not PublishFrameContext(driver).enter():
+                return False
+            group = self._publish_find_group_by_key(key)
+            if group is None:
+                return False
+            if parser.group_submitted(group):
+                raise ValueError('等待 AI 期间原题组已经提交')
+            questions = parser.parse_group(group, group_type, 1)
+            if len(questions) < len(expected):
+                return False
+            if [question_content(question) for question in questions] != expected:
+                raise ValueError('重新加载后的题目或答题控件与原题组不一致')
+            return group, questions
+
+        return WebDriverWait(self.driver, 4, poll_frequency=0.25,
+                             ignored_exceptions=(StaleElementReferenceException,)).until(locate)
 
     def _publish_group_index(self, key: str) -> int:
         parser = self.publish_parser
@@ -14335,8 +14784,7 @@ class AISolver:
             if reason:
                 self._publish_hold_for_review(progress_keys, reason)
                 return None
-        scope_group = group if use_task_media else None
-        return self._publish_prepare_answers(questions, response, group=scope_group)
+        return self._publish_prepare_answers(questions, response)
 
     @staticmethod
     def _parse_numbered_fill_answers(response: str, expected_count: int) -> Optional[List[str]]:
@@ -14451,8 +14899,9 @@ class AISolver:
             prompt += self._publish_dropdown_options_prompt(questions)
         return prompt
 
-    def _publish_prepare_answers(self, questions: List[Question], ai_response: str,
-                                 *, group=None) -> Optional[List[Tuple[Question, str]]]:
+    def _publish_prepare_answers(
+        self, questions: List[Question], ai_response: str,
+    ) -> Optional[List[Tuple[Question, str]]]:
         total_blanks = sum(
             question.answer_count or 1
             for question in questions
@@ -14461,7 +14910,7 @@ class AISolver:
         blank_offset = 0
         prepared_items: List[Tuple[Question, str]] = []
         for question in questions:
-            if self._should_stop() or (group is not None and not self._publish_group_in_scope(group)):
+            if self._should_stop():
                 return None
             answer = self._publish_answer_text(
                 question, ai_response, blank_offset, total_blanks=total_blanks
@@ -15588,12 +16037,11 @@ class UCampusBot:
         """按浏览器和账号区分的固定配置目录，用来保留登录会话；不可写时返回 None 退回临时目录。"""
         account = (getattr(self.config, 'username', '') or '').strip().lower()
         account_key = hashlib.sha256(account.encode('utf-8')).hexdigest()[:12] if account else 'default'
-        path = os.path.join(BASE_DIR, 'browser_profile', f"{self.browser.key}-{account_key}")
-        try:
-            os.makedirs(path, exist_ok=True)
-        except OSError as exc:
-            logger.warning(f"浏览器配置目录不可用，改用临时目录: {str(exc)[:120]}")
-            return None
+        name = f"{self.browser.key}-{account_key}"
+        path = _writable_data_dir(str(app_data_dir('browser_profile', name)),
+                                  os.path.join(BASE_DIR, 'browser_profile', name))
+        if not path:
+            logger.warning("浏览器配置目录不可用，改用临时目录")
         return path
 
     @staticmethod
@@ -15706,12 +16154,11 @@ class UCampusBot:
     def _create_driver(self):
         temp_dir = ensure_writable_temp_dir()
 
-        try:
-            selenium_cache = os.path.join(BASE_DIR, 'logs', 'selenium_cache')
-            os.makedirs(selenium_cache, exist_ok=True)
+        # 驱动缓存放在用户数据目录：重新打包会清空程序文件夹，放在 logs 里每次都要重新下载。
+        selenium_cache = _writable_data_dir(str(app_data_dir('selenium_cache')),
+                                            os.path.join(BASE_DIR, 'logs', 'selenium_cache'))
+        if selenium_cache:
             os.environ.setdefault('SE_CACHE_PATH', selenium_cache)
-        except Exception:
-            pass
 
         profile_dir = self._persistent_profile_dir()
 
@@ -15789,6 +16236,7 @@ class UCampusBot:
                     pass
                 return
             solver = AISolver(driver, self.config)
+            solver.on_login_refreshed = self._save_login_cookies
             self.driver = driver
             self.popup_watcher = PopupWatcher(driver)
             self.gui.driver = driver

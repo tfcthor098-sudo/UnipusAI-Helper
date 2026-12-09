@@ -76,6 +76,9 @@ class PublishTranscriptFillTests(unittest.TestCase):
         solver.publish_executor.find_submit_button.return_value = None
         solver.publish_parser = MagicMock()
         solver.publish_parser.unsupported = []
+        solver.publish_parser.collect_groups.return_value = [{'element': self.group}]
+        solver.publish_parser.group_key.return_value = 'group'
+        solver.publish_parser.group_submitted.return_value = False
         solver.publish_parser.group_direction.return_value = 'Watch the video and complete the notes.'
         self.question = Question(number=1, text='They will be (1) within a century.', q_type=QuestionType.FILL_IN,
                                  element=MagicMock(), inputs=[MagicMock() for _ in ANSWERS], blank_count=len(ANSWERS))
@@ -98,6 +101,7 @@ class PublishTranscriptFillTests(unittest.TestCase):
         with patch('UnipusAI_Helper.PublishPlayer.reset'), patch('UnipusAI_Helper.time.sleep'), \
                 patch('UnipusAI_Helper.PublishFrameContext') as context:
             context.return_value.__enter__.return_value = SimpleNamespace(entered=True)
+            context.return_value.enter.return_value = True
             return self.solver._publish_answer_group(self.group, 'fill_blanks_group', 'group')
 
     def _assert_held(self, reason):

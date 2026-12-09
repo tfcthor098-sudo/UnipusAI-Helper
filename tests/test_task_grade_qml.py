@@ -75,6 +75,7 @@ class TaskGradeQmlTests(unittest.TestCase):
         self.addCleanup(window.close)
         QTest.qWait(80)
 
+        self.assertIsNotNone(window.findChild(QQuickItem, "rescoreTasks"))
         task_list = window.findChild(QQuickItem, "taskList")
         content = task_list.property("contentItem")
 

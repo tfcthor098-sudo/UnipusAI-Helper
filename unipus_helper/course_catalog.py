@@ -8,7 +8,8 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
 from .task_grading import (READ_GRADING_JS, SCORE_REASONS, assign_task_records, build_record_index,
-                           build_unit_names, grading_text, score_text, task_score_reasons)
+                           build_unit_names, grading_text, keeps_confirmed_score, refresh_score_display,
+                           score_text, task_score_reasons)
 
 
 def describe_directory_page_state(driver) -> dict:
@@ -644,7 +645,9 @@ class CourseCatalogMixin:
                            'score_reason': reason}
                 if record['is_scored'] is not None:
                     updates['is_scored'] = record['is_scored']
-                if record['score'] is not None:
+                if task['_unit_id'] not in unit_errors:
+                    updates['record_score'] = record['score']
+                if record['score'] is not None and not keeps_confirmed_score(task, record['score']):
                     updates.update(score=record['score'], score_source='records')
                 yield task, updates
 
@@ -661,10 +664,14 @@ class CourseCatalogMixin:
             if not key[0] or not key[1] or not key[3] or old_counts[key] != 1 or new_counts[key] != 1:
                 continue
             previous = old_by_key[key]
-            for field in ('status', 'status_text', 'score_abnormal', 'redo_unavailable'):
+            for field in ('status', 'status_text', 'score_abnormal', 'redo_unavailable', 'page_score_record'):
                 if field in previous:
                     task[field] = previous[field]
-            if task.get('score') is None and previous.get('score') is not None:
+            if keeps_confirmed_score(previous, task.get('record_score')):
+                task['score'] = previous['score']
+                task['score_source'] = previous['score_source']
+                refresh_score_display(task)
+            elif task.get('score') is None and previous.get('score') is not None:
                 task['score'] = previous['score']
                 task['score_source'] = previous.get('score_source')
 

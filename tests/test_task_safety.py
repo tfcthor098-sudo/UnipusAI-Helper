@@ -33,6 +33,10 @@ def solver_stub():
     solver._ensure_active_window.return_value = True
     solver._last_tab_outcome = ''
     solver._tab_failure_status.side_effect = lambda: m.AISolver._tab_failure_status(solver)
+    solver.REDO_ENTRY_WAIT_SECONDS = 0
+    solver.REDO_ENTRY_POLL_SECONDS = 0
+    solver._wait_completed_task_redo_entry.side_effect = (
+        lambda: m.AISolver._wait_completed_task_redo_entry(solver))
     solver._generate_content_hash_from_direction.return_value = 'direction'
     solver._skip_transcription.return_value = False
     solver._preprocess_video_if_needed.return_value = True
@@ -248,6 +252,7 @@ class TaskCompletionTests(QuietTests):
                 solver._read_task_score.side_effect = [20, 85]
                 solver._read_current_attempt_score.side_effect = [20, 85]
                 solver._score_is_abnormal.side_effect = lambda score: score < 80
+                solver._prepare_completed_task_redo.return_value = True
                 solver._read_answer_analysis.return_value = 'Platform hint'
                 tab = {'id': 'task-0', 'l1_title': 'Quiz', 'display': 'Quiz'}
                 hints = []
@@ -291,6 +296,41 @@ class TaskCompletionTests(QuietTests):
         self.assertEqual(skipped, ['task-0'])
         self.assertEqual(tab['status'], 'done')
         self.assertTrue(tab['score_abnormal'])
+
+    def test_unconfirmed_completed_redo_preserves_score_and_remains_selectable(self):
+        solver = solver_stub()
+        solver.config = SimpleNamespace(answer_api_enabled=False, score_threshold=80)
+        solver._last_question_types = {m.QuestionType.SINGLE_CHOICE}
+        solver._read_task_score.side_effect = [20]
+        solver._read_current_attempt_score.side_effect = [20]
+        solver._score_is_abnormal.side_effect = lambda score: score < 80
+        solver._prepare_completed_task_redo.return_value = None
+        solver._run_tracked_tab.side_effect = lambda tab, *_args: m.AISolver._run_tracked_tab(
+            solver, tab, *_args)
+        tab = {'id': 'task-0', 'l1_title': 'Quiz', 'display': 'Quiz', 'status': 'done',
+               'score': 20, 'redo_requested': True}
+        solver._process_selected_tab.side_effect = lambda *_args: (
+            'done' if m.AISolver._prepare_selected_low_score_redo(solver, 'Quiz')
+            else m.AISolver._tab_failure_status(solver))
+        finished = []
+
+        self.assertTrue(m.AISolver.process_selected_tabs(
+            solver, [tab], on_task_skip_finished=lambda task: finished.append(task.copy())))
+
+        self.assertEqual(tab['score'], 20)
+        self.assertEqual(tab['status'], 'done')
+        self.assertTrue(tab['redo_unconfirmed'])
+        self.assertFalse(tab['redo_unavailable'])
+        self.assertEqual(finished[0]['id'], 'task-0')
+        controller = WorkbenchController.__new__(WorkbenchController)
+        controller._lock = threading.RLock()
+        controller._operation = None
+        controller._tasks = [tab]
+        controller._selected = set()
+        controller._exclude_ungraded = False
+        controller.solver = SimpleNamespace(config=SimpleNamespace(score_threshold=80))
+        self.assertEqual(controller.select_tasks('redo', ['task-0']), {'ok': True})
+        self.assertEqual(controller._selected, {'task-0'})
 
     def test_completed_low_score_task_with_redo_entry_is_reprocessed(self):
         solver = solver_stub()

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,7 +14,9 @@ if str(ROOT) not in sys.path:
 def main() -> int:
     os.environ.setdefault("QT_QPA_PLATFORM", "windows")
     from unipus_helper.single_instance import acquire_single_instance, release_single_instance
-    instance_handle = acquire_single_instance()
+    instance_name = (f"Local\\UnipusAI-Helper-Smoke-{uuid.uuid4().hex}"
+                     if "--smoke-test" in sys.argv else None)
+    instance_handle = acquire_single_instance(instance_name) if instance_name else acquire_single_instance()
     if instance_handle is None:
         return 0
     from PySide6.QtCore import Qt, QTimer

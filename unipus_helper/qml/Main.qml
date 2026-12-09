@@ -419,6 +419,13 @@ ApplicationWindow {
                         onClicked: workbench.clearSelection()
                     }
                     UiCheck { objectName: "excludeUngraded"; visible: window.currentPage === 0; text: "排除不计分题目"; hint: "开启后取消并禁止选择明确不计分的任务，计分待确认的任务仍可选择"; checked: !!window.appState.excludeUngraded; enabled: !window.busy; onClicked: workbench.excludeUngraded(checked) }
+                    ActionButton {
+                        objectName: "rescoreTasks"; visible: window.currentPage === 0; text: "重新查分"; iconName: "refresh"
+                        implicitHeight: window.compactHeight ? 40 : 44
+                        hint: "只读取分数，不作答：重新读取选中任务的学习记录，并逐个打开任务页面核对页面上显示的得分"
+                        enabled: window.appState.ready && !window.busy && summary.selected > 0
+                        onClicked: window.startProcessing("rescore")
+                    }
                     Rectangle { visible: window.currentPage === 0; width: 1; height: 24; color: Theme.line }
                     ActionButton {
                         objectName: "startTasks"; Layout.preferredWidth: window.width < 1100 ? 136 : 164; implicitHeight: window.compactHeight ? 40 : 44

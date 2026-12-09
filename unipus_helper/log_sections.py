@@ -23,7 +23,7 @@ SECTION_TITLES = {section["id"]: section["title"] for section in SECTIONS}
 LEVEL_NAMES = {"error": "错误", "warning": "提醒", "success": "成功", "info": "信息"}
 OPERATION_NAMES = {
     "scan": "扫描全部单元", "scan_unit": "扫描当前单元", "run": "批量处理选中任务",
-    "quick": "处理当前页", "restart": "重启浏览器", None: "无（空闲或启动阶段）",
+    "quick": "处理当前页", "rescore": "重新查分", "restart": "重启浏览器", None: "无（空闲或启动阶段）",
 }
 
 # 登录/会话、启动/环境类关键词：无论当前处于哪个操作，都归到「启动与登录」区。
@@ -47,7 +47,7 @@ def classify_section(message, *, operation=None, ready=False, fallback="startup"
         return "startup"
     if operation in ("scan", "scan_unit"):
         return "scan"
-    if operation in ("run", "quick"):
+    if operation in ("run", "quick", "rescore"):
         return "task"
     if not ready:
         return "startup"

@@ -35,6 +35,7 @@ class OfflineDriverResolutionTests(unittest.TestCase):
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(patch.object(app, 'ensure_writable_temp_dir', return_value=''))
         self.enterContext(patch.dict(os.environ, {}, clear=False))
+        os.environ['LOCALAPPDATA'] = self.enterContext(tempfile.TemporaryDirectory())
         os.environ.pop('SE_OFFLINE', None)
         self.bot = _make_bot()
         self.enterContext(patch.object(app.UCampusBot, '_persistent_profile_dir', return_value='PROFILE'))
@@ -89,17 +90,47 @@ class OfflineDriverResolutionTests(unittest.TestCase):
 
 
 class PersistentProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.appdata = self.enterContext(tempfile.TemporaryDirectory())
+        self.program = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {'LOCALAPPDATA': self.appdata}))
+        self.enterContext(patch.object(app, 'BASE_DIR', self.program))
+
     def test_profile_dir_is_separate_per_account_and_browser(self):
-        with tempfile.TemporaryDirectory() as root, patch.object(app, 'BASE_DIR', root):
-            first = _make_bot(CHROME, 'Alice')._persistent_profile_dir()
-            same = _make_bot(CHROME, ' alice ')._persistent_profile_dir()
-            other_account = _make_bot(CHROME, 'bob')._persistent_profile_dir()
-            other_browser = _make_bot(EDGE, 'alice')._persistent_profile_dir()
-            self.assertEqual(first, same)
-            self.assertNotEqual(first, other_account)
-            self.assertNotEqual(first, other_browser)
-            self.assertTrue(os.path.isdir(first))
-            self.assertNotIn('alice', first.lower())
+        first = _make_bot(CHROME, 'Alice')._persistent_profile_dir()
+        same = _make_bot(CHROME, ' alice ')._persistent_profile_dir()
+        other_account = _make_bot(CHROME, 'bob')._persistent_profile_dir()
+        other_browser = _make_bot(EDGE, 'alice')._persistent_profile_dir()
+        self.assertEqual(first, same)
+        self.assertNotEqual(first, other_account)
+        self.assertNotEqual(first, other_browser)
+        self.assertTrue(os.path.isdir(first))
+        self.assertNotIn('alice', first.lower())
+
+    def test_profile_lives_in_local_appdata_not_program_folder(self):
+        # 重新打包会清空程序文件夹，登录会话必须放在用户数据目录才能保留。
+        path = _make_bot()._persistent_profile_dir()
+        expected_root = os.path.join(self.appdata, 'UnipusAI-Helper', 'browser_profile')
+        self.assertEqual(os.path.dirname(path), expected_root)
+        self.assertFalse(os.path.exists(os.path.join(self.program, 'browser_profile')))
+
+    def test_unwritable_local_appdata_falls_back_to_program_folder(self):
+        blocker = os.path.join(self.appdata, 'UnipusAI-Helper')
+        with open(blocker, 'w', encoding='utf-8') as handle:
+            handle.write('not a directory')
+        path = _make_bot()._persistent_profile_dir()
+        self.assertTrue(path.startswith(os.path.join(self.program, 'browser_profile')))
+
+    def test_driver_cache_lives_in_local_appdata(self):
+        os.environ.pop('SE_CACHE_PATH', None)
+        bot = _make_bot()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(app, 'ensure_writable_temp_dir', return_value=''), \
+                patch.object(bot, '_start_browser', return_value=object()):
+            bot._create_driver()
+        self.assertEqual(os.environ['SE_CACHE_PATH'],
+                         os.path.join(self.appdata, 'UnipusAI-Helper', 'selenium_cache'))
+        self.assertTrue(os.path.isdir(os.environ['SE_CACHE_PATH']))
 
     def test_persistent_profile_is_not_deleted_on_quit(self):
         fake_driver = MagicMock(spec=['quit', 'set_page_load_timeout', 'set_script_timeout', 'execute_cdp_cmd'])

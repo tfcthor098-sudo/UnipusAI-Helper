@@ -296,6 +296,7 @@ def task_score_presentation(task):
         hint = {
             "records": "分数来自平台学习记录。",
             "player": "分数来自答题页面。",
+            "page": "分数来自任务页面（重新查分）；平台学习记录可能尚未同步。",
         }.get(task.get("scoreSource"), "已读取到分数。")
         if task["scored"] is False:
             hint += "平台将此任务标为不计分。"
@@ -507,6 +508,7 @@ class NativeBridge(QObject):
         statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "unknown": "待确认"}
         rows = [dict(t, taskId=t["id"], chosen=t["selected"], isRequired=t["required"],
                      statusName=("低分·无法重做" if t.get("redo_unavailable") else
+                                 "低分·入口未确认" if t.get("redo_unconfirmed") else
                                  "低分" if t.get("score_abnormal") and t["status"] == "done" else
                                  statuses.get(t["status"], "待确认")),
                      redoUnavailable=bool(t.get("redo_unavailable")),

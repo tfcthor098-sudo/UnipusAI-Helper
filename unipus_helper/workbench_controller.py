@@ -20,7 +20,8 @@ from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
 from .log_sections import (build_incident_report, classify_section, environment_lines,
                            scrub_paths, section_title)
-from .task_grading import selectable_task, task_score_diagnostic
+from .task_grading import (confirm_task_score, keeps_confirmed_score, refresh_score_display, selectable_task,
+                           task_score_diagnostic)
 
 
 def log_level(message):
@@ -313,6 +314,7 @@ class WorkbenchController(CourseCatalogMixin):
                       "score_abnormal": self._is_low_score_task(t, redo_threshold),
                       "redo_selectable": self._is_redo_candidate(t, redo_threshold),
                       "redo_unavailable": bool(t.get("redo_unavailable")),
+                      "redo_unconfirmed": bool(t.get("redo_unconfirmed")),
                       "progress": t.get("progress"), "status": t.get("status", "unknown"),
                       "selected": t["id"] in self._selected, "questionDetails": details,
                       "questionCoverage": coverage}
@@ -420,12 +422,12 @@ class WorkbenchController(CourseCatalogMixin):
         return {"ok": True}
 
     def start_action(self, action):
-        if action not in ("scan", "scan_unit", "run", "quick"):
+        if action not in ("scan", "scan_unit", "run", "quick", "rescore"):
             return {"ok": False, "error": "无法识别此操作。"}
         with self._lock:
             if self._closed.is_set() or not self._ready or self._operation:
                 return {"ok": False, "error": "请等待登录或当前操作完成。"}
-            if action == "run" and not self._selected:
+            if action in ("run", "rescore") and not self._selected:
                 return {"ok": False, "error": "请先选择至少一项任务。"}
             self._operation = action
             self._error = ""
@@ -437,7 +439,8 @@ class WorkbenchController(CourseCatalogMixin):
             self._stop_requested.clear()
             if self.solver:
                 self.solver.clear_stop()
-            self._status = "正在扫描" if action.startswith("scan") else "正在处理"
+            self._status = ("正在扫描" if action.startswith("scan")
+                            else "正在查分" if action == "rescore" else "正在处理")
             self._worker = threading.Thread(target=self._run_operation, args=(action,),
                                             daemon=True, name="course-operation")
             self._worker.start()
@@ -468,6 +471,10 @@ class WorkbenchController(CourseCatalogMixin):
                         self._log_missing_score(task, "扫描")
                 else:
                     self._add_log("扫描已停止。", "warning", section="scan")
+            elif action == "rescore":
+                with self._lock:
+                    selected = [t for t in self._tasks if t["id"] in self._selected]
+                self._rescore_tasks(selected)
             else:
                 if action == "run":
                     with self._lock:
@@ -507,11 +514,11 @@ class WorkbenchController(CourseCatalogMixin):
             with self._lock:
                 self._operation = None
 
-    def _refresh_task_grades(self, *, selected_tasks=()):
+    def _refresh_task_grades(self, *, selected_tasks=(), only_selected=False):
         if self._closed.is_set() or self._stop_requested.is_set() or self.solver._should_stop():
             return
         with self._lock:
-            tasks = list(self._tasks)
+            tasks = list(selected_tasks) if only_selected else list(self._tasks)
         selected_ids = {task['id'] for task in selected_tasks}
         confirmed = 0
         not_scored = 0
@@ -524,7 +531,17 @@ class WorkbenchController(CourseCatalogMixin):
                 with self._lock:
                     previous_score = task.get('score')
                     task.update(updates)
+                    refresh_score_display(task)
                 selected = task['id'] in selected_ids
+                record_score = updates.get('record_score')
+                if 'score' not in updates and keeps_confirmed_score(task, record_score) \
+                        and record_score is not None:
+                    confirmed += 1
+                    if selected and record_score != task['score']:
+                        self._add_log(f"学习记录仍为 {record_score:g} 分（平台未同步），"
+                                      f"保留答题页面显示的 {task['score']:g} 分：{self._score_task_location(task)}",
+                                      'info', section="task")
+                    continue
                 if 'score' in updates:
                     confirmed += 1
                     if selected and updates['score'] != previous_score:
@@ -547,6 +564,69 @@ class WorkbenchController(CourseCatalogMixin):
         if unavailable:
             self._add_log("部分学习记录暂未读取成功，已保留已有成绩。可稍后重新扫描课程。", "warning",
                           section="task")
+
+    def _rescore_tasks(self, tasks):
+        """重新查分：先刷新学习记录，再逐个打开任务页面读取页面显示的分数（只读，不作答）。"""
+        total = len(tasks)
+        self._add_log(f"开始重新查分：共 {total} 项任务。先读取平台学习记录，再逐个打开任务页面核对分数。",
+                      section="task")
+        self._refresh_task_grades(selected_tasks=tasks, only_selected=True)
+        threshold = getattr(getattr(self.solver, "config", None), "score_threshold", 80)
+        updated = unchanged = failed = skipped = 0
+        home_url = ""
+        for index, task in enumerate(tasks, 1):
+            if self._closed.is_set() or self._stop_requested.is_set() or self.solver._should_stop():
+                break
+            with self._lock:
+                self._status = f"正在查分 {index}/{total}"
+            location = self._score_task_location(task)
+            if task.get("is_scored") is False:
+                skipped += 1
+                self._add_log(f"重新查分：{location} 不计分，跳过。", section="task")
+                continue
+            home_url = task.get("_directory_url") or home_url
+            try:
+                score, detail = self.solver.read_task_page_score(task, task.get("_directory_url") or "")
+            except Exception as exc:
+                if self.solver._is_fatal_driver_error(exc) or self.solver._is_window_closed_error(exc):
+                    raise
+                score, detail = None, f"{type(exc).__name__}: {str(exc).splitlines()[0][:80] if str(exc) else ''}"
+            if score is None:
+                failed += 1
+                current = task.get("score")
+                kept = f"保留当前 {current:g} 分" if type(current) in (int, float) else "仍无分数"
+                self._add_log(f"重新查分：{location} 未能从任务页面读到分数（{detail}），{kept}。",
+                              "warning", section="task")
+                continue
+            with self._lock:
+                previous = task.get("score")
+                record = task.get("record_score")
+                confirm_task_score(task, score, "page")
+                task["score_state"] = None
+                task["score_reason"] = None
+                refresh_score_display(task)
+                task["score_abnormal"] = self._is_redo_candidate(task, threshold)
+            note = (f"；学习记录仍为 {record:g} 分，平台未同步" if type(record) in (int, float) and record != score
+                    else "")
+            note += f"；{detail}" if detail else ""
+            if previous != score:
+                updated += 1
+                before = f"{previous:g} 分" if type(previous) in (int, float) else "无分数"
+                self._add_log(f"重新查分更新：{location}，{before} → {score:g} 分（任务页面{note}）。",
+                              "success", section="task")
+            else:
+                unchanged += 1
+                self._add_log(f"重新查分：{location}，任务页面显示 {score:g} 分，与当前一致{note}。",
+                              section="task")
+        stopped = self._stop_requested.is_set() or self.solver._should_stop()
+        self._add_log(f"重新查分{'已停止' if stopped else '完成'}：更新 {updated} 项，一致 {unchanged} 项，"
+                      f"未读到 {failed} 项，不计分跳过 {skipped} 项。",
+                      "warning" if failed or stopped else "success", section="task")
+        if home_url and not self._closed.is_set():
+            try:
+                self.driver.get(home_url)
+            except Exception:
+                pass
 
     @staticmethod
     def _score_task_location(task):
@@ -621,7 +701,10 @@ class WorkbenchController(CourseCatalogMixin):
                 self._already_completed += 1
             else:
                 self._newly_completed += 1
-        self._add_log(f"任务无法重做，已结束并继续后续任务：{task.get('l1_title', '')}", "warning")
+        if task.get("redo_unconfirmed"):
+            self._add_log(f"重做入口未确认，已保留原成绩并结束当前处理：{task.get('l1_title', '')}", "warning")
+        else:
+            self._add_log(f"平台限制重做，已保留原成绩并结束当前处理：{task.get('l1_title', '')}", "warning")
 
     @staticmethod
     def _is_redo_candidate(task, threshold):
