@@ -587,6 +587,103 @@ def blank_cjk_hints(q: "Question") -> List[str]:
     return hints if len(hints) == count else []
 
 
+# 「补全句子翻译」：英文句子里有横线，横线后括注中文，只需提交横线处的英文。
+# 例：1. ________ (政府正在探索······的可行性) implementing new policies to ...
+PARTIAL_TRANSLATION_BLANK_PATTERN = re.compile(
+    r'(?:_{3,}|＿{2,})\s*(?:[（(]\s*([^（）()\n]*[一-龥][^（）()\n]*?)\s*[）)])?'
+)
+PARTIAL_TRANSLATION_DIRECTION_PATTERN = re.compile(
+    r'complet\w*\s+(?:the\s+)?(?:following\s+)?sentences?\b[^\n]{0,80}?translat', re.I
+)
+_PARTIAL_WORD_PATTERN = re.compile(r"[A-Za-z0-9]+(?:['’][A-Za-z]+)*")
+_SENTENCE_END_CHARS = '.!?;:。！？；：'
+
+
+def partial_translation_blanks(text: str) -> List[Dict[str, str]]:
+    """识别英文句中「横线 + 中文括注」的补全翻译空，返回每个空的左右英文上下文和中文提示。"""
+    text = text or ''
+    matches = list(PARTIAL_TRANSLATION_BLANK_PATTERN.finditer(text))
+    if not matches or not any(match.group(1) for match in matches):
+        return []
+    blanks = []
+    for index, match in enumerate(matches):
+        left_start = matches[index - 1].end() if index else 0
+        right_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        left = text[left_start:match.start()]
+        right = text[match.end():right_end]
+        left = left[left.rfind('\n') + 1:]
+        newline = right.find('\n')
+        if newline >= 0:
+            right = right[:newline]
+        if index == 0:
+            left = re.sub(r'^\s*\d{1,2}\s*[.、)）]\s*', '', left)
+        blanks.append({
+            'left': left.strip(),
+            'right': right.strip(),
+            'hint': (match.group(1) or '').strip(),
+        })
+    context = ' '.join(f"{blank['left']} {blank['right']}" for blank in blanks)
+    if len(_PARTIAL_WORD_PATTERN.findall(context)) < 2:
+        return []
+    return blanks
+
+
+def _find_word_sequence(words: List[str], needle: List[str], start: int = 0) -> Optional[int]:
+    width = len(needle)
+    if not width:
+        return None
+    for pos in range(start, len(words) - width + 1):
+        if words[pos:pos + width] == needle:
+            return pos
+    return None
+
+
+def trim_partial_translation_answer(text: str, answer: str) -> str:
+    """模型若把整句都写出来，按题干已给出的英文去掉前后文，只保留横线处的内容。"""
+    blanks = partial_translation_blanks(text)
+    if len(blanks) != 1 or not (answer or '').strip():
+        return answer
+    spec = blanks[0]
+    value = CJK_HINT_PATTERN.sub(' ', answer).strip().strip('"“”\'‘’')
+    value = re.sub(r'\s+', ' ', value).strip()
+    value = re.sub(r'^\d{1,2}\s*[.、)）]\s*', '', value)
+    spans = list(_PARTIAL_WORD_PATTERN.finditer(value))
+    if not spans:
+        return answer
+
+    def norm(word: str) -> str:
+        return word.lower().replace('’', "'")
+
+    words = [norm(span.group()) for span in spans]
+    left_words = [norm(word) for word in _PARTIAL_WORD_PATTERN.findall(spec['left'])]
+    right_words = [norm(word) for word in _PARTIAL_WORD_PATTERN.findall(spec['right'])]
+
+    start_idx = 0
+    if left_words:
+        width = min(len(left_words), 4)
+        tail = left_words[-width:]
+        pos = _find_word_sequence(words, tail)
+        if pos is not None and pos + width < len(words) and (
+                width >= 3 or (pos == 0 and width == len(left_words))):
+            start_idx = pos + width
+
+    end_idx = len(words)
+    if right_words:
+        width = min(len(right_words), 4)
+        head = right_words[:width]
+        pos = _find_word_sequence(words, head, start_idx + 1)
+        if pos is not None and (width >= 3 or (width == len(right_words) and pos + width == len(words))):
+            end_idx = pos
+
+    trimmed = value[spans[start_idx].start():spans[end_idx - 1].end()].strip()
+    if not trimmed:
+        return answer
+    left = spec['left']
+    if (not left or left[-1] in _SENTENCE_END_CHARS) and trimmed[0].isalpha():
+        trimmed = trimmed[0].upper() + trimmed[1:]
+    return trimmed
+
+
 def _normalize_vocab_key(text: str) -> str:
     value = (text or '').strip()
     value = re.sub(r'[（(].*?[)）]', '', value)
@@ -5052,7 +5149,14 @@ class PromptBuilder:
                 target_lang = 'zh' if not CJK_CHAR_PATTERN.search(q_text) else 'generic'
 
         multi_item = multi_text or len(q.inputs) > 1
-        if target_lang == 'en':
+        if partial_translation_blanks(q_text) or (
+                PARTIAL_TRANSLATION_DIRECTION_PATTERN.search(combined_dir)
+                and PARTIAL_TRANSLATION_BLANK_PATTERN.search(q_text)):
+            suffix = "按题号分别编号输出" if multi_item else "不要带题号"
+            lines.append("   （补全句子翻译题：横线处填括号里中文对应的英文。"
+                         "只输出横线处要填的英文，不要重复题干里已给出的英文，不要输出整句，也不要带中文或括号；"
+                         f"要与横线前后的英文语法衔接，横线在句首时首字母大写，末尾不加句号，{suffix}）")
+        elif target_lang == 'en':
             suffix = "请按题号分别编号输出" if multi_item else "不要保留中文原文或题号"
             lines.append(f"   （翻译题：把原文完整翻译成英文，只输出英文译文，{suffix}）")
         elif target_lang == 'zh':
@@ -6386,6 +6490,11 @@ class AnswerExecutor:
 
         if ans and q.q_type == QuestionType.MY_VOICE_TEXT:
             ans = self._limit_text_answer(ans, 500)
+        if ans and q.q_type == QuestionType.TEXT and not getattr(self, '_exact_official_mode', False):
+            trimmed = trim_partial_translation_answer(q.text, ans)
+            if trimmed != ans:
+                print(f"\t题{q.number}: 补全句子翻译只提交横线部分，已去掉题干原有英文")
+                ans = trimmed
 
         print(f"\t题{q.number}: {ans[:60]}..." if ans else f"\t题{q.number}: (空)")
 
