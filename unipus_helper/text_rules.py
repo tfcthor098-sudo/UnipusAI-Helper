@@ -177,6 +177,12 @@ def trim_partial_translation_answer(text: str, answer: str) -> str:
     return trimmed
 
 
+def link_label(text: str, number: bool = True) -> str:
+    """去掉连线题提示/选项前的序号（拆分第 2 步从 PublishQuestionParser._link_label 原样提出）。"""
+    pattern = r'^\s*\d{1,2}\s*[.、:：)）]\s+' if number else r'^\s*[A-Za-z]\s*[.、:：)）]\s+'
+    return re.sub(pattern, '', text or '').strip()
+
+
 REDO_LABELS = (
     '重做', '重新做题', '重答', '重新作答', '再次作答', '重新答题', '再次答题',
     '重新提交', '再次提交', '重新交卷', '再次交卷', '重新测试', '再次测试',

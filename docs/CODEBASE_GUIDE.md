@@ -30,12 +30,20 @@ UnipusAI_Helper.py (__main__)
 
 | 位置 | 主要职责 | 常见修改场景 |
 | --- | --- | --- |
-| `UnipusAI_Helper.py` | 主程序入口 `start_application()`；题目模型、解析策略、提示构造、答案执行；音视频/讨论等处理器；批量求解 `AISolver`；发布型播放器适配 | 题型识别、答案生成/填入、提交确认、重做、媒体处理 |
+| `UnipusAI_Helper.py` | 主程序入口 `start_application()`；答案执行 `AnswerExecutor`；音视频/讨论等处理器；批量求解 `AISolver`；发布型播放器适配（`Publish*`）。已搬走的名字都保留转发导入，`UnipusAI_Helper.X` 仍可用 | 题型识别、答案生成/填入、提交确认、重做、媒体处理 |
 | `unipus_helper/app_runtime.py` | 公共运行时：`BASE_DIR`、`ensure_writable_temp_dir()`、`_selenium_offline_env()`、`gui_log_queue`、`logger`/`setup_logging()`、`APP_VERSION`、`DEBUG_MODE`、`Config`、`_parse_auth_token()` | 配置字段/校验、日志初始化、临时目录、版本号；`DEBUG_MODE` 要读 `app_runtime.DEBUG_MODE`（`Config.from_json` 改写的是这里） |
 | `unipus_helper/ucampus_bot.py` | 登录与课程浏览器：`UCampusBot`（启动工作台、按账号创建浏览器、`_login()`、会话 cookie 保存/恢复、SSO 过期判断）和 `PopupWatcher` | 浏览器打不开、登录失败、会话恢复、弹窗处理 |
 | `unipus_helper/web_helper.py` | 页面选择器 `Selectors` 与通用 DOM 操作 `WebDriverHelper`（查找、点击、输入、聚焦） | 通用点击/输入不稳定 |
 | `unipus_helper/sso_scripts.py` | SSO 登录页常量与脚本：`SSO_LOGIN_HOSTS`、`SSO_PAGE_BROKEN_JS`、`SSO_AUTOFILL_JS`（`AISolver._SSO_*` 是同一对象） | 登录页损坏判断、自动填表 |
-| `unipus_helper/page_scripts.py` | 注入课程页面的 JS 常量（目前只有 `BACKGROUND_GUARD_JS`、`RECORD_MIC_BOOTSTRAP_JS`，第 2 步再并入其余） | 后台可见性守卫、录音麦克风注入 |
+| `unipus_helper/page_scripts.py` | 注入课程页面的 JS 常量与页面元素小工具：`BACKGROUND_GUARD_JS`、`RECORD_MIC_BOOTSTRAP_JS`/`RECORD_MIC_JS`、下拉菜单（`find_dropdown_triggers`、`_open_dropdown_for_trigger`、`_dismiss_open_dropdowns`、`_visible_dropdown_options`）、选中态/可见性（`_is_selected_css_classes`、`_is_element_visible`）、词汇卡 `VOCAB_*_JS`、录音按钮与状态（`find_record_buttons`、`RECORD_*_JS`、`ORAL_ALOUD_STATE_JS`）、`PAGE_SCORE_JS` | 后台可见性守卫、录音麦克风注入、下拉菜单打不开/选不中、录音按钮找不到、页面得分读取 |
+| `unipus_helper/question_models.py` | 题目数据模型 `QuestionType`、`Option`、`Question` | 新增题型、题目字段 |
+| `unipus_helper/text_rules.py` | 纯文本规则：中文提示（`extract_cjk_hints`、`blank_cjk_hints`）、表达库题 `is_expression_bank_question`、半句翻译（`partial_translation_blanks`、`trim_partial_translation_answer`）、连线题序号清理 `link_label`、重做按钮文字（`REDO_LABELS`、`_is_redo_label`） | 提示/翻译题答案裁剪、重做按钮文字识别 |
+| `unipus_helper/question_parser.py` | 一般播放器解析入口 `QuestionParser`（`strategies` 顺序、`parse_all()` 容器筛选）；基类 `QuestionParserStrategy` 在 `parser_base.py` | 题目识别错类型、漏题、重复题 |
+| `unipus_helper/parser_strategies.py` | 各题型 `*Strategy`（`can_parse()`/`parse()`）：选择、选词填空、填空、听写、下拉、匹配、录音/跟读/配音、讨论、词汇卡等 | 某一题型解析错误 |
+| `unipus_helper/prompt_builder.py` | `PromptBuilder`：按题型组织发给模型的提示词 | AI 答案格式或内容不对 |
+| `unipus_helper/ai_client.py` | `OpenAICompatibleClient`：模型请求、材料上下文、重试 | 模型请求失败、上下文丢失 |
+| `unipus_helper/tts.py` | `TTSEngine`、`SAPI_TTS_SCRIPT`：录音题用的文本转语音 | TTS 合成失败、声音选择 |
+| `unipus_helper/vocabulary.py` | `VocabularyStore`、`_similarity`：词汇题本地词表 | 词汇题匹配 |
 | `unipus_helper/accounts.py` | 「账号管理」保存的账号（账号、密码、备注）读写、校验与旧版 `config.json` 账号一次性导入 | 账号保存、去重、导入问题 |
 | `unipus_helper/native_ui.py` | 配置读写与校验、Qt 模型、Python/QML 桥接、原生窗口启动 | 配置保存、界面状态与后端不同步、Qt 启动问题 |
 | `unipus_helper/workbench_controller.py` | 工作台状态、任务选择、异步扫描/执行、停止/重启、日志与脱敏 | 任务调度、停止后续跑、状态/日志不一致、浏览器重启 |
@@ -60,7 +68,7 @@ UnipusAI_Helper.py (__main__)
 
 - 配置与浏览器生命周期（已移到 `unipus_helper/app_runtime.py`、`unipus_helper/ucampus_bot.py`）：`Config`、`UCampusBot._ensure_environment()`、`_create_driver()`、`_login()`、`start()`。拆分过渡期 `UCampusBot.solver_cls`（= `AISolver`）和 `UCampusBot.app_globals`（= 主模块 `globals()`）由主模块注入，子模块不得 `import UnipusAI_Helper`。
 - 题目数据结构：`QuestionType`、`Option`、`Question`。解析器产出 `Question`，执行器根据 `q_type` 分派；改题型时应同时检查解析、提示/答案来源、执行和提交。
-- 一般播放器：`QuestionParser.strategies` 定义解析策略的优先顺序；各策略实现 `can_parse()` / `parse()`。`PromptBuilder` 组织发给模型的内容，`OpenAICompatibleClient.ask()` 发起模型请求，`AnswerExecutor.execute()` 和对应 `_fill_*()` 实际操作 DOM。
+- 一般播放器：`QuestionParser.strategies`（`unipus_helper/question_parser.py`）定义解析策略的优先顺序；各策略在 `unipus_helper/parser_strategies.py` 实现 `can_parse()` / `parse()`。`PromptBuilder`（`unipus_helper/prompt_builder.py`）组织发给模型的内容，`OpenAICompatibleClient.ask()`（`unipus_helper/ai_client.py`）发起模型请求，`AnswerExecutor.execute()` 和对应 `_fill_*()`（仍在主模块）实际操作 DOM。
 - 发布型播放器：`PublishPlayer` / `PublishFrameContext` 管 iframe；`PublishQuestionParser` 解析题组；`PublishAnswerExecutor` 处理选择、填空、匹配、录音与提交。
 - 特殊内容：`ContentHandler` 及 `AudioHandler`、`VideoHandler`、`DiscussionBoardHandler`、`SelfCheckHandler`、`FlashcardHandler` 负责不适合一般问答流程的页面。
 - 总调度：`AISolver.process_selected_tabs()` 处理批量任务和低分重做；`_process_selected_tab()` 导航到单个任务；`_process_current_tab_content()` 处理一般播放器当前内容；`_process_publish_content()` / `_publish_process_quiz()` 处理发布型内容；`solve_current_page()` 是当前页快捷处理入口。
@@ -79,7 +87,7 @@ UnipusAI_Helper.py (__main__)
 | AI 答案内容不对或缺少材料上下文 | `PromptBuilder` 的题型构造 -> `OpenAICompatibleClient.ask()` -> `AISolver` 的阅读/音视频上下文准备与官方答案回退选择 |
 | 答案正确但网页没有正确填入 | 一般页面看 `AnswerExecutor.execute()` 和对应 `_fill_*()`；发布型页面看 `PublishAnswerExecutor` 对应填答方法；重点确认 `Question` 中的 DOM 元素、选项字母与空位顺序 |
 | 已填答但提交失败/未确认完成 | 对应播放器执行器的提交方法 -> `AISolver._wait_for_submit_complete()`、页面变化/提交确认逻辑；结合日志确认是按钮、异步评分还是网络状态问题 |
-| 录音、跟读、口语、TTS 或音视频异常 | `AnswerExecutor` 的录音方法与主程序 `TTSEngine` / `VideoHandler` -> `unipus_helper/audio_recognizer.py` -> `unipus_helper/record_skip.py` |
+| 录音、跟读、口语、TTS 或音视频异常 | `AnswerExecutor` 的录音方法、`unipus_helper/tts.py` 的 `TTSEngine`、`unipus_helper/page_scripts.py` 的录音 JS 与主程序 `VideoHandler` -> `unipus_helper/audio_recognizer.py` -> `unipus_helper/record_skip.py` |
 | 任务被错误标记完成、未完成或反复重做 | `AISolver.process_selected_tabs()` 的返回状态与回调 -> `AISolver._score_is_abnormal()` / `_read_task_score()` -> `WorkbenchController._task_done()` / `_task_skipped()` |
 | 界面按钮、列表、筛选或日志异常 | `unipus_helper/qml/Main.qml` 和相关 QML 组件 -> `NativeBridge` -> `WorkbenchController`；确认界面桥接传入的 action、ID、状态字段一致 |
 | 官方答案接口异常 | `unipus_helper/answer_api.py` 的 `OfficialAnswerProvider.prepare()`、答案结构转换/缓存 -> `AISolver._answer_api_*()` 的页面对齐和回退 |
