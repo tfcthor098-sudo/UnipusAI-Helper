@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-10
 - **分支 / 基线提交**：`feat/fast-startup-and-study-features` @ `d99046d`
-- **工作区状态**：未提交（待用户确认后单独提交）
+- **工作区状态**：已提交 `f0f7168`
 - **记录人**：Claude
 - **方案**：[../plans/2026-12-10_split-01_runtime-and-login.md](../plans/2026-12-10_split-01_runtime-and-login.md)；下一步：[../plans/2026-12-10_split-02_parsing-prompt-ai.md](../plans/2026-12-10_split-02_parsing-prompt-ai.md)
 
@@ -64,7 +64,7 @@
 
 ## 5. 后续注意事项与待办
 
-- 第 2 步之前先提交本步。第 2~4 步方案里的行号都已失效，动手前用 `grep -n` 重新定位。
+- 本步已提交 `f0f7168`。第 2~4 步方案里的行号都已失效，动手前用 `grep -n` 重新定位。
 - **`DEBUG_MODE` 规则**：以后任何模块要读调试开关，都写 `app_runtime.DEBUG_MODE`，不要 `from ... import DEBUG_MODE`。第 2、3 步搬 `OpenAICompatibleClient`、`PublishAnswerExecutor` 时，这 9 处已经是 `app_runtime.DEBUG_MODE`，新模块需要 `from unipus_helper import app_runtime`。
 - 第 2 步把其余页面 JS 常量并入已有的 `unipus_helper/page_scripts.py`（目前只有两段）。
 - 第 4 步 `AISolver` 搬走后：去掉主模块末尾的 `UCampusBot.solver_cls = AISolver`，`ucampus_bot.py` 改为直接 import `AISolver`；`app_globals` 视情况保留或改为显式传字典；顺手清理主模块里已不用的导入。
