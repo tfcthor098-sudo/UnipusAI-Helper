@@ -6,7 +6,9 @@
 
 ## 项目概览
 
-UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，以 Selenium 控制 Edge 或 Chrome 中的 U 校园页面，可调用 OpenAI 兼容模型，也可尝试获取平台官方答案。课程扫描、界面、配置、浏览器适配、公共运行时和登录/浏览器生命周期等职责已拆到 `unipus_helper/`；题目解析、答题执行、新版课程（Publish）适配和内容处理器也已拆出；根目录的 `UnipusAI_Helper.py` 只剩批量求解 `AISolver` 和入口 `start_application()`（按 `docs/plans/2026-12-10_split-0*.md` 分四步拆分，第 1~3 步已完成，第 4 步拆 `AISolver`）。搬走的名字在主模块里都有转发导入，`from UnipusAI_Helper import X` 仍可用。
+UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，以 Selenium 控制 Edge 或 Chrome 中的 U 校园页面，可调用 OpenAI 兼容模型，也可尝试获取平台官方答案。课程扫描、界面、配置、浏览器适配、公共运行时和登录/浏览器生命周期等职责已拆到 `unipus_helper/`；题目解析、答题执行、新版课程（Publish）适配和内容处理器也已拆出；批量求解 `AISolver` 按职责拆成 mixin，放在 `unipus_helper/solver/`。根目录的 `UnipusAI_Helper.py` 只剩入口 `start_application()`、转发导入和 `UCampusBot.app_globals = globals()`（按 `docs/plans/2026-12-10_split-0*.md` 分四步拆分，**已全部完成**）。搬走的名字在主模块里都有转发导入，`from UnipusAI_Helper import X` 仍可用。
+
+**先看哪个文件**：任务流程问题先看 `unipus_helper/solver/` 下对应的 mixin（见下方「AISolver 方法分布」）；题目解析看 `question_parser.py` / `parser_strategies.py`（新版课程看 `publish/parser.py`）；填答看 `answer_executor.py`（新版课程看 `publish/executor.py`）；登录与浏览器看 `ucampus_bot.py`；界面与任务调度看 `workbench_controller.py` 和 `qml/`。
 
 ## 从启动到提交
 
@@ -24,13 +26,14 @@ UnipusAI_Helper.py (__main__)
   -> AnswerExecutor -> 填答、提交、确认完成
 ```
 
-发布型（ipublish / 新版）页面有单独处理链（都在 `unipus_helper/publish/`）：`PublishQuestionParser`（`parser.py`）解析题组，`PublishAnswerExecutor`（`executor.py`）填答和提交，`AISolver._process_publish_content()` / `_publish_process_quiz()` 驱动流程。一般播放器和发布型播放器的 DOM、题目分组与提交方式不同；排查时先确认当前页面类型，不要把一条路径的修复直接套到另一条。
+发布型（ipublish / 新版）页面有单独处理链（都在 `unipus_helper/publish/`）：`PublishQuestionParser`（`parser.py`）解析题组，`PublishAnswerExecutor`（`executor.py`）填答和提交，`AISolver._process_publish_content()`（`solver/publish_flow.py`）/ `_publish_process_quiz()`（`solver/publish_quiz.py`）驱动流程。一般播放器和发布型播放器的 DOM、题目分组与提交方式不同；排查时先确认当前页面类型，不要把一条路径的修复直接套到另一条。
 
 ## 目录与模块
 
 | 位置 | 主要职责 | 常见修改场景 |
 | --- | --- | --- |
-| `UnipusAI_Helper.py` | 主程序入口 `start_application()`；批量求解 `AISolver`（任务调度、Publish 流程驱动、提交确认、重做、媒体预处理）。已搬走的名字都保留转发导入，`UnipusAI_Helper.X` 仍可用；文件末尾设置拆分过渡期注入点 | 任务流程、提交确认、重做、媒体处理 |
+| `UnipusAI_Helper.py` | 主程序入口 `start_application()`；已搬走的名字都保留转发导入，`UnipusAI_Helper.X` 仍可用；设置 `UCampusBot.app_globals = globals()` | 启动参数、启动失败提示 |
+| `unipus_helper/solver/` | 批量求解 `AISolver`（`solver.py`）及其 9 个 mixin，方法分布见下方「AISolver 方法分布」 | 任务流程、提交确认、重做、媒体处理 |
 | `unipus_helper/app_runtime.py` | 公共运行时：`BASE_DIR`、`ensure_writable_temp_dir()`、`_selenium_offline_env()`、`gui_log_queue`、`logger`/`setup_logging()`、`APP_VERSION`、`DEBUG_MODE`、`Config`、`_parse_auth_token()` | 配置字段/校验、日志初始化、临时目录、版本号；`DEBUG_MODE` 要读 `app_runtime.DEBUG_MODE`（`Config.from_json` 改写的是这里） |
 | `unipus_helper/ucampus_bot.py` | 登录与课程浏览器：`UCampusBot`（启动工作台、按账号创建浏览器、`_login()`、会话 cookie 保存/恢复、SSO 过期判断）和 `PopupWatcher` | 浏览器打不开、登录失败、会话恢复、弹窗处理 |
 | `unipus_helper/web_helper.py` | 页面选择器 `Selectors` 与通用 DOM 操作 `WebDriverHelper`（查找、点击、输入、聚焦） | 通用点击/输入不稳定 |
@@ -69,16 +72,33 @@ UnipusAI_Helper.py (__main__)
 | `unipus_helper/qml/` | QML 主工作台、任务列表、日志、配置窗口、主题与图标 | 布局、文字、交互、样式问题；主窗口看 `Main.qml`，配置窗口看 `ConfigEditor.qml` |
 | `tests/` | 离线单元测试、回归测试和 QML 冒烟测试 | 新行为的回归验证；按对应功能选择测试文件 |
 
-## 主程序中的核心边界
+## AISolver 方法分布（`unipus_helper/solver/`）
 
-`UnipusAI_Helper.py` 仍是体量最大的模块（`AISolver`），常见核心符号及其所在模块如下：
+`AISolver` 继承下面的 mixin，所有方法仍挂在 `AISolver` 上，`self.xxx()` 互相调用、`patch.object(AISolver, ...)` 都照常可用。找方法时按名字 `grep -n "def 方法名" unipus_helper/solver/*.py`。
 
-- 配置与浏览器生命周期（已移到 `unipus_helper/app_runtime.py`、`unipus_helper/ucampus_bot.py`）：`Config`、`UCampusBot._ensure_environment()`、`_create_driver()`、`_login()`、`start()`。拆分过渡期 `UCampusBot.solver_cls`（= `AISolver`）和 `UCampusBot.app_globals`（= 主模块 `globals()`）由主模块注入；`unipus_helper.publish.frame`、`unipus_helper.publish.executor`、`unipus_helper.page_waits` 的模块级 `AISolver`（占位 `None`）也由主模块末尾赋值。子模块不得 `import UnipusAI_Helper`。
+| 文件 | 类 | 内容 |
+| --- | --- | --- |
+| `solver.py` | `AISolver` 本体 | `__init__`、停止（`request_stop`/`_should_stop`）、驱动错误判断（`_is_fatal_driver_error`/`_is_window_closed_error`/`_is_driver_timeout_error`）、`_ensure_active_window`、`_run_tracked_tab`、题目进度跟踪 `_track_*`、`_execute_publish_question` |
+| `task_flow.py` | `TaskFlowMixin` | `process_selected_tabs`（批量处理、低分重做）、读分（`_read_task_score`、`read_task_page_score`、`_read_publish_scope_score`）、重做入口（`REDO_ENTRY_JS`、`_prepare_completed_task_redo`、`_prepare_selected_low_score_redo`）、`_click_directory_task`、`_process_selected_tab` |
+| `reading_context.py` | `ReadingContextMixin` | `_answer_chunked_fill`、阅读材料（`_load_reading_context*`、`_ensure_reading_context_for_ai`、`_load_learning_inline`）、词汇（`_vocab`、`_harvest_vocabulary`）、口语稿 `_speaking_script_for`、`_repair_questions` |
+| `page_flow.py` | `PageFlowMixin` | `_process_tab_with_accumulation`、素材预取、排序题对齐、`_process_current_tab_content`（一般播放器当前页）、`solve_current_page`、内容哈希、一二级 Tab、`_handle_confirm_dialog`、`_page_needs_answer` |
+| `answer_api_mixin.py` | `AnswerApiMixin` | 官方答案接口 `_answer_api_*`：准备、转换、对齐、覆盖判断、报告 |
+| `publish_flow.py` | `PublishFlowMixin` | `_is_publish_page`、`_process_publish_content`、任务媒体播放、任务范围与题组遍历（`_publish_prepare_scope`、`_publish_process_next_group`、`_publish_answer_group`）、字幕/转写、AI 题目准备与提示、填空答案整理、翻页 |
+| `publish_quiz.py` | `PublishQuizMixin` | 新版课程测验：`_publish_process_quiz`、`_publish_submit_quiz`、确认弹窗 `_QUIZ_CONFIRM_JS`、进度等待 |
+| `sso_recovery.py` | `SsoRecoveryMixin` | `SSO_*` 常量、`_is_sso_login_url`、`_is_currently_on_sso`、`_recover_sso_login`、损坏页刷新、`_run_sso_autofill` |
+| `media.py` | `MediaMixin` | 转写器释放、看图题截图 `_question_screenshot`、`_preprocess_audio_if_needed` / `_preprocess_video_if_needed`、音视频检测 |
+| `submit_wait.py` | `SubmitWaitMixin` | `_wait_for_submit_complete`、`_find_visible_submit_button`、`_wait_for_content_change` |
+
+注意：方法体里写死的 `AISolver.xxx(...)`（测试会传 `MagicMock(spec=AISolver)` 作 `self` 直接调用，所以不能改成 `type(self).xxx`）在 mixin 模块里按模块全局名 `AISolver` 查找。这些模块和 `publish/frame.py`、`publish/executor.py`、`page_waits.py` 不能在顶层 import `solver.py`（循环导入），模块级 `AISolver` 先占位 `None`，由 `solver.py` 末尾统一赋值。测试里替换名字类的 patch（如 `PublishFrameContext`、`WebDriverWait`、`select_course_unit`）要打到**调用方方法所在的 mixin 模块**。
+
+## 核心边界
+
+- 配置与浏览器生命周期（已移到 `unipus_helper/app_runtime.py`、`unipus_helper/ucampus_bot.py`）：`Config`、`UCampusBot._ensure_environment()`、`_create_driver()`、`_login()`、`start()`。`UCampusBot.solver_cls` 在 `ucampus_bot.py` 里直接 import `AISolver`；`UCampusBot.app_globals`（= 主模块 `globals()`）仍由主模块设置。子模块不得 `import UnipusAI_Helper`。
 - 题目数据结构：`QuestionType`、`Option`、`Question`。解析器产出 `Question`，执行器根据 `q_type` 分派；改题型时应同时检查解析、提示/答案来源、执行和提交。
 - 一般播放器：`QuestionParser.strategies`（`unipus_helper/question_parser.py`）定义解析策略的优先顺序；各策略在 `unipus_helper/parser_strategies.py` 实现 `can_parse()` / `parse()`。`PromptBuilder`（`unipus_helper/prompt_builder.py`）组织发给模型的内容，`OpenAICompatibleClient.ask()`（`unipus_helper/ai_client.py`）发起模型请求，`AnswerExecutor.execute()` 和对应 `_fill_*()`（`unipus_helper/answer_executor.py`）实际操作 DOM。
 - 发布型播放器（`unipus_helper/publish/`）：`PublishPlayer` / `PublishFrameContext`（`frame.py`）管 iframe；`PublishQuestionParser` 解析题组；`PublishAnswerExecutor` 处理选择、填空、匹配、录音与提交。
 - 特殊内容（`unipus_helper/content_handlers.py`）：`ContentHandler` 及 `AudioHandler`、`VideoHandler`、`DiscussionBoardHandler`、`SelfCheckHandler`、`FlashcardHandler` 负责不适合一般问答流程的页面。
-- 总调度：`AISolver.process_selected_tabs()` 处理批量任务和低分重做；`_process_selected_tab()` 导航到单个任务；`_process_current_tab_content()` 处理一般播放器当前内容；`_process_publish_content()` / `_publish_process_quiz()` 处理发布型内容；`solve_current_page()` 是当前页快捷处理入口。
+- 总调度：`AISolver.process_selected_tabs()` 处理批量任务和低分重做；`_process_selected_tab()` 导航到单个任务（都在 `solver/task_flow.py`）；`_process_current_tab_content()`（`solver/page_flow.py`）处理一般播放器当前内容；`_process_publish_content()` / `_publish_process_quiz()` 处理发布型内容；`solve_current_page()` 是当前页快捷处理入口。
 
 官方答案不是独立的 UI 流程：`AISolver` 持有 `OfficialAnswerProvider`，并在一般页面或发布型题组处理中尝试匹配；覆盖不到或失败时，符合条件的题再回退到 AI。若答案来源切换异常，需一起检查答案接口接入、题目对齐和 AI 回退逻辑。
 
@@ -93,11 +113,11 @@ UnipusAI_Helper.py (__main__)
 | 某题识别错类型、漏识别或识别出重复题 | 先确定播放器类型；一般页面检查 `QuestionParser.strategies` 顺序及对应策略的 `can_parse()` / `parse()`，再看 `parse_all()` 的容器筛选；发布型页面检查 `PublishQuestionParser` 的题组和题型解析 |
 | AI 答案内容不对或缺少材料上下文 | `PromptBuilder` 的题型构造 -> `OpenAICompatibleClient.ask()` -> `AISolver` 的阅读/音视频上下文准备与官方答案回退选择 |
 | 答案正确但网页没有正确填入 | 一般页面看 `AnswerExecutor.execute()` 和对应 `_fill_*()`；发布型页面看 `PublishAnswerExecutor` 对应填答方法；重点确认 `Question` 中的 DOM 元素、选项字母与空位顺序 |
-| 已填答但提交失败/未确认完成 | 对应播放器执行器的提交方法 -> `AISolver._wait_for_submit_complete()`、页面变化/提交确认逻辑；结合日志确认是按钮、异步评分还是网络状态问题 |
+| 已填答但提交失败/未确认完成 | 对应播放器执行器的提交方法 -> `AISolver._wait_for_submit_complete()`（`solver/submit_wait.py`）、页面变化/提交确认逻辑；结合日志确认是按钮、异步评分还是网络状态问题 |
 | 录音、跟读、口语、TTS 或音视频异常 | `AnswerExecutor` 的录音方法、`unipus_helper/tts.py` 的 `TTSEngine`、`unipus_helper/page_scripts.py` 的录音 JS 与 `unipus_helper/content_handlers.py` 的 `VideoHandler` -> `unipus_helper/audio_recognizer.py` -> `unipus_helper/record_skip.py` |
 | 任务被错误标记完成、未完成或反复重做 | `AISolver.process_selected_tabs()` 的返回状态与回调 -> `AISolver._score_is_abnormal()` / `_read_task_score()` -> `WorkbenchController._task_done()` / `_task_skipped()` |
 | 界面按钮、列表、筛选或日志异常 | `unipus_helper/qml/Main.qml` 和相关 QML 组件 -> `NativeBridge` -> `WorkbenchController`；确认界面桥接传入的 action、ID、状态字段一致 |
-| 官方答案接口异常 | `unipus_helper/answer_api.py` 的 `OfficialAnswerProvider.prepare()`、答案结构转换/缓存 -> `AISolver._answer_api_*()` 的页面对齐和回退 |
+| 官方答案接口异常 | `unipus_helper/answer_api.py` 的 `OfficialAnswerProvider.prepare()`、答案结构转换/缓存 -> `AISolver._answer_api_*()`（`solver/answer_api_mixin.py`）的页面对齐和回退 |
 
 ## 调试与验证建议
 
