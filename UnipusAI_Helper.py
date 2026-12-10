@@ -14272,6 +14272,26 @@ class AISolver:
     SSO_LOGIN_HOSTS = ('sso.unipus.cn', 'uai.unipus.cn')
     SSO_RELOGIN_TIMEOUT = 180.0
     SSO_AUTOFILL_RETRY_SECONDS = 8.0
+    SSO_PAGE_RELOAD_ATTEMPTS = 3
+    SSO_BROKEN_RECHECK_SECONDS = 5.0
+
+    # 旧版 CAS 登录页的脚本、bootstrap 样式来自 birdflock CDN；加载失败时登录框一直 visibility:hidden、
+    # 账号表单没有激活，原本隐藏的「二次验证」模板因 .hidden 样式缺失直接露出来（用户名、秘钥为空）。
+    # 只在文档加载完成后判断，避免把正在加载的页面误判为损坏。
+    _SSO_PAGE_BROKEN_JS = r"""
+        if (document.readyState !== 'complete') return false;
+        const box = document.querySelector('.login-box');
+        if (!box || !document.querySelector('#login-mode-web')) return false;
+        const mfa = document.querySelector('#mfa-container');
+        const mfaLeaked = !!(mfa && mfa.classList.contains('hidden')
+            && getComputedStyle(mfa).display !== 'none');
+        // 登录框是页面脚本在异步回调里才设为可见的：加载完成后留一点宽限，避免把正在初始化的页面误判为损坏。
+        const nav = (performance.getEntriesByType && performance.getEntriesByType('navigation')[0]) || null;
+        const loadedFor = nav && nav.loadEventEnd ? performance.now() - nav.loadEventEnd : Infinity;
+        const boxHidden = getComputedStyle(box).visibility === 'hidden' && loadedFor > 4000;
+        const noScript = typeof window.jQuery !== 'function';
+        return mfaLeaked || boxHidden || noScript;
+    """
 
     _SSO_AUTOFILL_JS = r"""
         const username = arguments[0], password = arguments[1];
@@ -14303,7 +14323,10 @@ class AISolver:
         if (pass.value !== password) setValue(pass, password);
 
         let clickedAgreement = false;
-        const agreeInput = document.querySelector('#agreement');
+        // 新版 SSO 的 #agreement 本身是复选框；旧版 CAS 登录页（sso.unipus.cn/sso/login）是包着复选框的 div。
+        const agreeNode = document.querySelector('#agreement');
+        const agreeInput = agreeNode && (agreeNode.matches('input[type="checkbox"]')
+            ? agreeNode : agreeNode.querySelector('input[type="checkbox"]'));
         if (agreeInput && !agreeInput.checked) {
             const customBox = document.querySelector('label.usso-agreements-checkbox .usso-checkbox');
             if (customBox && visible(customBox)) {
@@ -14416,28 +14439,21 @@ class AISolver:
         username = str(getattr(self.config, 'username', '') or '')
         password = str(getattr(self.config, 'password', '') or '')
         autofill = 'no_credentials'
-        retry_deadline = time.monotonic() + min(self.SSO_AUTOFILL_RETRY_SECONDS, self.SSO_RELOGIN_TIMEOUT)
+        reloads = [0]
         if username and password:
-            while True:
-                try:
-                    autofill = self.driver.execute_script(self._SSO_AUTOFILL_JS, username, password)
-                except Exception as exc:
-                    autofill = f'error:{type(exc).__name__}'
-                if autofill == 'submitted':
-                    self._try_confirm_sso_agreement_modal()
-                    break
-                if autofill not in ('no_form', 'no_button', 'waiting_button'):
-                    break
-                if not self._on_sso_login_page() or time.monotonic() >= retry_deadline:
-                    break
-                if self.stop_requested.wait(0.5):
-                    return False
+            autofill = self._run_sso_autofill(username, password, reloads)
+            if autofill is None:
+                return False
+        elif self._on_sso_login_page():
+            # 没配置账号也先把没加载完整的登录页刷新好，方便用户手动登录。
+            self._reload_broken_sso_page(reloads)
         if autofill == 'submitted':
             print("    已用配置的账号自动提交登录；如出现验证码或协议确认，请在任务栏点开课程浏览器手动完成")
         elif self._on_sso_login_page():
             print("    无法自动登录，请在任务栏点开课程浏览器，手动登录 U校园，登录后会自动继续")
         logger.info("SSO 重新登录自动填写结果: %s", autofill)
         deadline = time.monotonic() + self.SSO_RELOGIN_TIMEOUT
+        next_broken_check = time.monotonic() + self.SSO_BROKEN_RECHECK_SECONDS
         while time.monotonic() < deadline:
             if not self._on_sso_login_page():
                 current_url = self._publish_current_url()
@@ -14455,10 +14471,65 @@ class AISolver:
                 return True
             if username and password and autofill == 'submitted':
                 self._try_confirm_sso_agreement_modal()
+            if (time.monotonic() >= next_broken_check
+                    and reloads[0] < self.SSO_PAGE_RELOAD_ATTEMPTS):
+                next_broken_check = time.monotonic() + self.SSO_BROKEN_RECHECK_SECONDS
+                # 页面仍是损坏状态说明之前的提交没有生效（脚本没加载），刷新后无论之前结果如何都重新填写。
+                if self._reload_broken_sso_page(reloads) and username and password:
+                    autofill = self._run_sso_autofill(username, password, reloads)
+                    if autofill is None:
+                        return False
+                    logger.info("SSO 登录页刷新后自动填写结果: %s", autofill)
+                    if autofill == 'submitted':
+                        print("    登录页刷新后已用配置的账号自动提交登录")
             if self.stop_requested.wait(0.5):
                 return False
         print(f"    {int(self.SSO_RELOGIN_TIMEOUT)} 秒内未完成重新登录")
         return False
+
+    def _sso_page_broken(self) -> bool:
+        try:
+            return self.driver.execute_script(self._SSO_PAGE_BROKEN_JS) is True
+        except Exception:
+            return False
+
+    def _reload_broken_sso_page(self, reloads: List[int]) -> bool:
+        """SSO 登录页资源没加载完整时刷新一次；reloads[0] 记录本次恢复已刷新的次数，达到上限后不再刷新。"""
+        if reloads[0] >= self.SSO_PAGE_RELOAD_ATTEMPTS or not self._sso_page_broken():
+            return False
+        reloads[0] += 1
+        print(f"    SSO 登录页没有加载完整（登录框未显示），正在刷新页面重试（第 {reloads[0]} 次）")
+        logger.warning("SSO 登录页初始化失败，刷新重试 %s/%s", reloads[0], self.SSO_PAGE_RELOAD_ATTEMPTS)
+        try:
+            self.driver.refresh()
+        except Exception as exc:
+            logger.debug("刷新 SSO 登录页异常: %s", str(exc)[:120])
+        return True
+
+    def _run_sso_autofill(self, username: str, password: str, reloads: List[int]) -> Optional[str]:
+        """在 SSO 页自动填写账号密码并提交；表单没就绪时短暂重试，页面损坏时先刷新。收到停止请求返回 None。"""
+        autofill = 'no_form'
+        retry_deadline = time.monotonic() + min(self.SSO_AUTOFILL_RETRY_SECONDS, self.SSO_RELOGIN_TIMEOUT)
+        while True:
+            # 页面脚本没加载时点「登录」不会有任何反应，先刷新再填写。
+            if self._reload_broken_sso_page(reloads):
+                retry_deadline = time.monotonic() + self.SSO_AUTOFILL_RETRY_SECONDS
+                continue
+            try:
+                autofill = self.driver.execute_script(self._SSO_AUTOFILL_JS, username, password)
+            except Exception as exc:
+                autofill = f'error:{type(exc).__name__}'
+            if autofill == 'submitted':
+                self._try_confirm_sso_agreement_modal()
+                return autofill
+            if autofill not in ('no_form', 'no_button', 'waiting_button'):
+                return autofill
+            if not self._on_sso_login_page():
+                return autofill
+            if time.monotonic() >= retry_deadline:
+                return autofill
+            if self.stop_requested.wait(0.5):
+                return None
 
     def _publish_prepare_scope(self, task_name: str = '', timeout: float = 30.0, announce: bool = True) -> bool:
         self._publish_scope = None
@@ -16882,6 +16953,48 @@ class UCampusBot:
         except Exception:
             return False
 
+    _SSO_EXPIRE_COOKIE = 'SSOExpireTime'
+
+    @classmethod
+    def _sso_cookie_expired(cls, cookies, leeway: float = 120.0) -> bool:
+        """读取 SSO 写在 .unipus.cn 上的 SSOExpireTime（Unix 秒）；没有或解析不了时按未过期处理。"""
+        for cookie in cookies or ():
+            if not isinstance(cookie, dict) or cookie.get('name') != cls._SSO_EXPIRE_COOKIE:
+                continue
+            try:
+                expire_at = float(str(cookie.get('value') or '').strip())
+            except ValueError:
+                return False
+            if expire_at > 1e12:
+                expire_at /= 1000.0
+            return 0 < expire_at < time.time() + leeway
+        return False
+
+    def sso_session_expired(self, leeway: float = 300.0) -> bool:
+        """当前浏览器里的 SSO 登录态是否已过期（或即将过期）。"""
+        try:
+            cookies = self.driver.execute_cdp_cmd('Network.getAllCookies', {}).get('cookies') or []
+        except Exception:
+            return False
+        return self._sso_cookie_expired(cookies, leeway=leeway)
+
+    def refresh_sso_login(self) -> bool:
+        """SSO 过期时在开始任务前主动重新登录，完成后回到原来的页面。"""
+        try:
+            return_url = self.driver.current_url or ''
+        except Exception:
+            return_url = ''
+        # 清掉过期的 TGC/jwt，否则 SSO 页可能凭残留会话直接跳回首页而不显示账号表单。
+        self._reset_login_state()
+        if not self._login():
+            return False
+        if return_url.startswith(self._UCLOUD_PREFIX) and return_url.rstrip('/') != self._UCLOUD_HOME:
+            try:
+                self.driver.get(return_url)
+            except Exception as exc:
+                logger.debug(f"重新登录后返回原页面失败: {str(exc)[:120]}")
+        return True
+
     def _wait_login_entry(self, timeout: float = 30.0):
         """等到登录入口状态明确：返回账号输入框元素、'session'（已有有效会话）、
         'expired'（保存的会话已过期）；超时返回 None。"""
@@ -16984,6 +17097,12 @@ class UCampusBot:
                 cookies = json.load(handle).get('cookies') or []
             jwt_value = next((c.get('value') for c in cookies if c.get('name') == 'jwt'), '')
             if not jwt_value or self._jwt_expired(jwt_value):
+                os.remove(path)
+                return False
+            if self._sso_cookie_expired(cookies):
+                # jwt 有效期约 2 天，SSO 登录态（TGC）只有约 2 小时：只恢复 jwt 时 ucloud 正常，
+                # 但新版课程页要走 SSO 认证，会在做题时被踢回登录页，所以这里直接改用账号密码登录。
+                gui_log_queue.put(" 保存的 U校园 SSO 登录已过期（有效期约 2 小时），改用账号密码重新登录...")
                 os.remove(path)
                 return False
             payload = []

@@ -518,6 +518,9 @@ class WorkbenchController(CourseCatalogMixin):
                                       "warning", section="task")
                     homework = [t for t in selected if is_homework_task(t) and not is_submitted_homework(t)]
                     course = [t for t in selected if not is_homework_task(t)]
+                    if (course or homework) and not self._ensure_sso_session_fresh():
+                        raise RuntimeError("U校园 SSO 登录已过期且重新登录没有完成，任务未开始，勾选已保留。"
+                                           "请在课程浏览器中手动登录，或点击「重启浏览器」后再继续。")
                     if course:
                         batch_result = self.solver.process_selected_tabs(
                             course, on_task_done=self._task_done, on_task_skipped=self._task_skipped,
@@ -966,6 +969,25 @@ class WorkbenchController(CourseCatalogMixin):
             self._worker.start()
         self._add_log(f"正在登录账号 {mask_username(account['username'])}，启动课程浏览器…", section="startup")
         return {"ok": True}
+
+    def _ensure_sso_session_fresh(self) -> bool:
+        """SSO 登录态（约 2 小时）比 jwt 短：过期后新版课程页会在做题途中被踢回登录页，所以开始前先重新登录。"""
+        bot = getattr(self, "bot", None)
+        checker = getattr(bot, "sso_session_expired", None)
+        refresher = getattr(bot, "refresh_sso_login", None)
+        if not callable(checker) or not callable(refresher):
+            return True
+        try:
+            expired = checker() is True
+        except Exception:
+            return True
+        if not expired:
+            return True
+        self._add_log("U校园 SSO 登录已过期（有效期约 2 小时），开始任务前先重新登录…", "warning", section="task")
+        if refresher() is not True:
+            return False
+        self._add_log("已重新登录 U校园，开始处理任务。", "success", section="task")
+        return True
 
     def _login_account(self, account):
         succeeded = False

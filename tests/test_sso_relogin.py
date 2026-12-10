@@ -51,7 +51,9 @@ class SsoReloginTests(unittest.TestCase):
         solver.stop_requested.wait = Mock(return_value=False)
 
         self.assertTrue(solver._recover_sso_login())
-        solver.driver.execute_script.assert_not_called()
+        # 没配置账号时只会做页面完整性检查，绝不自动填写。
+        self.assertFalse(any(c.args[0] == AISolver._SSO_AUTOFILL_JS
+                             for c in solver.driver.execute_script.call_args_list))
 
     def test_relogin_times_out(self):
         solver = make_solver([SSO_URL])
@@ -85,12 +87,130 @@ class SsoReloginTests(unittest.TestCase):
         cas_url = 'https://ucontent.unipus.cn/cas-auth/login/?ticket=ST-1'
         solver = make_solver([SSO_URL, SSO_URL, SSO_URL, cas_url, CONTENT_URL])
         solver.stop_requested.wait = Mock(return_value=False)
-        solver.driver.execute_script.side_effect = ['no_form', 'waiting_button', 'submitted']
+        results = iter(['no_form', 'waiting_button', 'submitted'])
+        solver.driver.execute_script.side_effect = lambda script, *args: (
+            next(results) if script == AISolver._SSO_AUTOFILL_JS else False)
         solver.driver.find_elements.return_value = []
 
         self.assertTrue(solver._recover_sso_login())
-        self.assertEqual(solver.driver.execute_script.call_count, 3)
+        autofill_calls = [c for c in solver.driver.execute_script.call_args_list
+                          if c.args[0] == AISolver._SSO_AUTOFILL_JS]
+        self.assertEqual(len(autofill_calls), 3)
+        solver.driver.refresh.assert_not_called()
         solver.on_login_refreshed.assert_called_once()
+
+    def test_broken_sso_page_is_refreshed_then_autofilled(self):
+        solver = make_solver([SSO_URL] * 4 + [CONTENT_URL])
+        solver.stop_requested.wait = Mock(return_value=False)
+        solver.driver.find_elements.return_value = []
+        state = {'broken': True}
+
+        def execute(script, *args):
+            if script == AISolver._SSO_PAGE_BROKEN_JS:
+                return state['broken']
+            return 'no_form' if state['broken'] else 'submitted'
+
+        solver.driver.execute_script.side_effect = execute
+        solver.driver.refresh.side_effect = lambda: state.update(broken=False)
+
+        self.assertTrue(solver._recover_sso_login())
+        solver.driver.refresh.assert_called_once()
+        solver.on_login_refreshed.assert_called_once()
+
+    def test_broken_page_with_visible_form_is_refreshed_before_filling(self):
+        # 样式全没加载时表单可见、「提交」看似成功，但脚本没加载，点击无效：应先刷新再填写。
+        solver = make_solver([SSO_URL] * 4 + [CONTENT_URL])
+        solver.stop_requested.wait = Mock(return_value=False)
+        solver.driver.find_elements.return_value = []
+        order = []
+
+        def execute(script, *args):
+            if script == AISolver._SSO_PAGE_BROKEN_JS:
+                return solver.driver.refresh.call_count == 0
+            order.append(('fill', solver.driver.refresh.call_count))
+            return 'submitted'
+
+        solver.driver.execute_script.side_effect = execute
+        self.assertTrue(solver._recover_sso_login())
+        solver.driver.refresh.assert_called_once()
+        self.assertEqual(order, [('fill', 1)])
+
+    def test_page_found_broken_while_waiting_is_refreshed_and_refilled(self):
+        solver = make_solver([SSO_URL] * 6 + [CONTENT_URL])
+        solver.stop_requested.wait = Mock(return_value=False)
+        solver.SSO_BROKEN_RECHECK_SECONDS = 0.0
+        solver.driver.find_elements.return_value = []
+        fills = []
+        checks = {'n': 0}
+
+        def execute(script, *args):
+            if script == AISolver._SSO_PAGE_BROKEN_JS:
+                checks['n'] += 1
+                # 第一次填写前正常；等待阶段发现损坏；刷新后恢复正常
+                return checks['n'] == 2 and solver.driver.refresh.call_count == 0
+            fills.append(solver.driver.refresh.call_count)
+            return 'submitted'
+
+        solver.driver.execute_script.side_effect = execute
+        self.assertTrue(solver._recover_sso_login())
+        solver.driver.refresh.assert_called_once()
+        self.assertEqual(fills, [0, 1])
+
+    def test_broken_sso_page_refresh_is_capped(self):
+        solver = make_solver([SSO_URL])
+        solver._publish_current_url = Mock(return_value=SSO_URL)
+        solver.stop_requested.wait = Mock(return_value=False)
+        solver.SSO_RELOGIN_TIMEOUT = 0.3
+        solver.SSO_BROKEN_RECHECK_SECONDS = 0.0
+        solver.driver.execute_script.side_effect = lambda script, *args: (
+            True if script == AISolver._SSO_PAGE_BROKEN_JS else 'no_form')
+
+        self.assertFalse(solver._recover_sso_login())
+        self.assertEqual(solver.driver.refresh.call_count, AISolver.SSO_PAGE_RELOAD_ATTEMPTS)
+
+    def test_broken_sso_page_is_refreshed_for_manual_login_without_credentials(self):
+        solver = make_solver([SSO_URL, SSO_URL, CONTENT_URL], username='', password='')
+        solver.stop_requested.wait = Mock(return_value=False)
+        solver.driver.execute_script.side_effect = lambda script, *args: (
+            script == AISolver._SSO_PAGE_BROKEN_JS and solver.driver.refresh.call_count == 0)
+
+        self.assertTrue(solver._recover_sso_login())
+        solver.driver.refresh.assert_called_once()
+        self.assertFalse(any(c.args[0] == AISolver._SSO_AUTOFILL_JS
+                             for c in solver.driver.execute_script.call_args_list))
+
+
+class SsoSessionFreshnessTests(unittest.TestCase):
+    def _controller(self, bot):
+        controller = object.__new__(WorkbenchController)
+        controller.bot = bot
+        controller._add_log = Mock()
+        return controller
+
+    def test_expired_sso_is_refreshed_before_tasks(self):
+        bot = Mock()
+        bot.sso_session_expired.return_value = True
+        bot.refresh_sso_login.return_value = True
+        self.assertTrue(self._controller(bot)._ensure_sso_session_fresh())
+        bot.refresh_sso_login.assert_called_once()
+
+    def test_live_sso_does_not_relogin(self):
+        bot = Mock()
+        bot.sso_session_expired.return_value = False
+        self.assertTrue(self._controller(bot)._ensure_sso_session_fresh())
+        bot.refresh_sso_login.assert_not_called()
+
+    def test_failed_refresh_blocks_batch(self):
+        bot = Mock()
+        bot.sso_session_expired.return_value = True
+        bot.refresh_sso_login.return_value = False
+        self.assertFalse(self._controller(bot)._ensure_sso_session_fresh())
+
+    def test_bot_without_support_or_unclear_state_is_ignored(self):
+        self.assertTrue(self._controller(None)._ensure_sso_session_fresh())
+        bot = MagicMock()  # 返回值不是 True 时不触发重新登录
+        self.assertTrue(self._controller(bot)._ensure_sso_session_fresh())
+        bot.refresh_sso_login.assert_not_called()
 
     def test_detects_cas_login_and_uai_sso_urls(self):
         for url in (
@@ -450,6 +570,54 @@ class SsoAutofillBrowserTests(unittest.TestCase):
         result = self.driver.execute_script(AISolver._SSO_AUTOFILL_JS, 'alice', 'pw123')
         self.assertEqual(result, 'submitted')
         self.assertEqual(self.driver.execute_script('return window.submitted'), ['alice', 'pw123', True])
+
+    CAS_PAGE = '''<!doctype html><meta charset="utf-8">
+        <style>.hidden{display:none!important}.tab-panel{display:none}.tab-panel.active{display:block}
+        .login-box{visibility:hidden}#mfa-container{display:flex}</style>
+        <div class="login-box" id="box"><div id="login-mode-web">
+          <div class="tab-panel" id="pw" data-type="pw"><form id="pw-form">
+            <input type="text" name="username" placeholder="手机号/邮箱/用户名">
+            <input type="password" name="password" placeholder="密码">
+            <div class="checkbox"><label><input type="checkbox" checked> 记住我</label></div>
+          </form></div>
+          <button class="btn btn-login" type="button" id="login"
+            onclick="window.submitted=[document.querySelector('[name=username]').value,
+              document.querySelector('[name=password]').value,
+              document.querySelector('#agreement input').checked]">登 录</button>
+          <div class="checkbox" id="agreement"><label><input type="checkbox"> 我已阅读并同意</label></div>
+        </div></div>
+        <div class="hidden" id="mfa-container"><p>业务要求需要二次密码验证</p></div>'''
+
+    def _open_cas_page(self, *, initialized, bootstrap=True):
+        html = self.CAS_PAGE
+        if not bootstrap:
+            html = html.replace('.hidden{display:none!important}', '')
+        if initialized:
+            html += ('<script>window.jQuery=function(){};pw.classList.add("active");'
+                     'box.style.visibility="visible";</script>')
+        self.driver.get('data:text/html;charset=utf-8,' + quote(html))
+
+    def test_fills_cas_login_page_and_checks_agreement_inside_div(self):
+        self._open_cas_page(initialized=True)
+        self.assertFalse(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
+        self.assertEqual(self.driver.execute_script(AISolver._SSO_AUTOFILL_JS, 'user', 'secret'), 'submitted')
+        self.assertEqual(self.driver.execute_script('return window.submitted'), ['user', 'secret', True])
+
+    def test_detects_cas_page_whose_scripts_and_styles_failed(self):
+        self._open_cas_page(initialized=False, bootstrap=False)
+        self.assertTrue(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
+        self.assertEqual(self.driver.execute_script(AISolver._SSO_AUTOFILL_JS, 'u', 'p'), 'no_form')
+
+    def test_page_still_initializing_is_not_reported_broken(self):
+        # 脚本、样式都在，只是登录框还没被异步回调设为可见：加载完成后的宽限期内不算损坏。
+        self.driver.get('data:text/html;charset=utf-8,' + quote(
+            self.CAS_PAGE + '<script>window.jQuery=function(){};</script>'))
+        self.assertFalse(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
+
+    def test_broken_check_ignores_other_login_pages(self):
+        self.driver.get('data:text/html;charset=utf-8,' + quote(
+            '<div class="login-box" style="visibility:hidden"><input type="password"></div>'))
+        self.assertFalse(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
 
     def test_popup_watcher_skips_logout_confirm_and_clicks_benign_notice(self):
         html = '''<!doctype html><meta charset="utf-8">

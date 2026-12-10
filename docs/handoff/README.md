@@ -17,15 +17,16 @@
 
 ## 当前项目状态快照
 
-- **最后更新**：2026-12-09
+- **最后更新**：2026-12-10
 - **当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**：
+  - `0af29f6`：拆分任务处理日志为「任务信息」与「提醒与成功」；并入 SSO 掉线修复与交接文档
   - `1ea3422`：运行日志支持框选/多选并复制所选行；新增 `GEMINI.md` 协作说明
   - `4f853ca`：答题时课程浏览器不再弹到前台抢占桌面（`unipus_helper/window_guard.py`）
   - `cb14055`：账号管理与「我的作业」，修复旧版页面重做入口识别
   - `efbbffa`：低分重做入口、手动重新查分、SSO 自动重登与单元测试提交改进
 - **当前未提交改动**：
-  - 无正式代码未提交改动（前序 SSO 自动重登修复、交接文档体系与本次运行日志分区拆分均已完成测试、重新打包并提交）。
+  - SSO 过期检测与损坏登录页自动刷新（见 [2026-12-10_sso-expire-and-broken-login-page.md](2026-12-10_sso-expire-and-broken-login-page.md)）：`UnipusAI_Helper.py`、`unipus_helper/workbench_controller.py`、`tests/test_sso_relogin.py`、`tests/test_browser_startup_speed.py`。已通过 436 项单测，已重新打包 `UnipusAI-Helper-Redo-FastStartup.exe` 并通过 `--smoke-test`；尚未提交，待真实账号实测。
 - **工作区既有未跟踪文件（用户本地调试/启动文件，严禁误删或提交）**：
   - `_debug/`、`_selftest.py`、`headless_*.py`、`submit_probe.py`、`启动U校园助手.bat`
 - **本地运行与测试提示**：
@@ -41,6 +42,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-10 | [2026-12-10_sso-expire-and-broken-login-page.md](2026-12-10_sso-expire-and-broken-login-page.md) | 开始任务后出现「二次密码验证」页：恢复会话补查 `SSOExpireTime`、开始任务前 SSO 过期则先重新登录、CAS 登录页没加载完整时自动刷新、修复旧版页面协议勾不上 | `UnipusAI_Helper.py`, `unipus_helper/workbench_controller.py`, `tests/test_sso_relogin.py`, `tests/test_browser_startup_speed.py` | 已通过 436 项单测、重打 `UnipusAI-Helper-Redo-FastStartup.exe` 并通过自检；待真实账号联调和提交 |
 | 2026-12-09 | [2026-12-09_02_log-task-split.md](2026-12-09_02_log-task-split.md) | 将任务处理日志拆分为「任务信息」与「提醒与成功」两个独立分区 | `unipus_helper/log_sections.py`, `unipus_helper/workbench_controller.py`, `unipus_helper/native_ui.py`, `unipus_helper/qml/Main.qml`, `tests/test_log_sections.py`, `tests/test_log_selection_qml.py` | 已通过 417 项单测、重打 `UnipusAI-Helper-Redo-FastStartup.exe` 并提交 |
 | 2026-12-09 | [2026-12-09_sso-relogin-and-logout-fix.md](2026-12-09_sso-relogin-and-logout-fix.md) | 修复做任务时登录态无故退出、SSO 重登与误报任务跳过 | `UnipusAI_Helper.py`, `unipus_helper/workbench_controller.py`, `unipus_helper/homework.py`, `tests/test_sso_relogin.py` | 已通过单测、重打 `UnipusAI-Helper-Redo-FastStartup.exe` 并随同提交，待真实账号联调 |
 

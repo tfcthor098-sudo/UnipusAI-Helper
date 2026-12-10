@@ -278,6 +278,65 @@ class LoginCookiePersistenceTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.path))
         self.bot.driver.execute_cdp_cmd.assert_not_called()
 
+    def _with_sso_expire(self, jwt_value, sso_expire):
+        payload = self._all_cookies(jwt_value)
+        payload['cookies'].append({'name': 'SSOExpireTime', 'value': str(int(sso_expire)),
+                                   'domain': '.unipus.cn', 'path': '/', 'httpOnly': True, 'session': True})
+        return payload
+
+    def test_saved_session_with_expired_sso_is_discarded(self):
+        # jwt 还有 2 天，但 SSO 登录态已过期：恢复后新版课程页会被踢回 SSO，应改用账号密码登录。
+        self.bot.driver.execute_cdp_cmd.return_value = self._with_sso_expire(
+            _jwt(time.time() + 86400), time.time() - 3600)
+        self.bot._save_login_cookies()
+        self.bot.driver.execute_cdp_cmd.reset_mock()
+        with patch.object(app, 'gui_log_queue') as gui_log:
+            self.assertFalse(self.bot._restore_login_cookies())
+        self.assertFalse(os.path.exists(self.path))
+        self.bot.driver.execute_cdp_cmd.assert_not_called()
+        self.assertIn('SSO', gui_log.put.call_args.args[0])
+
+    def test_saved_session_with_live_sso_is_restored(self):
+        self.bot.driver.execute_cdp_cmd.return_value = self._with_sso_expire(
+            _jwt(time.time() + 86400), time.time() + 3600)
+        self.bot._save_login_cookies()
+        self.assertTrue(self.bot._restore_login_cookies())
+
+    def test_sso_expire_cookie_parsing(self):
+        expired = app.UCampusBot._sso_cookie_expired
+        now = time.time()
+        self.assertTrue(expired([{'name': 'SSOExpireTime', 'value': str(int(now - 10))}]))
+        self.assertTrue(expired([{'name': 'SSOExpireTime', 'value': str(int((now - 10) * 1000))}]))
+        self.assertTrue(expired([{'name': 'SSOExpireTime', 'value': str(int(now + 60))}]))  # 2 分钟余量
+        self.assertFalse(expired([{'name': 'SSOExpireTime', 'value': str(int(now + 3600))}]))
+        self.assertFalse(expired([{'name': 'SSOExpireTime', 'value': 'garbage'}]))
+        self.assertFalse(expired([{'name': 'jwt', 'value': 'x'}]))
+        self.assertFalse(expired(None))
+
+    def test_live_sso_state_read_from_browser(self):
+        self.bot.driver.execute_cdp_cmd.return_value = self._with_sso_expire('x', time.time() + 120)
+        self.assertTrue(self.bot.sso_session_expired(leeway=300))
+        self.assertFalse(self.bot.sso_session_expired(leeway=0))
+        self.bot.driver.execute_cdp_cmd.side_effect = RuntimeError('gone')
+        self.assertFalse(self.bot.sso_session_expired())
+
+    def test_refresh_sso_login_resets_logs_in_and_returns_to_course(self):
+        course = 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1'
+        self.bot.driver.current_url = course
+        calls = []
+        with patch.object(app.UCampusBot, '_reset_login_state', lambda _self: calls.append('reset')), \
+                patch.object(app.UCampusBot, '_login', lambda _self: calls.append('login') or True):
+            self.assertTrue(self.bot.refresh_sso_login())
+        self.assertEqual(calls, ['reset', 'login'])
+        self.bot.driver.get.assert_called_once_with(course)
+
+    def test_refresh_sso_login_failure_does_not_navigate(self):
+        self.bot.driver.current_url = 'https://ucloud.unipus.cn/app/cmgt/resource-detail/1'
+        with patch.object(app.UCampusBot, '_reset_login_state', lambda _self: None), \
+                patch.object(app.UCampusBot, '_login', lambda _self: False):
+            self.assertFalse(self.bot.refresh_sso_login())
+        self.bot.driver.get.assert_not_called()
+
     def test_temporary_profile_never_writes_cookies(self):
         self.bot.driver = MagicMock(spec=['execute_cdp_cmd'])
         self.assertFalse(self.bot._save_login_cookies())
