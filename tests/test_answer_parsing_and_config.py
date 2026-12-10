@@ -12,17 +12,18 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import UnipusAI_Helper as m
+from unipus_helper import app_runtime
 from unipus_helper.answer_api import AnswerCache, OfficialAnswerProvider
 from unipus_helper.true_false import normalize_true_false
 
 
 class ConfigAndTokenTests(unittest.TestCase):
     def setUp(self):
-        self._orig_debug = m.DEBUG_MODE
+        self._orig_debug = app_runtime.DEBUG_MODE
         self.addCleanup(self._restore_debug)
 
     def _restore_debug(self):
-        m.DEBUG_MODE = self._orig_debug
+        app_runtime.DEBUG_MODE = self._orig_debug
 
     def test_config_from_json_defaults_clamping_and_validation(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -15,6 +15,8 @@ from selenium.common.exceptions import (NoSuchDriverException, NoSuchElementExce
 from selenium.webdriver.common.by import By
 
 import UnipusAI_Helper as app
+# UCampusBot 已移到 unipus_helper.ucampus_bot：替换模块级名字的 patch 要打在被测代码所在的模块上。
+import unipus_helper.ucampus_bot as bot_mod
 from unipus_helper.browser import CHROME, EDGE
 
 
@@ -35,7 +37,7 @@ def _jwt(exp):
 class OfflineDriverResolutionTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
-        self.enterContext(patch.object(app, 'ensure_writable_temp_dir', return_value=''))
+        self.enterContext(patch.object(bot_mod, 'ensure_writable_temp_dir', return_value=''))
         self.enterContext(patch.dict(os.environ, {}, clear=False))
         os.environ['LOCALAPPDATA'] = self.enterContext(tempfile.TemporaryDirectory())
         os.environ.pop('SE_OFFLINE', None)
@@ -96,7 +98,7 @@ class PersistentProfileTests(unittest.TestCase):
         self.appdata = self.enterContext(tempfile.TemporaryDirectory())
         self.program = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, {'LOCALAPPDATA': self.appdata}))
-        self.enterContext(patch.object(app, 'BASE_DIR', self.program))
+        self.enterContext(patch.object(bot_mod, 'BASE_DIR', self.program))
 
     def test_profile_dir_is_separate_per_account_and_browser(self):
         first = _make_bot(CHROME, 'Alice')._persistent_profile_dir()
@@ -127,7 +129,7 @@ class PersistentProfileTests(unittest.TestCase):
         os.environ.pop('SE_CACHE_PATH', None)
         bot = _make_bot()
         with contextlib.redirect_stdout(io.StringIO()), \
-                patch.object(app, 'ensure_writable_temp_dir', return_value=''), \
+                patch.object(bot_mod, 'ensure_writable_temp_dir', return_value=''), \
                 patch.object(bot, '_start_browser', return_value=object()):
             bot._create_driver()
         self.assertEqual(os.environ['SE_CACHE_PATH'],
@@ -139,7 +141,7 @@ class PersistentProfileTests(unittest.TestCase):
         fake_driver_cls = MagicMock(return_value=fake_driver)
         options = MagicMock()
         with tempfile.TemporaryDirectory() as profile, \
-                patch.object(app, 'driver_api', return_value=(lambda: options, fake_driver_cls, MagicMock())), \
+                patch.object(bot_mod, 'driver_api', return_value=(lambda: options, fake_driver_cls, MagicMock())), \
                 patch.object(CHROME.__class__, 'detect_install_path', return_value=None):
             bot = _make_bot()
             driver = bot._start_browser('', profile_dir=profile)
@@ -290,7 +292,7 @@ class LoginEntryTests(unittest.TestCase):
         self.bot.driver.find_element.side_effect = find_element
         self.bot.driver.execute_script.side_effect = execute_script
         with patch.object(app.UCampusBot, 'LOGIN_TAB_SWITCH_DELAY', 0), \
-                patch.object(app, 'gui_log_queue'):
+                patch.object(bot_mod, 'gui_log_queue'):
             self.assertIs(self.bot._wait_login_entry(timeout=5), field)
         self.assertEqual(switched, [True])
 
@@ -302,7 +304,7 @@ class LoginEntryTests(unittest.TestCase):
             lambda script, *args: calls.append(1) or True
             if script == app.UCampusBot._SWITCH_PASSWORD_TAB_JS else False)
         with patch.object(app.UCampusBot, 'LOGIN_TAB_SWITCH_DELAY', 0), \
-                patch.object(app, 'gui_log_queue'):
+                patch.object(bot_mod, 'gui_log_queue'):
             self.assertIsNone(self.bot._wait_login_entry(timeout=0.5))
         self.assertEqual(len(calls), app.UCampusBot.LOGIN_TAB_SWITCH_ATTEMPTS)
 
@@ -313,7 +315,7 @@ class LoginFlowTests(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch('UnipusAI_Helper.time.sleep'))
-        self.gui = self.enterContext(patch.object(app, 'gui_log_queue'))
+        self.gui = self.enterContext(patch.object(bot_mod, 'gui_log_queue'))
         self.bot = _make_bot()
         self.bot.config = SimpleNamespace(username='student01', password='pw', url='')
         self.bot.driver = MagicMock()
@@ -434,7 +436,7 @@ class LoginFlowTests(unittest.TestCase):
             return False
         self.bot.driver.execute_script.side_effect = execute_script
         with patch.object(app.UCampusBot, '_wait_login_entry', return_value=None), \
-                patch.object(app, 'logger') as log:
+                patch.object(bot_mod, 'logger') as log:
             self.assertFalse(self.bot._login())
         # 已经在旧版页：刷新 2 次后没有新的备用入口可换。
         self.assertEqual(self.bot.driver.refresh.call_count, 2)
@@ -541,7 +543,7 @@ class LoginCookiePersistenceTests(unittest.TestCase):
             _jwt(time.time() + 86400), time.time() - 3600)
         self.bot._save_login_cookies()
         self.bot.driver.execute_cdp_cmd.reset_mock()
-        with patch.object(app, 'gui_log_queue') as gui_log:
+        with patch.object(bot_mod, 'gui_log_queue') as gui_log:
             self.assertFalse(self.bot._restore_login_cookies())
         self.assertFalse(os.path.exists(self.path))
         self.bot.driver.execute_cdp_cmd.assert_not_called()

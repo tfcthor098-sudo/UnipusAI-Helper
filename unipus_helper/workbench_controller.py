@@ -16,6 +16,7 @@ import urllib.request
 from datetime import datetime
 from types import SimpleNamespace
 
+from . import app_runtime
 from .accounts import mask_username
 from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
@@ -335,7 +336,7 @@ class WorkbenchController(CourseCatalogMixin):
                 "version": self._globals.get("APP_VERSION", "3.9.20"),
                 "ready": self._ready, "busy": self._operation is not None, "operation": self._operation,
                 "status": self._status, "error": self._error,
-                "excludeUngraded": self._exclude_ungraded, "debug": bool(self._globals.get("DEBUG_MODE")),
+                "excludeUngraded": self._exclude_ungraded, "debug": bool(app_runtime.DEBUG_MODE),
                 "tasks": tasks, "logs": self._logs, "account": account,
                 "activeAccountId": getattr(self, "_active_account_id", None) or "",
                 "incidents": [{key: value for key, value in incident.items() if not key.startswith("_")}

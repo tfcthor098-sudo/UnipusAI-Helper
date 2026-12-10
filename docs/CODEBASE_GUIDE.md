@@ -6,7 +6,7 @@
 
 ## 项目概览
 
-UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，以 Selenium 控制 Edge 或 Chrome 中的 U 校园页面，可调用 OpenAI 兼容模型，也可尝试获取平台官方答案。课程扫描、界面、配置、浏览器适配等职责已拆到 `unipus_helper/`；登录、题目识别与执行、媒体处理和批量求解大多仍集中在根目录的 `UnipusAI_Helper.py`。
+UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，以 Selenium 控制 Edge 或 Chrome 中的 U 校园页面，可调用 OpenAI 兼容模型，也可尝试获取平台官方答案。课程扫描、界面、配置、浏览器适配、公共运行时和登录/浏览器生命周期等职责已拆到 `unipus_helper/`；题目识别与执行、媒体处理和批量求解大多仍集中在根目录的 `UnipusAI_Helper.py`（正在按 `docs/plans/2026-12-10_split-0*.md` 分四步拆分，第 1 步已完成）。搬走的名字在主模块里都有转发导入，`from UnipusAI_Helper import X` 仍可用。
 
 ## 从启动到提交
 
@@ -30,7 +30,12 @@ UnipusAI_Helper.py (__main__)
 
 | 位置 | 主要职责 | 常见修改场景 |
 | --- | --- | --- |
-| `UnipusAI_Helper.py` | 主程序入口；配置模型；Selenium 登录；题目模型、解析策略、提示构造、答案执行；音视频/讨论等处理器；批量求解；发布型播放器适配 | 登录、题型识别、答案生成/填入、提交确认、重做、媒体处理 |
+| `UnipusAI_Helper.py` | 主程序入口 `start_application()`；题目模型、解析策略、提示构造、答案执行；音视频/讨论等处理器；批量求解 `AISolver`；发布型播放器适配 | 题型识别、答案生成/填入、提交确认、重做、媒体处理 |
+| `unipus_helper/app_runtime.py` | 公共运行时：`BASE_DIR`、`ensure_writable_temp_dir()`、`_selenium_offline_env()`、`gui_log_queue`、`logger`/`setup_logging()`、`APP_VERSION`、`DEBUG_MODE`、`Config`、`_parse_auth_token()` | 配置字段/校验、日志初始化、临时目录、版本号；`DEBUG_MODE` 要读 `app_runtime.DEBUG_MODE`（`Config.from_json` 改写的是这里） |
+| `unipus_helper/ucampus_bot.py` | 登录与课程浏览器：`UCampusBot`（启动工作台、按账号创建浏览器、`_login()`、会话 cookie 保存/恢复、SSO 过期判断）和 `PopupWatcher` | 浏览器打不开、登录失败、会话恢复、弹窗处理 |
+| `unipus_helper/web_helper.py` | 页面选择器 `Selectors` 与通用 DOM 操作 `WebDriverHelper`（查找、点击、输入、聚焦） | 通用点击/输入不稳定 |
+| `unipus_helper/sso_scripts.py` | SSO 登录页常量与脚本：`SSO_LOGIN_HOSTS`、`SSO_PAGE_BROKEN_JS`、`SSO_AUTOFILL_JS`（`AISolver._SSO_*` 是同一对象） | 登录页损坏判断、自动填表 |
+| `unipus_helper/page_scripts.py` | 注入课程页面的 JS 常量（目前只有 `BACKGROUND_GUARD_JS`、`RECORD_MIC_BOOTSTRAP_JS`，第 2 步再并入其余） | 后台可见性守卫、录音麦克风注入 |
 | `unipus_helper/accounts.py` | 「账号管理」保存的账号（账号、密码、备注）读写、校验与旧版 `config.json` 账号一次性导入 | 账号保存、去重、导入问题 |
 | `unipus_helper/native_ui.py` | 配置读写与校验、Qt 模型、Python/QML 桥接、原生窗口启动 | 配置保存、界面状态与后端不同步、Qt 启动问题 |
 | `unipus_helper/workbench_controller.py` | 工作台状态、任务选择、异步扫描/执行、停止/重启、日志与脱敏 | 任务调度、停止后续跑、状态/日志不一致、浏览器重启 |
@@ -53,7 +58,7 @@ UnipusAI_Helper.py (__main__)
 
 `UnipusAI_Helper.py` 是体量最大的模块，常见核心符号如下：
 
-- 配置与浏览器生命周期：`Config`、`UCampusBot._ensure_environment()`、`_create_driver()`、`_login()`、`start()`。
+- 配置与浏览器生命周期（已移到 `unipus_helper/app_runtime.py`、`unipus_helper/ucampus_bot.py`）：`Config`、`UCampusBot._ensure_environment()`、`_create_driver()`、`_login()`、`start()`。拆分过渡期 `UCampusBot.solver_cls`（= `AISolver`）和 `UCampusBot.app_globals`（= 主模块 `globals()`）由主模块注入，子模块不得 `import UnipusAI_Helper`。
 - 题目数据结构：`QuestionType`、`Option`、`Question`。解析器产出 `Question`，执行器根据 `q_type` 分派；改题型时应同时检查解析、提示/答案来源、执行和提交。
 - 一般播放器：`QuestionParser.strategies` 定义解析策略的优先顺序；各策略实现 `can_parse()` / `parse()`。`PromptBuilder` 组织发给模型的内容，`OpenAICompatibleClient.ask()` 发起模型请求，`AnswerExecutor.execute()` 和对应 `_fill_*()` 实际操作 DOM。
 - 发布型播放器：`PublishPlayer` / `PublishFrameContext` 管 iframe；`PublishQuestionParser` 解析题组；`PublishAnswerExecutor` 处理选择、填空、匹配、录音与提交。
@@ -66,8 +71,8 @@ UnipusAI_Helper.py (__main__)
 
 | 现象 | 建议检查顺序 |
 | --- | --- |
-| 程序打不开、配置未生效 | `UnipusAI_Helper.py` 的入口与 `Config.from_json()` -> `UCampusBot` 初始化 -> `unipus_helper/native_ui.py` 的 `ConfigEditor.save()`；确认改的是本地 `config.json` 还是模板 `config.example.json` |
-| 浏览器打不开、登录失败、登录后未就绪 | 账号管理页「登录该账号」-> `WorkbenchController.login_account()` -> `UCampusBot.activate_account()` -> `UCampusBot._ensure_environment()` / `_create_driver()` / `_login()` -> `unipus_helper/browser.py` -> 环境检查；再看日志里的 Selenium 错误 |
+| 程序打不开、配置未生效 | `UnipusAI_Helper.py` 的入口 -> `unipus_helper/app_runtime.py` 的 `Config.from_json()` -> `unipus_helper/ucampus_bot.py` 的 `UCampusBot` 初始化 -> `unipus_helper/native_ui.py` 的 `ConfigEditor.save()`；确认改的是本地 `config.json` 还是模板 `config.example.json` |
+| 浏览器打不开、登录失败、登录后未就绪 | 账号管理页「登录该账号」-> `WorkbenchController.login_account()` -> `UCampusBot.activate_account()`（`unipus_helper/ucampus_bot.py`）-> `UCampusBot._ensure_environment()` / `_create_driver()` / `_login()` -> `unipus_helper/browser.py` -> 环境检查；再看日志里的 Selenium 错误 |
 | 扫描不到课程、漏任务、重复任务 | `unipus_helper/course_catalog.py` 的 `scan_tasks()`、`_scan_course_directory()`、单元选择逻辑 -> 页面路由与 DOM 选择器 -> `unipus_helper/workbench_controller.py` 的扫描结果装载 |
 | 任务状态、计分、成绩显示错误 | `unipus_helper/task_grading.py` 的记录匹配与汇总 -> `course_catalog.py` 的数据采集 -> `WorkbenchController.snapshot()` -> `NativeBridge.refresh()` |
 | 某题识别错类型、漏识别或识别出重复题 | 先确定播放器类型；一般页面检查 `QuestionParser.strategies` 顺序及对应策略的 `can_parse()` / `parse()`，再看 `parse_all()` 的容器筛选；发布型页面检查 `PublishQuestionParser` 的题组和题型解析 |
