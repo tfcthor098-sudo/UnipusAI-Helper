@@ -619,6 +619,114 @@ class SsoAutofillBrowserTests(unittest.TestCase):
             '<div class="login-box" style="visibility:hidden"><input type="password"></div>'))
         self.assertFalse(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
 
+    # 新版 uai.unipus.cn 登录页的外壳：.app-body-layout 在背景配置加载完成前是 visibility:hidden（Loading...）。
+    def _open_uai_page(self, *, usso=True, layout_hidden=False, area='form', aged=True):
+        forms = {
+            'form': '<input id="username" type="text"><input id="password" type="password">',
+            'qr': '<div class="usso-qrcode"><canvas width="120" height="120"></canvas></div>',
+            'empty': '',
+        }
+        html = ('<!doctype html><meta charset="utf-8">'
+                '<div id="app-root" class="app-container">'
+                f'<div class="app-body-layout" style="visibility:{"hidden" if layout_hidden else "visible"}">'
+                f'<div id="login-area">{forms[area]}</div></div></div>')
+        if usso:
+            html += '<script>window.usso={login:{render:function(){}}};</script>'
+        self.driver.get('data:text/html;charset=utf-8,' + quote(html))
+        if aged:
+            self._age_page()
+
+    def _age_page(self):
+        # 模拟页面加载完成已超过 4 秒宽限期，避免测试真的等待。
+        self.driver.execute_script(
+            'const now = performance.now.bind(performance); performance.now = () => now() + 10000;')
+
+    def test_uai_page_stuck_on_loading_is_broken(self):
+        self._open_uai_page(layout_hidden=True)
+        self.assertTrue(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
+
+    def test_uai_page_without_usso_script_is_broken(self):
+        self._open_uai_page(usso=False)
+        self.assertTrue(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
+
+    def test_uai_page_with_empty_login_area_is_broken(self):
+        self._open_uai_page(area='empty')
+        self.assertTrue(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
+
+    def test_rendered_uai_page_is_not_broken(self):
+        self._open_uai_page()
+        self.assertFalse(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
+        self._open_uai_page(area='qr')
+        self.assertFalse(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
+
+    def test_uai_page_within_grace_period_is_not_broken(self):
+        self._open_uai_page(usso=False, layout_hidden=True, aged=False)
+        self.assertFalse(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
+
+    def test_broken_check_ignores_other_login_pages_after_grace_period(self):
+        self.driver.get('data:text/html;charset=utf-8,' + quote(
+            '<div class="login-box" style="visibility:hidden"><input type="password"></div>'
+            '<div class="app-body-layout" style="visibility:hidden"></div>'))
+        self._age_page()
+        self.assertFalse(self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS))
+
+    def _make_bot(self):
+        bot = app.UCampusBot.__new__(app.UCampusBot)
+        bot.driver = self.driver
+        bot.config = SimpleNamespace(username='user', password='secret', url='')
+        bot._shutdown_event = threading.Event()
+        return bot
+
+    def test_login_entry_finds_cas_form_and_submits_it(self):
+        self._open_cas_page(initialized=True)
+        bot = self._make_bot()
+        field = bot._wait_login_entry(timeout=3)
+        self.assertNotIsInstance(field, str)
+        self.assertEqual(field.get_attribute('name'), 'username')
+        self.assertTrue(bot._submit_login_form(field))
+        self.assertEqual(self.driver.execute_script('return window.submitted'), ['user', 'secret', True])
+
+    def test_login_entry_reports_broken_cas_page(self):
+        self._open_cas_page(initialized=False, bootstrap=False)
+        self.assertEqual(self._make_bot()._wait_login_entry(timeout=3), 'broken')
+
+    def test_login_entry_reports_stuck_uai_page_without_waiting_for_timeout(self):
+        self._open_uai_page(layout_hidden=True)
+        self.assertEqual(self._make_bot()._wait_login_entry(timeout=3), 'broken')
+
+    def test_login_entry_switches_back_to_password_tab(self):
+        html = '''<!doctype html><meta charset="utf-8">
+        <div class="tabs"><div class="tab" role="tab" onclick="sms.style.display='none';pw.style.display='block'">密码登录</div>
+          <div class="tab" role="tab">验证码登录</div></div>
+        <div id="sms"><input id="phone" type="tel"></div>
+        <div id="pw" style="display:none"><input id="username" type="text"><input id="password" type="password"></div>'''
+        self.driver.get('data:text/html;charset=utf-8,' + quote(html))
+        bot = self._make_bot()
+        with patch.object(app.UCampusBot, 'LOGIN_TAB_SWITCH_DELAY', 0):
+            field = bot._wait_login_entry(timeout=3)
+        self.assertNotIsInstance(field, str)
+        self.assertEqual(field.get_attribute('id'), 'username')
+
+    def test_login_entry_dismisses_script_error_alert(self):
+        html = ('<!doctype html><meta charset="utf-8"><input id="username" type="text">'
+                '<script>setTimeout(() => alert("Cannot read properties of undefined (reading login)"), 0)</script>')
+        self.driver.get('data:text/html;charset=utf-8,' + quote(html))
+        bot = self._make_bot()
+        self.assertEqual(bot._wait_login_entry(timeout=3), 'broken')
+        self.assertIn('reading login', bot._last_login_alert)
+        # 弹窗已关掉，后续操作不再被挡住。
+        self.assertEqual(self.driver.execute_script('return 1'), 1)
+
+    def test_login_diagnostics_do_not_read_input_values(self):
+        self._open_cas_page(initialized=True)
+        self.driver.execute_script("document.querySelector('[name=password]').value = 'secret-pw';"
+                                   "document.querySelector('[name=username]').value = 'alice01';")
+        info = self._make_bot()._collect_login_page_diagnostics()
+        self.assertEqual(info['readyState'], 'complete')
+        self.assertIn('password[name=password]', info['inputs'])
+        self.assertNotIn('secret-pw', repr(info))
+        self.assertNotIn('alice01', repr(info))
+
     def test_popup_watcher_skips_logout_confirm_and_clicks_benign_notice(self):
         html = '''<!doctype html><meta charset="utf-8">
         <div class="ant-modal-confirm">

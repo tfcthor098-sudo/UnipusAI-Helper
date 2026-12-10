@@ -23,7 +23,7 @@ from enum import Enum, auto
 from glob import glob
 from logging.handlers import RotatingFileHandler
 from typing import List, Optional, Dict, Any, Tuple, Callable
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from unipus_helper.paths import PROJECT_ROOT, app_data_dir
 from unipus_helper.question_progress import QuestionProgress
@@ -139,7 +139,8 @@ from openai import OpenAI
 from selenium.common.exceptions import (InvalidSessionIdException, JavascriptException, NoSuchDriverException,
                                         NoSuchElementException, NoSuchWindowException,
                                         TimeoutException, StaleElementReferenceException,
-                                        SessionNotCreatedException, WebDriverException)
+                                        SessionNotCreatedException, UnexpectedAlertPresentException,
+                                        WebDriverException)
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -14277,20 +14278,44 @@ class AISolver:
 
     # 旧版 CAS 登录页的脚本、bootstrap 样式来自 birdflock CDN；加载失败时登录框一直 visibility:hidden、
     # 账号表单没有激活，原本隐藏的「二次验证」模板因 .hidden 样式缺失直接露出来（用户名、秘钥为空）。
+    # 新版登录页（uai.unipus.cn/sso/）同样依赖 birdflock 上的 usso.min.js：脚本没加载时会弹窗并转到旧版页；
+    # 背景配置异常时外层 .app-body-layout 一直 visibility:hidden（卡在 Loading...），账号框永远点不到。
     # 只在文档加载完成后判断，避免把正在加载的页面误判为损坏。
     _SSO_PAGE_BROKEN_JS = r"""
         if (document.readyState !== 'complete') return false;
-        const box = document.querySelector('.login-box');
-        if (!box || !document.querySelector('#login-mode-web')) return false;
-        const mfa = document.querySelector('#mfa-container');
-        const mfaLeaked = !!(mfa && mfa.classList.contains('hidden')
-            && getComputedStyle(mfa).display !== 'none');
         // 登录框是页面脚本在异步回调里才设为可见的：加载完成后留一点宽限，避免把正在初始化的页面误判为损坏。
         const nav = (performance.getEntriesByType && performance.getEntriesByType('navigation')[0]) || null;
         const loadedFor = nav && nav.loadEventEnd ? performance.now() - nav.loadEventEnd : Infinity;
-        const boxHidden = getComputedStyle(box).visibility === 'hidden' && loadedFor > 4000;
-        const noScript = typeof window.jQuery !== 'function';
-        return mfaLeaked || boxHidden || noScript;
+        const graceOver = loadedFor > 4000;
+        const box = document.querySelector('.login-box');
+        if (box && document.querySelector('#login-mode-web')) {
+            const mfa = document.querySelector('#mfa-container');
+            const mfaLeaked = !!(mfa && mfa.classList.contains('hidden')
+                && getComputedStyle(mfa).display !== 'none');
+            const boxHidden = getComputedStyle(box).visibility === 'hidden' && graceOver;
+            const noScript = typeof window.jQuery !== 'function';
+            return mfaLeaked || boxHidden || noScript;
+        }
+        const onUai = location.hostname === 'uai.unipus.cn' && location.pathname.startsWith('/sso/');
+        const layout = document.querySelector('.app-body-layout');
+        if (!onUai && !(document.querySelector('#app-root.app-container') && layout)) return false;
+        if (!graceOver) return false;
+        const usso = window.usso;
+        if (!usso || (typeof usso !== 'object' && typeof usso !== 'function')) return true;
+        if (layout && getComputedStyle(layout).visibility === 'hidden') return true;
+        const root = document.querySelector('#root');
+        if (onUai && root && root.children.length === 0) return true;
+        const area = document.querySelector('#login-area');
+        if (area) {
+            const shown = el => (el.offsetParent !== null || el.getClientRects().length)
+                && getComputedStyle(el).visibility !== 'hidden';
+            const hasInput = Array.from(area.querySelectorAll('input'))
+                .some(el => el.type !== 'hidden' && shown(el));
+            const hasQr = Array.from(area.querySelectorAll('canvas, img, [class*="qrcode"], [class*="qr-code"]'))
+                .some(shown) || /扫码/.test(area.innerText || '');
+            if (!hasInput && !hasQr) return true;
+        }
+        return false;
     """
 
     _SSO_AUTOFILL_JS = r"""
@@ -16821,61 +16846,15 @@ class UCampusBot:
                     gui_log_queue.put(" 保存的登录会话已失效，改用账号密码登录...")
                     self._reset_login_state()
                     entry = None
+            elif getattr(self, '_session_file_discarded', False) is True:
+                # 保存的会话已作废（过期或损坏）：浏览器配置目录里可能还留着旧 Cookie，先清掉再打开登录页。
+                self._reset_login_state()
             if entry is None:
-                self.driver.get(login_url)
-                # SSO 直接跳回 ucloud（已有会话）时不再空等账号表单出现。
-                entry = self._wait_login_entry(timeout=30)
-                if entry == 'session' and not self._confirm_session_alive():
-                    entry = 'expired'
+                entry = self._open_login_entry(login_url)
             if entry == 'session':
-                username = None
                 gui_log_queue.put(" 检测到已有 U校园 登录会话，继续使用当前会话。")
-            elif entry is not None and entry != 'expired':
-                username = entry
             else:
-                if entry == 'expired' or self.driver.current_url.startswith(self._UCLOUD_PREFIX):
-                    gui_log_queue.put(" 保存的 U校园 登录会话已失效，正在重新登录...")
-                    self._reset_login_state()
-                elif login_url != DEFAULT_LOGIN_URL:
-                    gui_log_queue.put(" 登录地址未显示账号表单，正在使用兼容登录入口...")
-                else:
-                    raise TimeoutException("登录页没有显示账号表单")
-                self.driver.get(DEFAULT_LOGIN_URL)
-                username = WebDriverWait(self.driver, 120).until(
-                    EC.element_to_be_clickable((By.ID, 'username')))
-
-            if username is not None:
-                password = WebDriverWait(self.driver, 20).until(
-                    EC.element_to_be_clickable((By.ID, 'password')))
-                agreement_check = self.driver.find_element(By.ID, 'agreement')
-                self._fill_login_input(username, self.config.username, '账号')
-                self._fill_login_input(password, self.config.password, '密码')
-                if not agreement_check.is_selected():
-                    agreement_control = WebDriverWait(self.driver, 20).until(
-                        EC.element_to_be_clickable((
-                            By.CSS_SELECTOR,
-                            'label.usso-agreements-checkbox .usso-checkbox'
-                        )))
-                    agreement_control.click()
-                    try:
-                        for agree_button in self.driver.find_elements(
-                                By.CSS_SELECTOR, '.usso-modal-agreement .usso-btn-primary'):
-                            if agree_button.is_displayed():
-                                agree_button.click()
-                                gui_log_queue.put(" 已确认服务协议与隐私政策")
-                                break
-                    except Exception:
-                        pass
-
-                login_btn = WebDriverWait(self.driver, 20).until(
-                    EC.element_to_be_clickable((
-                        By.CSS_SELECTOR,
-                        '[id^="rc-tabs-"][id$="-panel-1"] form button'
-                    )))
-                login_btn.click()
-
-                gui_log_queue.put(" 如果遇到验证码，请在任务栏点开课程浏览器，手动完成人机验证。")
-                gui_log_queue.put("【等待】正在智能轮询登录状态...")
+                self._submit_login_form(entry)
                 WebDriverWait(self.driver, 120).until(
                     lambda driver: driver.current_url.startswith("https://ucloud.unipus.cn/"))
 
@@ -16893,6 +16872,310 @@ class UCampusBot:
             gui_log_queue.put(f" 登录执行流阻断: {error_msg[:50]}")
             logger.error(f"详细错误: {error_msg}", exc_info=True)
             return False
+
+    # uai.unipus.cn 的脚本加载失败时会自己降级到这个旧版 CAS 登录页（账号框只有 name="username"，没有 id）。
+    LEGACY_CAS_LOGIN_URL = "https://sso.unipus.cn/sso/login?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome"
+    LOGIN_PAGE_ATTEMPTS = 3
+    LOGIN_ENTRY_ROUND_SECONDS = 12.0
+    LOGIN_FALLBACK_ROUND_SECONDS = 20.0
+    # 损坏页加载完就能判定，不设间隔会在一秒内把刷新次数用完；CDN 抖动需要一点时间恢复。
+    LOGIN_RELOAD_MIN_INTERVAL = 5.0
+    LOGIN_AUTOFILL_RETRY_SECONDS = 10.0
+    LOGIN_TAB_SWITCH_ATTEMPTS = 2
+    LOGIN_TAB_SWITCH_DELAY = 3.0
+    _LOGIN_USERNAME_LOCATORS = (
+        (By.ID, 'username'),                            # 新版 uai.unipus.cn
+        (By.CSS_SELECTOR, 'input[name="username"]'),    # 旧版 sso.unipus.cn/sso/login
+    )
+
+    @classmethod
+    def _legacy_cas_login_url(cls, login_url: str) -> str:
+        """把登录地址里的 service 参数拼到旧版 CAS 登录页上；取不到时回到 ucloud 首页。"""
+        try:
+            service = parse_qs(urlsplit(login_url or '').query).get('service', [''])[0]
+        except Exception:
+            service = ''
+        if not service:
+            return cls.LEGACY_CAS_LOGIN_URL
+        return "https://sso.unipus.cn/sso/login?service=" + quote(service, safe='')
+
+    @staticmethod
+    def _is_legacy_cas_url(url: str) -> bool:
+        if not isinstance(url, str) or not url:
+            return False
+        parts = urlsplit(url)
+        return (parts.hostname or '').lower() == 'sso.unipus.cn' and (parts.path or '').startswith('/sso/login')
+
+    def _open_login_entry(self, login_url: str):
+        """打开登录页并等到账号输入框（或已有会话）出现；页面没加载完整时自动刷新，仍不行就换备用登录入口。"""
+        self._last_login_alert = ''
+        fallbacks = []
+        if login_url != DEFAULT_LOGIN_URL:
+            fallbacks.append((DEFAULT_LOGIN_URL, " 登录地址未显示账号表单，正在使用兼容登录入口..."))
+        fallbacks.append((self._legacy_cas_login_url(login_url),
+                          " 新版登录页一直没有显示账号表单，正在改用旧版 U校园 登录页..."))
+        target = login_url
+        rounds_left = self.LOGIN_PAGE_ATTEMPTS
+        timeout = self.LOGIN_ENTRY_ROUND_SECONDS
+        resets = reloads = 0
+        self.driver.get(target)
+        while not self._shutdown_event.is_set():
+            round_started = time.monotonic()
+            entry = self._wait_login_entry(timeout=timeout)
+            if entry == 'session':
+                if self._confirm_session_alive():
+                    return 'session'
+                entry = 'expired'
+            if entry not in (None, 'broken', 'expired'):
+                return entry
+            if self._shutdown_event.is_set():
+                break
+            current = self._current_url_or_empty()
+            if entry == 'expired' or (entry is None and current.startswith(self._UCLOUD_PREFIX)):
+                # SSO 凭残留会话直接跳回了首页，但会话其实已失效：清掉后重新打开登录页。
+                if resets >= 2:
+                    break
+                resets += 1
+                gui_log_queue.put(" 保存的 U校园 登录会话已失效，正在重新登录...")
+                self._reset_login_state()
+                if target == login_url:
+                    target = DEFAULT_LOGIN_URL
+                self.driver.get(target)
+                continue
+            rounds_left -= 1
+            if rounds_left > 0:
+                reloads += 1
+                gui_log_queue.put(f" 登录页未加载完整，正在刷新重试（第 {reloads} 次）…")
+                logger.warning("登录页未显示账号表单（%s），刷新重试 %s 次", entry or '超时', reloads)
+                pause = self.LOGIN_RELOAD_MIN_INTERVAL - (time.monotonic() - round_started)
+                if pause > 0 and self._shutdown_event.wait(pause):
+                    break
+                self._reload_login_page(target)
+                continue
+            fallback = None
+            while fallbacks:
+                url, message = fallbacks.pop(0)
+                if url == target or (self._is_legacy_cas_url(url) and self._is_legacy_cas_url(current)):
+                    continue
+                fallback = (url, message)
+                break
+            if fallback is None:
+                break
+            target, message = fallback
+            gui_log_queue.put(message)
+            logger.warning("登录页一直没有显示账号表单，改用备用入口: %s", urlsplit(target).hostname)
+            self.driver.get(target)
+            rounds_left = 1
+            timeout = self.LOGIN_FALLBACK_ROUND_SECONDS
+        if self._shutdown_event.is_set():
+            raise TimeoutException("登录已停止")
+        diagnostics = self._collect_login_page_diagnostics()
+        logger.error("登录页没有显示账号表单，页面现场: %s", diagnostics)
+        host = urlsplit(str(diagnostics.get('url') or '')).hostname or '未知页面'
+        state = '页面未加载完整' if diagnostics.get('broken') is True else diagnostics.get('readyState') or '状态未知'
+        raise TimeoutException(f"登录页没有显示账号表单（{host}，{state}）")
+
+    def _current_url_or_empty(self) -> str:
+        try:
+            url = self.driver.current_url
+        except UnexpectedAlertPresentException as exc:
+            self._note_login_alert(exc)
+            return ''
+        except Exception:
+            return ''
+        return url if isinstance(url, str) else ''
+
+    def _reload_login_page(self, target: str) -> None:
+        current = self._current_url_or_empty()
+        try:
+            if not current or current.startswith(('chrome-error://', 'about:', 'data:')):
+                self.driver.get(target)
+            else:
+                self.driver.refresh()
+        except UnexpectedAlertPresentException as exc:
+            self._note_login_alert(exc)
+            self.driver.get(target)
+
+    def _note_login_alert(self, exc: Optional[BaseException] = None) -> str:
+        """登录页脚本出错时会弹原生 alert：记下文案（截断）并关掉，避免后续操作全部被弹窗挡住。"""
+        text = getattr(exc, 'alert_text', None)
+        try:
+            alert = self.driver.switch_to.alert
+            if not isinstance(text, str) or not text:
+                text = alert.text
+            alert.dismiss()
+        except Exception:
+            pass
+        text = re.sub(r'\s+', ' ', text).strip()[:80] if isinstance(text, str) else ''
+        self._last_login_alert = text or '（无文案）'
+        logger.warning("登录页弹出脚本错误提示: %s", self._last_login_alert)
+        return self._last_login_alert
+
+    def _login_page_broken(self) -> bool:
+        try:
+            return self.driver.execute_script(AISolver._SSO_PAGE_BROKEN_JS) is True
+        except UnexpectedAlertPresentException:
+            raise
+        except Exception:
+            return False
+
+    # 登录页停在「验证码登录 / 扫码登录」时切回「密码登录」；已有可见密码框时不动。
+    _SWITCH_PASSWORD_TAB_JS = r"""
+        if (document.readyState !== 'complete') return false;
+        const shown = el => (el.offsetParent !== null || el.getClientRects().length)
+            && getComputedStyle(el).visibility !== 'hidden';
+        if (Array.from(document.querySelectorAll('input[type="password"]')).some(shown)) return false;
+        const compact = el => (el.innerText || el.textContent || '').replace(/\s+/g, '');
+        const tabs = Array.from(document.querySelectorAll(
+            '[role="tab"], [class*="tab"], li, a, span, div, button, p'))
+            .filter(el => shown(el) && /^(?:账号)?密码登录$|^账号登录$/.test(compact(el)));
+        const target = tabs.find(el => !tabs.some(other => other !== el && el.contains(other)));
+        if (!target) return false;
+        target.click();
+        return true;
+    """
+
+    def _switch_to_password_login(self) -> bool:
+        try:
+            switched = self.driver.execute_script(self._SWITCH_PASSWORD_TAB_JS) is True
+        except UnexpectedAlertPresentException:
+            raise
+        except Exception:
+            return False
+        if switched:
+            gui_log_queue.put(" 登录页没有停在「密码登录」，已自动切换")
+        return switched
+
+    _LOGIN_DIAGNOSTICS_JS = r"""
+        const shown = el => (el.offsetParent !== null || el.getClientRects().length)
+            && getComputedStyle(el).visibility !== 'hidden';
+        const counts = {};
+        for (const el of document.querySelectorAll('input')) {
+            const key = (el.type || 'text') + (el.id ? '#' + el.id : '')
+                + (el.name ? '[name=' + el.name + ']' : '') + (shown(el) ? '' : '(hidden)');
+            counts[key] = (counts[key] || 0) + 1;
+        }
+        return {
+            title: String(document.title || '').slice(0, 60),
+            readyState: document.readyState,
+            has_usso: typeof window.usso,
+            has_jquery: typeof window.jQuery,
+            inputs: Object.keys(counts).slice(0, 12)
+                .map(key => counts[key] > 1 ? key + ' x' + counts[key] : key).join(', '),
+            body_head: String((document.body && document.body.innerText) || '')
+                .replace(/\s+/g, ' ').trim().slice(0, 120),
+        };
+    """
+
+    def _collect_login_page_diagnostics(self) -> Dict[str, Any]:
+        """登录失败时记录页面现场（只记域名和路径，不读输入框的值，不记 query 里的 ticket 等参数）。"""
+        info: Dict[str, Any] = {}
+        url = self._current_url_or_empty()
+        parts = urlsplit(url)
+        if parts.scheme in ('http', 'https'):
+            port = f":{parts.port}" if parts.port else ''
+            info['url'] = f"{parts.scheme}://{parts.hostname or ''}{port}{parts.path or ''}"
+        else:
+            info['url'] = f"{parts.scheme}:" if parts.scheme else ''
+        try:
+            info['broken'] = self._login_page_broken()
+        except UnexpectedAlertPresentException as exc:
+            self._note_login_alert(exc)
+            info['broken'] = True
+        alert = getattr(self, '_last_login_alert', '')
+        if isinstance(alert, str) and alert:
+            info['alert'] = alert
+        try:
+            page = self.driver.execute_script(self._LOGIN_DIAGNOSTICS_JS)
+        except Exception as exc:
+            page = None
+            info['page_error'] = type(exc).__name__
+        if isinstance(page, dict):
+            for key in ('title', 'readyState', 'has_usso', 'has_jquery', 'inputs', 'body_head'):
+                value = page.get(key)
+                if isinstance(value, str):
+                    info[key] = value
+        return info
+
+    @staticmethod
+    def _element_attr(element, name: str) -> str:
+        try:
+            value = element.get_attribute(name)
+        except Exception:
+            return ''
+        return value if isinstance(value, str) else ''
+
+    def _submit_login_form(self, username) -> bool:
+        """填写账号密码并提交：新版登录页逐项操作，其他页面（旧版 CAS 等）用通用填表脚本。返回是否已提交。"""
+        if self._element_attr(username, 'id') == 'username':
+            self._submit_uai_login_form(username)
+            submitted = True
+        else:
+            self._fill_login_input(username, self.config.username, '账号')
+            result = self._submit_login_form_by_script()
+            submitted = result == 'submitted'
+            logger.info("登录页自动填写结果: %s", result)
+            if not submitted:
+                logger.warning("无法自动填写登录表单，页面现场: %s", self._collect_login_page_diagnostics())
+                gui_log_queue.put(" 无法自动填写登录表单，请在任务栏点开课程浏览器，手动登录 U校园（120 秒内）...")
+        if submitted:
+            gui_log_queue.put(" 如果遇到验证码，请在任务栏点开课程浏览器，手动完成人机验证。")
+        gui_log_queue.put("【等待】正在智能轮询登录状态...")
+        return submitted
+
+    def _submit_uai_login_form(self, username) -> None:
+        password = WebDriverWait(self.driver, 20).until(
+            EC.element_to_be_clickable((By.ID, 'password')))
+        agreement_check = self.driver.find_element(By.ID, 'agreement')
+        self._fill_login_input(username, self.config.username, '账号')
+        self._fill_login_input(password, self.config.password, '密码')
+        if not agreement_check.is_selected():
+            agreement_control = WebDriverWait(self.driver, 20).until(
+                EC.element_to_be_clickable((
+                    By.CSS_SELECTOR,
+                    'label.usso-agreements-checkbox .usso-checkbox'
+                )))
+            agreement_control.click()
+            try:
+                for agree_button in self.driver.find_elements(
+                        By.CSS_SELECTOR, '.usso-modal-agreement .usso-btn-primary'):
+                    if agree_button.is_displayed():
+                        agree_button.click()
+                        gui_log_queue.put(" 已确认服务协议与隐私政策")
+                        break
+            except Exception:
+                pass
+
+        login_btn = WebDriverWait(self.driver, 20).until(
+            EC.element_to_be_clickable((
+                By.CSS_SELECTOR,
+                '[id^="rc-tabs-"][id$="-panel-1"] form button'
+            )))
+        login_btn.click()
+
+    def _submit_login_form_by_script(self) -> str:
+        """用通用填表脚本填写并提交（兼容新版和旧版 CAS 页）；表单或按钮没就绪时短暂重试。"""
+        username = str(self.config.username or '')
+        password = str(getattr(self.config, 'password', '') or '')
+        result = 'no_form'
+        switches = 0
+        deadline = time.monotonic() + self.LOGIN_AUTOFILL_RETRY_SECONDS
+        while not self._shutdown_event.is_set():
+            try:
+                raw = self.driver.execute_script(AISolver._SSO_AUTOFILL_JS, username, password)
+                result = raw if isinstance(raw, str) else 'no_form'
+            except UnexpectedAlertPresentException as exc:
+                self._note_login_alert(exc)
+                result = 'alert'
+            except Exception as exc:
+                result = f'error:{type(exc).__name__}'
+            if result == 'submitted' or time.monotonic() >= deadline:
+                return result
+            if (result == 'no_form' and switches < self.LOGIN_TAB_SWITCH_ATTEMPTS
+                    and self._switch_to_password_login()):
+                switches += 1
+            time.sleep(0.5)
+        return result
 
     _UCLOUD_PREFIX = "https://ucloud.unipus.cn/"
     _UCLOUD_HOME = "https://ucloud.unipus.cn/home"
@@ -16996,9 +17279,11 @@ class UCampusBot:
         return True
 
     def _wait_login_entry(self, timeout: float = 30.0):
-        """等到登录入口状态明确：返回账号输入框元素、'session'（已有有效会话）、
-        'expired'（保存的会话已过期）；超时返回 None。"""
+        """等到登录入口状态明确：返回账号输入框元素、'session'（已有有效会话）、'expired'（保存的会话已过期）、
+        'broken'（登录页没加载完整或弹出了脚本错误，应刷新）；超时返回 None。"""
         deadline = time.monotonic() + timeout
+        tab_switches = 0
+        next_tab_switch = time.monotonic() + self.LOGIN_TAB_SWITCH_DELAY
         while time.monotonic() < deadline and not self._shutdown_event.is_set():
             try:
                 if self.driver.current_url.startswith(self._UCLOUD_PREFIX):
@@ -17006,13 +17291,31 @@ class UCampusBot:
                     if token:
                         return 'expired' if self._jwt_expired(token) else 'session'
                 else:
-                    element = EC.element_to_be_clickable((By.ID, 'username'))(self.driver)
-                    if element:
-                        return element
+                    # 损坏页里的输入框提交了也没反应，不当成可用表单，交给调用方立刻刷新。
+                    if self._login_page_broken():
+                        return 'broken'
+                    for locator in self._LOGIN_USERNAME_LOCATORS:
+                        element = self._find_clickable(locator)
+                        if element:
+                            return element
+                    if (tab_switches < self.LOGIN_TAB_SWITCH_ATTEMPTS
+                            and time.monotonic() >= next_tab_switch):
+                        next_tab_switch = time.monotonic() + self.LOGIN_TAB_SWITCH_DELAY
+                        if self._switch_to_password_login():
+                            tab_switches += 1
+            except UnexpectedAlertPresentException as exc:
+                self._note_login_alert(exc)
+                return 'broken'
             except (NoSuchElementException, StaleElementReferenceException, JavascriptException):
                 pass
             time.sleep(0.3)
         return None
+
+    def _find_clickable(self, locator):
+        try:
+            return EC.element_to_be_clickable(locator)(self.driver) or None
+        except (NoSuchElementException, StaleElementReferenceException):
+            return None
 
     def _confirm_session_alive(self, timeout: float = 15.0) -> bool:
         """jwt 未过期也可能已被服务器作废：首页渲染完成算有效，被踢回 SSO 算失效；判断不了时按有效处理。"""
@@ -17089,6 +17392,8 @@ class UCampusBot:
 
     def _restore_login_cookies(self) -> bool:
         """把上次保存的登录 cookie 注入浏览器；jwt 已过期或文件损坏时删除文件并返回 False。"""
+        # 记录这次是否丢弃了保存的会话（过期或损坏），_login 据此清理浏览器里残留的旧 Cookie。
+        self._session_file_discarded = False
         path = self._login_cookie_file()
         if not path or not os.path.exists(path):
             return False
@@ -17097,12 +17402,14 @@ class UCampusBot:
                 cookies = json.load(handle).get('cookies') or []
             jwt_value = next((c.get('value') for c in cookies if c.get('name') == 'jwt'), '')
             if not jwt_value or self._jwt_expired(jwt_value):
+                self._session_file_discarded = True
                 os.remove(path)
                 return False
             if self._sso_cookie_expired(cookies):
                 # jwt 有效期约 2 天，SSO 登录态（TGC）只有约 2 小时：只恢复 jwt 时 ucloud 正常，
                 # 但新版课程页要走 SSO 认证，会在做题时被踢回登录页，所以这里直接改用账号密码登录。
                 gui_log_queue.put(" 保存的 U校园 SSO 登录已过期（有效期约 2 小时），改用账号密码重新登录...")
+                self._session_file_discarded = True
                 os.remove(path)
                 return False
             payload = []
@@ -17118,6 +17425,7 @@ class UCampusBot:
             return True
         except Exception as exc:
             logger.debug(f"恢复登录会话失败: {str(exc)[:120]}")
+            self._session_file_discarded = True
             try:
                 os.remove(path)
             except OSError:

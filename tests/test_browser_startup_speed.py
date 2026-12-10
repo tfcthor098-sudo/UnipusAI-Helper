@@ -10,7 +10,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from selenium.common.exceptions import NoSuchDriverException, SessionNotCreatedException
+from selenium.common.exceptions import (NoSuchDriverException, NoSuchElementException, SessionNotCreatedException,
+                                        UnexpectedAlertPresentException)
+from selenium.webdriver.common.by import By
 
 import UnipusAI_Helper as app
 from unipus_helper.browser import CHROME, EDGE
@@ -235,6 +237,255 @@ class LoginEntryTests(unittest.TestCase):
     def test_unparseable_jwt_is_treated_as_live(self):
         self.assertFalse(app.UCampusBot._jwt_expired('not-a-jwt'))
 
+    def _field(self):
+        field = MagicMock()
+        field.is_displayed.return_value = True
+        field.is_enabled.return_value = True
+        return field
+
+    def test_legacy_cas_form_without_username_id_is_returned(self):
+        # 旧版 CAS 页（uai 脚本失败后的降级页）账号框只有 name="username"，没有 id。
+        field = self._field()
+
+        def find_element(by, value):
+            if by == By.ID:
+                raise NoSuchElementException(value)
+            self.assertEqual((by, value), (By.CSS_SELECTOR, 'input[name="username"]'))
+            return field
+        self.bot.driver.current_url = 'https://sso.unipus.cn/sso/login?service=x'
+        self.bot.driver.find_element.side_effect = find_element
+        self.bot.driver.execute_script.return_value = False
+        self.assertIs(self.bot._wait_login_entry(timeout=5), field)
+
+    def test_broken_login_page_is_reported_instead_of_its_form(self):
+        self.bot.driver.current_url = 'https://sso.unipus.cn/sso/login?service=x'
+        self.bot.driver.find_element.return_value = self._field()
+        self.bot.driver.execute_script.side_effect = (
+            lambda script, *args: script == app.AISolver._SSO_PAGE_BROKEN_JS)
+        self.assertEqual(self.bot._wait_login_entry(timeout=5), 'broken')
+
+    def test_native_alert_is_dismissed_and_reported_broken(self):
+        self.bot.driver.current_url = 'https://uai.unipus.cn/sso/index.html'
+        self.bot.driver.execute_script.side_effect = UnexpectedAlertPresentException(
+            alert_text="TypeError: Cannot read properties of undefined (reading 'login')")
+        self.assertEqual(self.bot._wait_login_entry(timeout=5), 'broken')
+        self.bot.driver.switch_to.alert.dismiss.assert_called_once()
+        self.assertIn('reading', self.bot._last_login_alert)
+
+    def test_switches_back_to_password_tab_when_form_missing(self):
+        field = self._field()
+        switched = []
+
+        def find_element(by, value):
+            if switched and by == By.ID:
+                return field
+            raise NoSuchElementException(value)
+
+        def execute_script(script, *args):
+            if script == app.UCampusBot._SWITCH_PASSWORD_TAB_JS:
+                switched.append(True)
+                return True
+            return False
+        self.bot.driver.current_url = 'https://uai.unipus.cn/sso/index.html'
+        self.bot.driver.find_element.side_effect = find_element
+        self.bot.driver.execute_script.side_effect = execute_script
+        with patch.object(app.UCampusBot, 'LOGIN_TAB_SWITCH_DELAY', 0), \
+                patch.object(app, 'gui_log_queue'):
+            self.assertIs(self.bot._wait_login_entry(timeout=5), field)
+        self.assertEqual(switched, [True])
+
+    def test_tab_switch_is_capped(self):
+        calls = []
+        self.bot.driver.current_url = 'https://uai.unipus.cn/sso/index.html'
+        self.bot.driver.find_element.side_effect = NoSuchElementException('x')
+        self.bot.driver.execute_script.side_effect = (
+            lambda script, *args: calls.append(1) or True
+            if script == app.UCampusBot._SWITCH_PASSWORD_TAB_JS else False)
+        with patch.object(app.UCampusBot, 'LOGIN_TAB_SWITCH_DELAY', 0), \
+                patch.object(app, 'gui_log_queue'):
+            self.assertIsNone(self.bot._wait_login_entry(timeout=0.5))
+        self.assertEqual(len(calls), app.UCampusBot.LOGIN_TAB_SWITCH_ATTEMPTS)
+
+
+class LoginFlowTests(unittest.TestCase):
+    """_login 在 SSO 过期、登录页损坏、降级到旧版 CAS 页时的恢复流程。"""
+    LEGACY = 'https://sso.unipus.cn/sso/login?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome'
+
+    def setUp(self):
+        self.enterContext(patch('UnipusAI_Helper.time.sleep'))
+        self.gui = self.enterContext(patch.object(app, 'gui_log_queue'))
+        self.bot = _make_bot()
+        self.bot.config = SimpleNamespace(username='student01', password='pw', url='')
+        self.bot.driver = MagicMock()
+        self.bot.driver.current_url = app.DEFAULT_LOGIN_URL
+        for name in ('anti_anti_cheat', '_dismiss_login_notices', '_save_login_cookies'):
+            self.enterContext(patch.object(app.UCampusBot, name))
+        self.enterContext(patch.object(app.UCampusBot, '_restore_login_cookies', return_value=False))
+        self.reset = self.enterContext(patch.object(app.UCampusBot, '_reset_login_state'))
+        self.enterContext(patch.object(app.UCampusBot, 'LOGIN_RELOAD_MIN_INTERVAL', 0))
+
+    def _gui_text(self):
+        return '\n'.join(str(c.args[0]) for c in self.gui.put.call_args_list)
+
+    def _submit_lands_on_home(self):
+        def submit(element):
+            self.bot.driver.current_url = 'https://ucloud.unipus.cn/home'
+            return True
+        return self.enterContext(patch.object(app.UCampusBot, '_submit_login_form', side_effect=submit))
+
+    def test_discarded_sso_session_clears_browser_cookies_before_opening_login_page(self):
+        order = []
+        self.reset.side_effect = lambda: order.append('reset')
+        self.bot.driver.get.side_effect = lambda url: order.append(('get', url))
+
+        def restore(_self):
+            _self._session_file_discarded = True
+            return False
+        field = MagicMock()
+        self._submit_lands_on_home()
+        with patch.object(app.UCampusBot, '_restore_login_cookies', restore), \
+                patch.object(app.UCampusBot, '_wait_login_entry', return_value=field):
+            self.assertTrue(self.bot._login())
+        self.assertEqual(order, ['reset', ('get', app.DEFAULT_LOGIN_URL)])
+
+    def test_missing_session_file_does_not_reset(self):
+        field = MagicMock()
+        self._submit_lands_on_home()
+        with patch.object(app.UCampusBot, '_restore_login_cookies',
+                          lambda _self: setattr(_self, '_session_file_discarded', False) or False), \
+                patch.object(app.UCampusBot, '_wait_login_entry', return_value=field):
+            self.assertTrue(self.bot._login())
+        self.reset.assert_not_called()
+
+    def test_broken_login_page_is_refreshed_then_form_is_submitted(self):
+        field = MagicMock()
+        submit = self._submit_lands_on_home()
+        with patch.object(app.UCampusBot, '_wait_login_entry', side_effect=['broken', field]):
+            self.assertTrue(self.bot._login())
+        self.bot.driver.refresh.assert_called_once()
+        submit.assert_called_once_with(field)
+        self.assertIn('正在刷新重试（第 1 次）', self._gui_text())
+
+    def test_error_page_is_reopened_instead_of_refreshed(self):
+        field = MagicMock()
+        self._submit_lands_on_home()
+        self.bot.driver.get.side_effect = (
+            lambda url: setattr(self.bot.driver, 'current_url', 'chrome-error://chromewebdata/'))
+        with patch.object(app.UCampusBot, '_wait_login_entry', side_effect=[None, field]):
+            self.assertTrue(self.bot._login())
+        self.bot.driver.refresh.assert_not_called()
+        self.assertEqual([c.args[0] for c in self.bot.driver.get.call_args_list],
+                         [app.DEFAULT_LOGIN_URL, app.DEFAULT_LOGIN_URL])
+
+    def test_falls_back_to_legacy_cas_page_and_submits_with_compatible_autofill(self):
+        legacy_field = MagicMock()
+        legacy_field.get_attribute.return_value = None  # 旧版页账号框没有 id
+        scripts = []
+
+        def execute_script(script, *args):
+            if script == app.AISolver._SSO_AUTOFILL_JS:
+                scripts.append(args)
+                if len(scripts) == 1:
+                    return 'waiting_button'
+                self.bot.driver.current_url = 'https://ucloud.unipus.cn/home'
+                return 'submitted'
+            return None
+        self.bot.driver.execute_script.side_effect = execute_script
+        waits = MagicMock(side_effect=[None, 'broken', None, legacy_field])
+        with patch.object(app.UCampusBot, '_wait_login_entry', waits), \
+                patch.object(app.UCampusBot, '_fill_login_input') as fill:
+            self.assertTrue(self.bot._login())
+        self.assertEqual([c.args[0] for c in self.bot.driver.get.call_args_list],
+                         [app.DEFAULT_LOGIN_URL, self.LEGACY])
+        self.assertEqual(self.bot.driver.refresh.call_count, 2)
+        self.assertEqual([c.kwargs['timeout'] for c in waits.call_args_list],
+                         [12.0, 12.0, 12.0, 20.0])
+        fill.assert_called_once_with(legacy_field, 'student01', '账号')
+        self.assertEqual(scripts[-1], ('student01', 'pw'))
+        self.assertIn('改用旧版 U校园 登录页', self._gui_text())
+        self.assertIn('登录验证握手成功', self._gui_text())
+
+    def test_custom_login_url_tries_default_entry_before_legacy_page(self):
+        self.bot.config.url = 'https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fcourse'
+        field = MagicMock()
+        self._submit_lands_on_home()
+        with patch.object(app.UCampusBot, '_wait_login_entry', side_effect=[None, None, None, field]):
+            self.assertTrue(self.bot._login())
+        self.assertEqual([c.args[0] for c in self.bot.driver.get.call_args_list],
+                         [self.bot.config.url, app.DEFAULT_LOGIN_URL])
+        self.assertIn('兼容登录入口', self._gui_text())
+
+    def test_expired_session_on_login_page_is_reset_and_reopened(self):
+        field = MagicMock()
+        self._submit_lands_on_home()
+        with patch.object(app.UCampusBot, '_wait_login_entry', side_effect=['expired', field]):
+            self.assertTrue(self.bot._login())
+        self.reset.assert_called_once()
+        self.bot.driver.refresh.assert_not_called()
+
+    def test_failure_logs_sanitized_page_diagnostics(self):
+        self.bot.driver.current_url = self.LEGACY + '&ticket=ST-123-secret'
+
+        def execute_script(script, *args):
+            if script == app.UCampusBot._LOGIN_DIAGNOSTICS_JS:
+                return {'title': '登录', 'readyState': 'complete', 'has_usso': 'undefined',
+                        'has_jquery': 'undefined', 'inputs': 'text[name=username](hidden)',
+                        'body_head': '业务要求需要二次密码验证'}
+            return False
+        self.bot.driver.execute_script.side_effect = execute_script
+        with patch.object(app.UCampusBot, '_wait_login_entry', return_value=None), \
+                patch.object(app, 'logger') as log:
+            self.assertFalse(self.bot._login())
+        # 已经在旧版页：刷新 2 次后没有新的备用入口可换。
+        self.assertEqual(self.bot.driver.refresh.call_count, 2)
+        diag_calls = [c for c in log.error.call_args_list if '页面现场' in str(c.args[0])]
+        self.assertEqual(len(diag_calls), 1)
+        diagnostics = diag_calls[0].args[1]
+        self.assertEqual(diagnostics['url'], 'https://sso.unipus.cn/sso/login')
+        self.assertEqual(diagnostics['readyState'], 'complete')
+        self.assertIs(diagnostics['broken'], False)
+        self.assertNotIn('ST-123', repr(diagnostics))
+        self.assertNotIn('student01', repr(diagnostics))
+        self.assertIn('登录页没有显示账号表单（sso.unipus.cn', self._gui_text())
+
+    def test_unsubmitted_autofill_asks_for_manual_login(self):
+        element = MagicMock()
+        element.get_attribute.return_value = ''
+        self.bot.driver.execute_script.side_effect = (
+            lambda script, *args: 'no_form' if script == app.AISolver._SSO_AUTOFILL_JS else None)
+        with patch.object(app.UCampusBot, '_fill_login_input'), \
+                patch.object(app.UCampusBot, 'LOGIN_AUTOFILL_RETRY_SECONDS', 0):
+            self.assertFalse(self.bot._submit_login_form(element))
+        text = self._gui_text()
+        self.assertIn('手动登录', text)
+        self.assertNotIn('如果遇到验证码', text)
+
+    def test_quickly_broken_pages_are_not_refreshed_back_to_back(self):
+        field = MagicMock()
+        self._submit_lands_on_home()
+        waits = []
+        with patch.object(app.UCampusBot, 'LOGIN_RELOAD_MIN_INTERVAL', 5.0), \
+                patch.object(self.bot._shutdown_event, 'wait', side_effect=lambda t: waits.append(t) or False), \
+                patch.object(app.UCampusBot, '_wait_login_entry', side_effect=['broken', field]):
+            self.assertTrue(self.bot._login())
+        self.assertEqual(len(waits), 1)
+        self.assertGreater(waits[0], 4.0)
+
+    def test_stop_during_refresh_pause_aborts_login(self):
+        self.bot._shutdown_event.wait = lambda t: self.bot._shutdown_event.set() or True
+        with patch.object(app.UCampusBot, 'LOGIN_RELOAD_MIN_INTERVAL', 5.0), \
+                patch.object(app.UCampusBot, '_wait_login_entry', return_value='broken'):
+            self.assertFalse(self.bot._login())
+        self.bot.driver.refresh.assert_not_called()
+        self.assertNotIn('登录执行流阻断', self._gui_text())
+
+    def test_legacy_cas_url_keeps_service(self):
+        build = app.UCampusBot._legacy_cas_login_url
+        self.assertEqual(build(app.DEFAULT_LOGIN_URL), self.LEGACY)
+        self.assertEqual(build('https://ucloud.unipus.cn/home'), app.UCampusBot.LEGACY_CAS_LOGIN_URL)
+        self.assertEqual(build('https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fa.cn%2Fx%3Fy%3D1'),
+                         'https://sso.unipus.cn/sso/login?service=https%3A%2F%2Fa.cn%2Fx%3Fy%3D1')
+
 
 class LoginCookiePersistenceTests(unittest.TestCase):
     def setUp(self):
@@ -295,6 +546,11 @@ class LoginCookiePersistenceTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.path))
         self.bot.driver.execute_cdp_cmd.assert_not_called()
         self.assertIn('SSO', gui_log.put.call_args.args[0])
+        self.assertTrue(self.bot._session_file_discarded)
+
+    def test_missing_session_file_is_not_marked_discarded(self):
+        self.assertFalse(self.bot._restore_login_cookies())
+        self.assertFalse(self.bot._session_file_discarded)
 
     def test_saved_session_with_live_sso_is_restored(self):
         self.bot.driver.execute_cdp_cmd.return_value = self._with_sso_expire(
