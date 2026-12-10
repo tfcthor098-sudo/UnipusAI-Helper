@@ -440,6 +440,8 @@ class Question:
     link_items: List[Dict] = field(default_factory=list)
     is_evaluation: bool = False
     visual_context: Any = None
+    # 全页只有这一道单输入框写作/简答题：整段回答直接写入，不按题号切分。
+    whole_text_answer: bool = False
 
     @property
     def answer_count(self) -> int:
@@ -556,6 +558,211 @@ def find_dropdown_triggers(driver, root):
 
 def has_visible_dropdown(driver, root) -> bool:
     return bool(find_dropdown_triggers(driver, root))
+
+
+# 只认「当前真正可见」的下拉菜单容器；不再用 [class*="dropdown"] li 这种会命中隐藏残留节点的宽选择器。
+VISIBLE_DROPDOWN_MENU_SELECTOR = (
+    '.ant-dropdown:not(.ant-dropdown-hidden) .ant-dropdown-menu, '
+    '.ant-select-dropdown:not(.ant-select-dropdown-hidden), [role="listbox"]'
+)
+DROPDOWN_OPTION_SELECTOR = (
+    '.ant-dropdown-menu-item, .ant-select-item-option, [role="option"], li[class*="option"]'
+)
+DROPDOWN_OPEN_WAIT_SECONDS = 1.5
+DROPDOWN_POLL_SECONDS = 0.15
+
+VISIBLE_DROPDOWN_MENUS_JS = r"""
+const HIDDEN = /(^|\s)(ant-dropdown-hidden|ant-select-dropdown-hidden)(\s|$)/;
+const cls = (n) => (typeof n.className === 'string' ? n.className : (n.getAttribute('class') || ''));
+const visible = (el) => {
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+        if (HIDDEN.test(cls(n))) return false;
+        const cs = getComputedStyle(n);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+    }
+    const r = el.getBoundingClientRect();
+    return el.getClientRects().length > 0 && r.width > 0 && r.height > 0;
+};
+const found = [];
+document.querySelectorAll(arguments[0]).forEach((el) => {
+    if (!found.includes(el) && visible(el)) found.push(el);
+});
+return found.filter((el) => !found.some((other) => other !== el && other.contains(el)));
+"""
+
+# 与触发器距离最近的菜单排在前面（多个新菜单并存时用于绑定当前空）。
+NEAREST_DROPDOWN_MENU_JS = r"""
+const t = arguments[0].getBoundingClientRect();
+const tx = t.left + t.width / 2, ty = t.top + t.height / 2;
+const dist = (el) => {
+    const r = el.getBoundingClientRect();
+    const dx = Math.max(r.left - tx, 0, tx - r.right);
+    const dy = Math.max(r.top - ty, 0, ty - r.bottom);
+    return dx * dx + dy * dy;
+};
+return Array.from(arguments[1]).sort((a, b) => dist(a) - dist(b));
+"""
+
+# 在页面左上角非交互区域派发一次完整点击，用于关闭不响应 ESC 的 AntD 下拉菜单。
+DISMISS_DROPDOWN_JS = r"""
+const menus = Array.from(arguments[0] || []);
+const isInteractive = (el) => !el || el === document.documentElement ? false :
+    !!el.closest('a,button,input,textarea,select,label,[role="button"],[role="combobox"],'
+                 + '[role="option"],[role="listbox"],[class*="select"],[class*="dropdown"],[tabindex]');
+let target = document.body;
+const points = [[2, 2], [window.innerWidth - 3, 2], [2, window.innerHeight - 3],
+                [window.innerWidth - 3, window.innerHeight - 3]];
+for (const [x, y] of points) {
+    const el = document.elementFromPoint(x, y);
+    if (el && !isInteractive(el) && !menus.some((m) => m.contains(el))) { target = el; break; }
+}
+const opts = {bubbles: true, cancelable: true, view: window, clientX: 2, clientY: 2, button: 0};
+['mousedown', 'mouseup', 'click'].forEach((type) => target.dispatchEvent(new MouseEvent(type, opts)));
+return true;
+"""
+
+# 后台窗口里原生点击失灵时的兜底：对触发器（优先内部的 .user-answer-text）派发一次完整鼠标点击。
+DISPATCH_CLICK_JS = r"""
+const trigger = arguments[0];
+const target = trigger.querySelector('.user-answer-text') || trigger;
+const r = target.getBoundingClientRect();
+const opts = {bubbles: true, cancelable: true, view: window, button: 0,
+              clientX: r.left + r.width / 2, clientY: r.top + r.height / 2};
+['mousedown', 'mouseup', 'click'].forEach((type) => target.dispatchEvent(new MouseEvent(type, opts)));
+return true;
+"""
+
+
+def _find_visible_dropdown_menus(driver) -> Optional[List[Any]]:
+    """返回当前真正可见的下拉菜单；浏览器无法执行检测脚本时返回 None（与「没有菜单」区分）。"""
+    try:
+        menus = driver.execute_script(VISIBLE_DROPDOWN_MENUS_JS, VISIBLE_DROPDOWN_MENU_SELECTOR)
+    except Exception:
+        return None
+    if not isinstance(menus, list):
+        return None
+    visible = []
+    for menu in menus:
+        try:
+            if menu.is_displayed():
+                visible.append(menu)
+        except Exception:
+            continue
+    return visible
+
+
+def _dismiss_open_dropdowns(driver, timeout: float = 0.6) -> bool:
+    """关闭所有可见下拉菜单：先发 ESC，仍未关闭则点击页面空白处。返回是否已无可见菜单。"""
+    menus = _find_visible_dropdown_menus(driver)
+    if not menus:
+        return True
+    try:
+        ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+    except Exception:
+        pass
+    time.sleep(DROPDOWN_POLL_SECONDS)
+    menus = _find_visible_dropdown_menus(driver)
+    if not menus:
+        return True
+    try:
+        driver.execute_script(DISMISS_DROPDOWN_JS, menus)
+    except Exception:
+        pass
+    deadline = time.monotonic() + timeout
+    while True:
+        menus = _find_visible_dropdown_menus(driver)
+        if not menus:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(DROPDOWN_POLL_SECONDS)
+
+
+def _wait_new_dropdown_menu(driver, trigger, before: List[Any],
+                            timeout: float = DROPDOWN_OPEN_WAIT_SECONDS):
+    """等待点击后新出现的可见菜单；有多个时取离触发器最近的。超时返回 None。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        menus = _find_visible_dropdown_menus(driver)
+        if menus is None:
+            return None
+        fresh = [menu for menu in menus if menu not in before]
+        if len(fresh) == 1:
+            return fresh[0]
+        if fresh:
+            try:
+                ordered = driver.execute_script(NEAREST_DROPDOWN_MENU_JS, trigger, fresh)
+            except Exception:
+                ordered = None
+            return ordered[0] if isinstance(ordered, list) and ordered else fresh[0]
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(DROPDOWN_POLL_SECONDS)
+
+
+def _open_dropdown_for_trigger(driver, trigger, scroll_target=None):
+    """打开 trigger 对应的下拉菜单并返回该菜单；打不开或无法检测时返回 None。
+
+    依次尝试 trigger.click()、ActionChains 点击、JS 鼠标事件，任一策略弹出新菜单即停。
+    """
+    try:
+        driver.execute_script(
+            "arguments[0].scrollIntoView({block: 'center', behavior: 'instant'});",
+            scroll_target if scroll_target is not None else trigger)
+    except Exception:
+        pass
+    time.sleep(DROPDOWN_POLL_SECONDS)
+    _dismiss_open_dropdowns(driver)
+    before = _find_visible_dropdown_menus(driver)
+    if before is None:
+        return None
+    openers = (
+        lambda: trigger.click(),
+        lambda: ActionChains(driver).move_to_element(trigger).click().perform(),
+        lambda: driver.execute_script(DISPATCH_CLICK_JS, trigger),
+    )
+    for opener in openers:
+        try:
+            opener()
+        except Exception:
+            continue
+        menu = _wait_new_dropdown_menu(driver, trigger, before)
+        if menu is not None:
+            return menu
+        if _find_visible_dropdown_menus(driver) is None:
+            return None
+    return None
+
+
+def _normalize_option_text(text: str) -> str:
+    return re.sub(r'\s+', ' ', (text or '').replace('\u00a0', ' ')).strip().casefold()
+
+
+def _visible_dropdown_options(menu) -> List[Any]:
+    try:
+        options = menu.find_elements(By.CSS_SELECTOR, DROPDOWN_OPTION_SELECTOR)
+    except Exception:
+        return []
+    visible = []
+    for option in options if isinstance(options, list) else []:
+        try:
+            if option.is_displayed() and option not in visible:
+                visible.append(option)
+        except Exception:
+            continue
+    return visible
+
+
+def _dropdown_option_label(option) -> str:
+    for getter in (lambda: option.text, lambda: option.get_attribute('title'),
+                   lambda: option.get_attribute('textContent')):
+        try:
+            value = getter()
+        except Exception:
+            continue
+        if isinstance(value, str) and value.strip():
+            return re.sub(r'\s+', ' ', value.replace('\u00a0', ' ')).strip()
+    return ''
 
 
 PREFIX_STOPWORDS = {
@@ -4095,26 +4302,23 @@ class DropdownSelectStrategy(QuestionParserStrategy):
 
     @staticmethod
     def _peek_dropdown_options(driver, trigger) -> List[str]:
+        options = []
         try:
-            ActionChains(driver).move_to_element(trigger).click().perform()
-            time.sleep(0.5)
-            items = driver.find_elements(By.CSS_SELECTOR,
-                                         '.ant-select-item-option, .ant-dropdown-menu-item, '
-                                         '[role="option"], li[class*="option"]')
-            options = []
-            for item in items:
-                try:
-                    if not item.is_displayed():
-                        continue
-                    label = (item.text or '').strip()
+            menu = _open_dropdown_for_trigger(driver, trigger)
+            if menu is not None:
+                for item in _visible_dropdown_options(menu):
+                    label = _dropdown_option_label(item)
                     if label and label != CLOZE_DROPDOWN_PLACEHOLDER and label not in options:
                         options.append(label)
-                except Exception:
-                    continue
-            ActionChains(driver).send_keys(Keys.ESCAPE).perform()
-            return options
         except Exception:
-            return []
+            options = []
+        finally:
+            # AntD Dropdown 常不响应 ESC；必须确认关闭，否则答题时点第 1 空反而把菜单关掉。
+            try:
+                _dismiss_open_dropdowns(driver)
+            except Exception:
+                pass
+        return options
 
     def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
         blanks = []
@@ -4174,7 +4378,9 @@ class DropdownSelectStrategy(QuestionParserStrategy):
                 'options': options
             })
 
-        title_elem = WebDriverHelper.safe_find_element(driver, Selectors.QUESTION_TITLE, container)
+        # 容器已加载完毕，标题不存在时不再每个选择器空等 5 秒（原先解析阶段耗时约 16 秒）。
+        titles = WebDriverHelper.safe_find_elements(driver, Selectors.QUESTION_TITLE, container)
+        title_elem = titles[0] if titles else None
         text = title_elem.text.strip() if title_elem else "下拉选择填空"
         if directions:
             text = directions + text
@@ -5332,10 +5538,31 @@ def _is_redo_label(text: str) -> bool:
     return ''.join(text.split()).casefold() in _COMPACT_REDO_LABELS
 
 
+def mark_whole_text_answer(questions: List[Question]) -> bool:
+    """全页只有一道单输入框写作/简答题时，标记整段回答直接写入，不按题号切分。
+
+    同一页有多道题时（AI 回答里会有 1. 2. 分别对应各题），必须保持按题号拆分。
+    """
+    single = (len(questions) == 1
+              and questions[0].q_type in (QuestionType.TEXT, QuestionType.MY_VOICE_TEXT)
+              and len(questions[0].inputs) == 1)
+    for question in questions:
+        question.whole_text_answer = single
+    return single
+
+
 class AnswerExecutor:
 
     ANSWER_LABEL_PATTERN = r'(?:My voice文字作答|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)'
-    NUMBER_PREFIX_PATTERN = r'(?:空\s*)?\d+\s*[.、:：\)\]]|Blank\s*\d+\s*[.、:：\)\]]'
+    # 题号后的分隔符：点号后不能紧跟数字（排除 3.5），冒号后不能紧跟数字（排除 10:00、2:1）；
+    # 「1.3.14」这种题号直接接小数的写法仍按题号处理。
+    NUMBER_SEPARATOR_PATTERN = r'(?:\.(?!\d)|\.(?=\d+\.\d)|[、\)\]]|[:：](?!\d))'
+    # 带「空 / Blank」前缀的题号语义明确，冒号后可直接跟数字答案（空1：3.14）。
+    LABELED_NUMBER_SEPARATOR_PATTERN = r'(?:\.(?!\d)|\.(?=\d+\.\d)|[、\)\]:：])'
+    # 纯数字题号限 1~3 位且前后不连数字，四位年份（in 2026.）不会被当成题号。
+    NUMBER_PREFIX_PATTERN = (r'空\s*\d{1,3}(?!\d)\s*' + LABELED_NUMBER_SEPARATOR_PATTERN
+                             + r'|(?<!\d)\d{1,3}(?!\d)\s*' + NUMBER_SEPARATOR_PATTERN
+                             + r'|Blank\s*\d{1,3}(?!\d)\s*' + LABELED_NUMBER_SEPARATOR_PATTERN)
 
     def __init__(self, driver, tts: Optional["TTSEngine"] = None, stop_requested=None,
                  config=None):
@@ -5759,14 +5986,23 @@ class AnswerExecutor:
 
     @classmethod
     def _extract_answer_by_number(cls, answer: str, question_number: int) -> str:
-        answer = cls._normalize_answer_labels(answer)
-        label_prefix = rf'(?:{cls.ANSWER_LABEL_PATTERN}\s*[：:]\s*)?'
+        # 不再先把句中数字统一换行：只认「行首题号」或「同行内的下一题号 / 题型标签+题号」
+        # 作为本题结尾，正文里的 10:00、No. 88、in 2026.、2:1、3.5 都不会截断答案。
+        answer = (answer or '').strip()
+        label = rf'(?:{cls.ANSWER_LABEL_PATTERN}\s*[：:]\s*)'
         number_prefix = cls._number_prefix_pattern(question_number)
-        next_prefix = rf'(?<![$\w])(?:{cls.ANSWER_LABEL_PATTERN}\s*[：:]\s*)?(?:{cls.NUMBER_PREFIX_PATTERN})'
-        pattern = rf'(?<![$\w]){label_prefix}{number_prefix}\s*(.+?)(?=\s*{next_prefix}\s*|$)'
-        match = re.search(pattern, answer, re.DOTALL)
-        if match:
-            return cls._clean_extracted_answer(match.group(1))
+        next_number = cls._number_prefix_pattern(question_number + 1)
+        boundary = (
+            rf'(?=\n[ \t]*{label}?(?:{cls.NUMBER_PREFIX_PATTERN})'
+            rf'|\s*(?<![$\w]){label}?{next_number}'
+            rf'|\s*(?<![$\w]){label}(?:{cls.NUMBER_PREFIX_PATTERN})'
+            rf'|\s*$)'
+        )
+        for start in (rf'(?:^|(?<=\n))[ \t]*{label}?{number_prefix}',
+                      rf'(?<![$\w]){label}?{number_prefix}'):
+            match = re.search(rf'{start}\s*(.+?){boundary}', answer, re.DOTALL | re.I)
+            if match:
+                return cls._clean_extracted_answer(match.group(1))
 
         lines = [l.strip() for l in answer.split('\n') if l.strip()]
         for line in lines:
@@ -5800,9 +6036,11 @@ class AnswerExecutor:
         answer = re.sub(rf'\s*{cls.ANSWER_LABEL_PATTERN}\s*[：:]\s*$', '', answer.strip(), flags=re.I)
         return answer.strip()
 
-    @staticmethod
-    def _number_prefix_pattern(number: int) -> str:
-        return rf'(?:(?:空\s*)?{number}\s*[.、:：\)\]]|Blank\s*{number}\s*[.、:：\)\]])'
+    @classmethod
+    def _number_prefix_pattern(cls, number: int) -> str:
+        sep, labeled = cls.NUMBER_SEPARATOR_PATTERN, cls.LABELED_NUMBER_SEPARATOR_PATTERN
+        return (rf'(?:空\s*{number}(?!\d)\s*{labeled}|(?<!\d){number}(?!\d)\s*{sep}'
+                rf'|Blank\s*{number}(?!\d)\s*{labeled})')
 
     RECORD_LEAD_PAD = 0.8
     RECORD_RETRY_PAD = 1.3
@@ -6498,7 +6736,10 @@ class AnswerExecutor:
 
         expected_count = len(q.inputs)
 
-        if expected_count == 1:
+        if expected_count == 1 and getattr(q, 'whole_text_answer', False):
+            # 全页单题写作/简答：作文里自带的 1. 2. 分点也属于正文，不能当成题号截断。
+            ans = self._clean_direct_text_answer(answer)
+        elif expected_count == 1:
             ans = self._extract_answer_by_number(answer, q.number)
             if not ans and q.q_type == QuestionType.TEXT:
                 direct = self._clean_direct_text_answer(answer)
@@ -6507,6 +6748,7 @@ class AnswerExecutor:
             if not ans:
                 answers = self._parse_banked_answer(answer, expected_count)
                 ans = answers[0] if answers else ""
+            self._warn_if_text_answer_truncated(q, answer, ans)
         else:
             answers = self._parse_banked_answer(answer, expected_count)
             success_count = 0
@@ -6536,7 +6778,7 @@ class AnswerExecutor:
                 print(f"\t题{q.number}: 补全句子翻译只提交横线部分，已去掉题干原有英文")
                 ans = trimmed
 
-        print(f"\t题{q.number}: {ans[:60]}..." if ans else f"\t题{q.number}: (空)")
+        print(f"\t题{q.number}（{len(ans)}字）: {ans[:60]}..." if ans else f"\t题{q.number}: (空)")
 
         if ans:
             inp = q.inputs[0]
@@ -6786,10 +7028,37 @@ class AnswerExecutor:
             lines.append(current)
         return lines
 
+    @classmethod
+    def _warn_if_text_answer_truncated(cls, q: Question, answer: str, ans: str) -> bool:
+        """单题回答被按题号提取后明显变短时提醒一行，便于第一时间发现误截断。
+
+        回答里出现了其他行首题号（多题共用同一份回答）时属于正常拆分，不提醒。
+        """
+        if not ans or q.q_type not in (QuestionType.TEXT, QuestionType.MY_VOICE_TEXT):
+            return False
+        label = rf'(?:{cls.ANSWER_LABEL_PATTERN}\s*[：:]\s*)?'
+        numbers = {int(n) for n in re.findall(
+            rf'(?:^|\n)[ \t]*{label}(?:空\s*|Blank\s*)?(\d{{1,3}})(?!\d)\s*{cls.NUMBER_SEPARATOR_PATTERN}',
+            answer or '', re.I)}
+        if numbers - {q.number}:
+            return False
+        original_len = len(cls._clean_direct_text_answer(answer))
+        if original_len > 80 and len(ans) < original_len * 0.6:
+            print(f"\t题{q.number}: 提醒：提取后只剩 {len(ans)} 字，明显短于 AI 原始回答 "
+                  f"{original_len} 字，请确认答案是否被截断")
+            return True
+        return False
+
     @staticmethod
     def _clean_direct_text_answer(answer: str) -> str:
-        answer = re.sub(r'^(My voice文字作答|简答题|答案|Answer)[：:]\s*', '', answer.strip(), flags=re.I)
-        answer = re.sub(r'^\d+\s*[.、)\]]\s*', '', answer).strip()
+        """去掉开头的「简答题: 1.」「My voice文字作答：\\n1、」等前缀，正文原样保留。
+
+        前缀里的题号同样要求点号/冒号后不紧跟数字，开头就是 10:00、3.5 的答案不会被误删。
+        """
+        answer = re.sub(rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '',
+                        (answer or '').strip(), flags=re.I)
+        answer = re.sub(rf'^\d{{1,3}}(?!\d)\s*{AnswerExecutor.NUMBER_SEPARATOR_PATTERN}\s*', '',
+                        answer).strip()
         return answer
 
     @staticmethod
@@ -7028,10 +7297,12 @@ class AnswerExecutor:
         text = re.sub(
             rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', answer.strip(), flags=re.I
         )
+        # 纯数字题号的冒号后不能紧跟数字（10:00 不是第 10 空）；「空1：3.14」这类带前缀的不受限。
         token_re = re.compile(
-            r'(?<![\d.])(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|[、:：\)\]])', re.I
+            r'(?<![\d.])(?:(?:空|Blank)\s*(\d{1,2})\s*' + AnswerExecutor.LABELED_NUMBER_SEPARATOR_PATTERN
+            + r'|(\d{1,2})\s*' + AnswerExecutor.NUMBER_SEPARATOR_PATTERN + r')', re.I
         )
-        tokens = [(int(m.group(1)), m.start(), m.end()) for m in token_re.finditer(text)]
+        tokens = [(int(m.group(1) or m.group(2)), m.start(), m.end()) for m in token_re.finditer(text)]
         if not tokens:
             return []
 
@@ -7136,6 +7407,118 @@ class AnswerExecutor:
             return (body, index) if body else ('', index)
         return text, -1
 
+    DROPDOWN_BLANK_ATTEMPTS = 3
+    DROPDOWN_VERIFY_SECONDS = 1.2
+
+    def _open_dropdown_menu(self, select_wrapper, trigger):
+        """打开当前空自己的下拉菜单；无可见菜单时返回 None（不会返回隐藏残留节点）。"""
+        return _open_dropdown_for_trigger(self.driver, trigger, scroll_target=select_wrapper)
+
+    @staticmethod
+    def _dropdown_display_text(select_wrapper) -> str:
+        try:
+            elems = select_wrapper.find_elements(
+                By.CSS_SELECTOR, '.user-answer-text, .ant-select-selection-item')
+        except Exception:
+            return ''
+        for elem in elems if isinstance(elems, list) else []:
+            try:
+                text = elem.text
+            except Exception:
+                continue
+            if isinstance(text, str) and text.strip():
+                return re.sub(r'\s+', ' ', text).strip()
+        return ''
+
+    @staticmethod
+    def _pick_dropdown_option(options, target_text: str, option_index: int):
+        """按「精确 → 去字母序号精确 → 包含 → 序号」在当前菜单的可见选项里匹配。"""
+        labelled = [(opt, _dropdown_option_label(opt)) for opt in options]
+        target = _normalize_option_text(target_text)
+        strip_letter = lambda text: re.sub(r'^[a-z]\s*[.、:：)）]\s*', '', text)
+        if target:
+            for matcher in (
+                    lambda cand: cand == target,
+                    lambda cand: strip_letter(cand) == strip_letter(target),
+                    lambda cand: target in cand):
+                for opt, label in labelled:
+                    if label and matcher(_normalize_option_text(label)):
+                        return opt, label
+        if 0 <= option_index < len(labelled):
+            return labelled[option_index]
+        return None, ''
+
+    def _click_dropdown_option(self, option) -> bool:
+        try:
+            self.driver.execute_script("arguments[0].scrollIntoView({block: 'nearest'});", option)
+        except Exception:
+            pass
+        for click in (lambda: option.click(),
+                      lambda: ActionChains(self.driver).move_to_element(option).click().perform(),
+                      lambda: self.driver.execute_script("arguments[0].click();", option)):
+            try:
+                click()
+                return True
+            except Exception:
+                continue
+        return False
+
+    def _wait_dropdown_display(self, select_wrapper, verify_text: str, timeout: float) -> Tuple[bool, str]:
+        target = _normalize_option_text(verify_text)
+        deadline = time.monotonic() + timeout
+        displayed = ''
+        while True:
+            displayed = self._dropdown_display_text(select_wrapper)
+            norm = _normalize_option_text(displayed)
+            if target and norm and norm != CLOZE_DROPDOWN_PLACEHOLDER and target in norm:
+                return True, displayed
+            if time.monotonic() >= deadline:
+                return False, displayed
+            time.sleep(DROPDOWN_POLL_SECONDS)
+
+    def _select_dropdown_blank_once(self, select_wrapper, trigger, target_text: str,
+                                    option_index: int) -> Dict[str, Any]:
+        """单次尝试：打开本空菜单 → 只在该菜单里找选项 → 点击 → 轮询确认显示文本。"""
+        result = {'status': 'menu_missing', 'displayed': '', 'menu': None, 'options': []}
+        menu = self._open_dropdown_menu(select_wrapper, trigger)
+        if menu is None:
+            result['detectable'] = _find_visible_dropdown_menus(self.driver) is not None
+            return result
+        result['menu'] = menu
+        options = _visible_dropdown_options(menu)
+        result['options'] = options
+        option, label = self._pick_dropdown_option(options, target_text, option_index)
+        if option is None or not self._click_dropdown_option(option):
+            result['status'] = 'option_missing'
+            return result
+        print(f"         点击选项: {label[:20]}")
+        verify_text = target_text or label
+        ok, displayed = self._wait_dropdown_display(
+            select_wrapper, verify_text, self.DROPDOWN_VERIFY_SECONDS)
+        if not ok:
+            menus = _find_visible_dropdown_menus(self.driver) or []
+            if menu in menus:
+                # 点击后菜单没关、仍显示「点击选择」：在同一菜单里再补一次 JS 点击。
+                try:
+                    self.driver.execute_script("arguments[0].click();", option)
+                except Exception:
+                    pass
+                ok, displayed = self._wait_dropdown_display(select_wrapper, verify_text, 0.6)
+        result['displayed'] = displayed
+        result['status'] = 'selected' if ok else 'not_reflected'
+        return result
+
+    def _log_dropdown_failure(self, select_wrapper, last: Dict[str, Any]) -> None:
+        menus = _find_visible_dropdown_menus(self.driver)
+        labels = []
+        for option in (last.get('options') or [])[:10]:
+            label = _dropdown_option_label(option)
+            if label:
+                labels.append(label[:40])
+        print(f"         诊断: 可见菜单 {len(menus) if menus is not None else '未知'} 个；"
+              f"本空菜单选项 {labels or '无'}；"
+              f"当前显示 '{self._dropdown_display_text(select_wrapper)[:40]}'")
+
     def _fill_dropdown_select(self, q: Question, answer: str) -> bool:
         answers = self._parse_banked_answer(answer, len(q.banked_blanks))
         if (not q.banked_blanks or len(answers) != len(q.banked_blanks)
@@ -7157,165 +7540,64 @@ class AnswerExecutor:
                 else:
                     print(f"      空{i + 1}: '{ans}'")
                 select_wrapper = blank['element']
+                target_text = expected or (ans if option_index < 0 else "")
 
-                self.driver.execute_script(
-                    "arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});",
-                    select_wrapper
-                )
-                time.sleep(0.5)
-
+                trigger = select_wrapper
                 try:
-                    trigger = select_wrapper.find_element(
+                    found = select_wrapper.find_elements(
                         By.CSS_SELECTOR,
                         '.ant-dropdown-trigger, .ant-select-selector, [role="combobox"]')
-                except NoSuchElementException:
-                    trigger = select_wrapper
+                    if isinstance(found, list) and found:
+                        trigger = found[0]
+                except Exception:
+                    pass
 
-                actions = ActionChains(self.driver)
-                actions.move_to_element(trigger).click().perform()
-                print(f"         点击触发器打开下拉")
-                time.sleep(0.8)
-
-                dropdown_menu = None
-                for attempt in range(5):
-                    try:
-                        dropdown_menu = WebDriverWait(self.driver, 2).until(
-                            EC.presence_of_element_located((
-                                By.CSS_SELECTOR,
-                                '.ant-dropdown:not(.ant-dropdown-hidden) .ant-dropdown-menu, '
-                                '.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item, '
-                                '[role="listbox"], [class*="dropdown"] li'
-                            ))
-                        )
-                        if dropdown_menu.is_displayed():
+                selected = False
+                last: Dict[str, Any] = {}
+                menu_missing = 0
+                for attempt in range(self.DROPDOWN_BLANK_ATTEMPTS):
+                    if attempt:
+                        print(f"         第 {attempt + 1} 次尝试本空")
+                    last = self._select_dropdown_blank_once(
+                        select_wrapper, trigger, target_text, option_index)
+                    status = last['status']
+                    if status == 'selected':
+                        print(f"         验证成功，显示文本: {last['displayed'][:20]}")
+                        selected = True
+                        break
+                    if status == 'menu_missing':
+                        print("         下拉菜单未出现")
+                        menu_missing += 1
+                        # 无法检测菜单，或连续两次都打不开：不再空耗时间，直接走兜底。
+                        if not last.get('detectable', True) or menu_missing >= 2:
                             break
-                    except:
-                        pass
-                    time.sleep(0.3)
+                    elif status == 'option_missing':
+                        print(f"         未找到选项 '{ans}'")
+                    else:
+                        print(f"         点击后未生效，显示文本: {last['displayed'][:20]}")
+                    _dismiss_open_dropdowns(self.driver)
 
-                if not dropdown_menu:
-                    print(f"         下拉菜单未出现，尝试备选方案")
-                    display_value = expected or (ans if option_index < 0 else "")
-                    if display_value and self._force_select_by_js(select_wrapper, display_value):
-                        success_count += 1
-                    continue
+                if not selected:
+                    if last.get('detectable', True):
+                        self._log_dropdown_failure(select_wrapper, last)
+                    if last.get('status') == 'not_reflected':
+                        print(f"         视觉反馈异常，文本: {last['displayed'][:20]}")
+                    display_value = target_text
+                    if display_value:
+                        print("         尝试备选方案")
+                        selected = self._force_select_by_js(select_wrapper, display_value)
 
-                target_text = expected or (ans if option_index < 0 else "")
-                clicked_label = ""
-                option_clicked = False
-
-                if target_text:
-                    # 统一使用静态 CSS 选择器获取候选项并在 Python 侧比对，避免引号/方括号破坏 XPath/CSS 选择器
-                    option_item_selectors = (
-                        '.ant-dropdown-menu-item',
-                        '.ant-select-item-option',
-                        '[role="option"], .ant-select-item-option, .ant-dropdown-menu-item, li[class*="option"]',
-                    )
-
-                    def _pick_matching_option(candidates):
-                        target_lower = target_text.lower()
-                        visible = [opt for opt in candidates if opt.is_displayed()]
-                        for exact in (True, False):
-                            for opt in visible:
-                                label = (opt.text or '').strip()
-                                title_attr = (opt.get_attribute('title') or '').strip()
-                                candidate_texts = [t for t in (label, title_attr) if t]
-                                if not candidate_texts:
-                                    continue
-                                for cand in candidate_texts:
-                                    cand_lower = cand.lower()
-                                    if (cand_lower == target_lower) if exact else (target_lower in cand_lower):
-                                        return opt, (label or title_attr)
-                        return None, ""
-
-                    def _click_option_element(opt_el) -> bool:
-                        try:
-                            ActionChains(self.driver).move_to_element(opt_el).click().perform()
-                            return True
-                        except Exception:
-                            try:
-                                opt_el.click()
-                                return True
-                            except Exception:
-                                try:
-                                    self.driver.execute_script("arguments[0].click();", opt_el)
-                                    return True
-                                except Exception:
-                                    return False
-
-                    for selector in option_item_selectors:
-                        try:
-                            options = self.driver.find_elements(By.CSS_SELECTOR, selector)
-                            opt, label = _pick_matching_option(options)
-                            if opt is not None and _click_option_element(opt):
-                                print(f"         点击选项: {label[:20]}")
-                                clicked_label = label
-                                option_clicked = True
-                                break
-                        except Exception:
-                            continue
-
-                if not option_clicked and option_index >= 0:
-                    try:
-                        scope = None
-                        try:
-                            scope = dropdown_menu.find_element(
-                                By.XPATH,
-                                './self::*[not(self::li) and (contains(@class, "dropdown") or @role="listbox")]'
-                                ' | ./ancestor::*[contains(@class, "dropdown") or @role="listbox"][1]')
-                        except Exception:
-                            scope = None
-                        visible_options = []
-                        roots = [scope, self.driver] if scope is not None else [self.driver]
-                        for root in roots:
-                            for opt in root.find_elements(
-                                    By.CSS_SELECTOR,
-                                    '[role="option"], .ant-select-item-option, '
-                                    '.ant-dropdown-menu-item, li[class*="option"]'):
-                                if opt.is_displayed() and opt not in visible_options:
-                                    visible_options.append(opt)
-                            if visible_options:
-                                break
-                        if 0 <= option_index < len(visible_options):
-                            option = visible_options[option_index]
-                            ActionChains(self.driver).move_to_element(option).click().perform()
-                            clicked_label = (option.text or '').strip()
-                            print(f"         按序号点击选项: {clicked_label[:20]}")
-                            option_clicked = True
-                        else:
-                            print(f"         选项序号 {option_index + 1} 超出菜单范围")
-                    except Exception:
-                        pass
-
-                if option_clicked:
-                    time.sleep(0.5)
-
-                    try:
-                        answer_text_elem = select_wrapper.find_element(
-                            By.CSS_SELECTOR, '.user-answer-text, .ant-select-selection-item')
-                        displayed_text = answer_text_elem.text.strip()
-                        verify_text = expected or clicked_label or (ans if option_index < 0 else "")
-
-                        if verify_text and verify_text.lower() in displayed_text.lower():
-                            print(f"         验证成功，显示文本: {displayed_text[:20]}")
-                            success_count += 1
-                        else:
-                            print(f"         视觉反馈异常，文本: {displayed_text[:20]}")
-                            self._sync_react_state(select_wrapper, verify_text or ans)
-
-                    except Exception as e:
-                        print(f"         验证失败: {str(e)[:50]}")
-
-                else:
-                    print(f"         未找到选项 '{ans}'")
-                    display_value = expected or (ans if option_index < 0 else "")
-                    if display_value and self._force_select_by_js(select_wrapper, display_value):
-                        success_count += 1
+                if selected:
+                    success_count += 1
 
             except Exception as e:
                 print(f"        处理空{i + 1}失败: {str(e)[:50]}")
                 logger.error(f"详细错误: {str(e)}", exc_info=True)
-                continue
+            finally:
+                try:
+                    _dismiss_open_dropdowns(self.driver)
+                except Exception:
+                    pass
 
         return success_count == len(q.banked_blanks)
 
@@ -7416,11 +7698,9 @@ class AnswerExecutor:
 
             var trigger = wrapper.querySelector('.ant-dropdown-trigger, .ant-select-selector, [role="combobox"]') || wrapper;
             if (!trigger) return false;
-            var events = ['mousedown', 'focus', 'click', 'input', 'change', 'blur'];
-
-            events.forEach(function(eventType) {
-                var event = new Event(eventType, { bubbles: true, cancelable: true });
-                trigger.dispatchEvent(event);
+            // 不再向触发器派发鼠标事件：那样会把本空（或上一空）的下拉菜单重新点开，串到下一空。
+            ['input', 'change'].forEach(function(eventType) {
+                trigger.dispatchEvent(new Event(eventType, { bubbles: true, cancelable: true }));
             });
 
             var textElem = wrapper.querySelector('.user-answer-text');
@@ -7457,34 +7737,6 @@ class AnswerExecutor:
         except Exception as e:
             print(f"        JS强制设置失败: {str(e)[:50]}")
             return False
-
-    def _sync_react_state(self, select_wrapper, value: str) -> bool:
-        try:
-            js = """
-            var wrapper = arguments[0];
-            var value = arguments[1];
-
-            wrapper.setAttribute('data-selected-value', value);
-
-            var hiddenInput = wrapper.querySelector('input[type="hidden"]');
-            if (hiddenInput) {
-                hiddenInput.value = value;
-                hiddenInput.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-
-            if (!window.__formData) window.__formData = {};
-            var scoopIndex = wrapper.closest('[data-scoop-index]')?.getAttribute('data-scoop-index');
-            if (scoopIndex) {
-                window.__formData[scoopIndex] = value;
-            }
-
-            return true;
-            """
-            return self.driver.execute_script(js, select_wrapper, value)
-        except:
-            return False
-
-
 
 
 class PublishPlayer:
@@ -13370,6 +13622,7 @@ class AISolver:
             if normal_questions:
                 print(f"    共 {total_questions} 道题目需要回答")
                 success_count = record_answered
+                mark_whole_text_answer(normal_questions)
 
                 # 官方答案接口命中时跳过 AI。
                 official_answers = None
@@ -13501,6 +13754,7 @@ class AISolver:
                 if ai_response:
                     failed_questions = []
                     prepared_items = []
+                    mark_whole_text_answer(normal_questions)
 
                     for q in normal_questions:
                         if self._should_stop():

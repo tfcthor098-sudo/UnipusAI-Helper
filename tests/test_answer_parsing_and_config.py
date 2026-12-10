@@ -310,5 +310,112 @@ class AnswerApiAlignmentTests(unittest.TestCase):
         self.assertIsNone(solver._answer_api_convert([q_text], [["a"], ["b"]]))
 
 
+
+BUSINESS_LETTER = """Dear Ms. Nurul,
+
+I am writing to confirm our bilateral meeting regarding our business cooperation and the latest textile orders. We have agreed to meet on December 15 at 10:00 a.m. at the office of Star Garment Co. Ltd., No. 88 Zhongshan Road, Shanghai, China.
+
+Please feel free to contact me at +86 21 5555 1234 or sales@stargarment.com if you have any questions. I look forward to meeting with you.
+
+Yours sincerely,  
+Sales Manager  
+Star Garment Co. Ltd."""
+
+
+class TextAnswerExtractionTests(unittest.TestCase):
+    """写作/简答题正文不能被 10:00、3.5、2:1、年份或作文内部分点误截断。"""
+
+    def setUp(self):
+        self._stdout = io.StringIO()
+        ctx = contextlib.redirect_stdout(self._stdout)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+
+    @staticmethod
+    def _text_question(number=1, text="Write a letter to confirm the meeting."):
+        return m.Question(number, text, m.QuestionType.TEXT, None, inputs=[object()])
+
+    @staticmethod
+    def _executor():
+        executor = m.AnswerExecutor(MagicMock())
+        executor._fill_text_input_verified = MagicMock(return_value=True)
+        return executor
+
+    def test_business_letter_with_time_is_not_truncated(self):
+        answer = "简答题: 1. " + BUSINESS_LETTER
+        self.assertGreater(len(BUSINESS_LETTER), 450)
+        self.assertEqual(m.AnswerExecutor._extract_answer_by_number(answer, 1), BUSINESS_LETTER)
+
+        for whole in (False, True):
+            with self.subTest(whole_text_answer=whole):
+                executor = self._executor()
+                question = self._text_question()
+                question.whole_text_answer = whole
+                self.assertTrue(executor._fill_text(question, answer))
+                written = executor._fill_text_input_verified.call_args.args[1]
+                self.assertEqual(written, BUSINESS_LETTER)
+                self.assertIn("10:00 a.m.", written)
+                self.assertTrue(written.endswith("Star Garment Co. Ltd."))
+
+    def test_numbers_inside_text_do_not_cut_answer(self):
+        body = ("Sales rose 3.5 percent with a ratio of 2:1. The firm was founded in 2026. "
+                "The office is open from 9:30 to 11:45 at No. 88.")
+        for answer in (f"1. {body}", f"简答题：\n1. {body}", f"Blank 1: {body}"):
+            with self.subTest(answer=answer[:12]):
+                self.assertEqual(m.AnswerExecutor._extract_answer_by_number(answer, 1), body)
+        self.assertEqual(m.AnswerExecutor._clean_direct_text_answer("10:00 is the time."),
+                         "10:00 is the time.")
+        self.assertEqual(m.AnswerExecutor._clean_direct_text_answer("3.5 percent"), "3.5 percent")
+        self.assertEqual(m.AnswerExecutor._clean_direct_text_answer("简答题：\n1、 Hello"), "Hello")
+        self.assertEqual(m.AnswerExecutor._clean_direct_text_answer("My voice文字作答: 1) Hi"), "Hi")
+
+    def test_single_text_page_keeps_numbered_list_in_essay(self):
+        essay = "Here are two reasons:\n1. First, it saves time.\n2. Second, it costs less."
+        question = self._text_question()
+        self.assertTrue(m.mark_whole_text_answer([question]))
+        executor = self._executor()
+        self.assertTrue(executor._fill_text(question, "简答题: 1. " + essay))
+        self.assertEqual(executor._fill_text_input_verified.call_args.args[1], essay)
+
+    def test_multi_text_page_still_splits_by_number(self):
+        questions = [self._text_question(1), self._text_question(2)]
+        self.assertFalse(m.mark_whole_text_answer(questions))
+        response = "1. Meet at 10:00 a.m.\n2. Ratio is 2:1."
+        written = []
+        for question in questions:
+            executor = self._executor()
+            self.assertTrue(executor._fill_text(question, response))
+            written.append(executor._fill_text_input_verified.call_args.args[1])
+        self.assertEqual(written, ["Meet at 10:00 a.m.", "Ratio is 2:1."])
+        self.assertEqual(m.AnswerExecutor._extract_answer_by_number("1. alpha 2. beta 3. gamma", 2), "beta")
+        self.assertEqual(m.AnswerExecutor._extract_answer_by_number("1.A 2.B", 2), "B")
+
+    def test_mark_whole_text_answer_only_for_single_input_text(self):
+        multi_input = m.Question(1, "Fill", m.QuestionType.TEXT, None, inputs=[object(), object()])
+        choice = m.Question(1, "Choose", m.QuestionType.SINGLE_CHOICE, None)
+        voice = m.Question(1, "My voice", m.QuestionType.MY_VOICE_TEXT, None, inputs=[object()])
+        self.assertFalse(m.mark_whole_text_answer([multi_input]))
+        self.assertFalse(m.mark_whole_text_answer([choice]))
+        self.assertTrue(m.mark_whole_text_answer([voice]))
+        self.assertTrue(voice.whole_text_answer)
+
+    def test_fill_in_answers_with_times_split_correctly(self):
+        self.assertEqual(m.AnswerExecutor._split_numbered_answers("1. 10:00 2. 14:30", 2),
+                         ["10:00", "14:30"])
+        self.assertEqual(m.AnswerExecutor._parse_banked_answer("1. 10:00 2. 14:30", 2),
+                         ["10:00", "14:30"])
+        self.assertEqual(m.AnswerExecutor._parse_banked_answer("1. at 9:30\n2. 2:1", 2),
+                         ["at 9:30", "2:1"])
+
+    def test_truncation_warning_logged_for_single_answer(self):
+        question = self._text_question()
+        long_tail = " ".join(["word"] * 40)
+        answer = f"1. Short start.\n1) {long_tail}"
+        self.assertTrue(m.AnswerExecutor._warn_if_text_answer_truncated(question, answer, "Short start."))
+        self.assertIn("请确认答案是否被截断", self._stdout.getvalue())
+        multi = f"1. Short start.\n2. {long_tail}"
+        self.assertFalse(m.AnswerExecutor._warn_if_text_answer_truncated(question, multi, "Short start."))
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
