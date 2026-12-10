@@ -5992,9 +5992,13 @@ class AnswerExecutor:
         label = rf'(?:{cls.ANSWER_LABEL_PATTERN}\s*[：:]\s*)'
         number_prefix = cls._number_prefix_pattern(question_number)
         next_number = cls._number_prefix_pattern(question_number + 1)
+        inline_next = (
+            rf'|\s*(?<![$\w]){label}?{next_number}'
+            if cls._allows_inline_next_number(answer, question_number) else ''
+        )
         boundary = (
             rf'(?=\n[ \t]*{label}?(?:{cls.NUMBER_PREFIX_PATTERN})'
-            rf'|\s*(?<![$\w]){label}?{next_number}'
+            rf'{inline_next}'
             rf'|\s*(?<![$\w]){label}(?:{cls.NUMBER_PREFIX_PATTERN})'
             rf'|\s*$)'
         )
@@ -6017,6 +6021,25 @@ class AnswerExecutor:
                     return cls._clean_extracted_answer(clean)
 
         return ""
+
+    @classmethod
+    def _allows_inline_next_number(cls, answer: str, question_number: int) -> bool:
+        """同一行里出现的「下一题题号」能否当作本题结尾。
+
+        AI 分行作答时，真正的下一题会另起一行；此时正文里同一行的 chapter 2. 之类不算题号。
+        只有回答挤在一行（如 1. alpha 2. beta），或下一题题号不在行首、但后面还有
+        更大的行首题号（如 1. A 2. B\\n3. C）时，才按同行题号切分。
+        """
+        label = rf'(?:{cls.ANSWER_LABEL_PATTERN}\s*[：:]\s*)?'
+        line_numbers = set()
+        for match in re.finditer(rf'\n[ \t]*{label}(?:{cls.NUMBER_PREFIX_PATTERN})', answer or '', re.I):
+            digits = re.search(r'\d+', match.group(0))
+            if digits:
+                line_numbers.add(int(digits.group(0)))
+        if not line_numbers:
+            return True
+        following = question_number + 1
+        return following not in line_numbers and following < max(line_numbers)
 
     @classmethod
     def _normalize_answer_labels(cls, answer: str) -> str:

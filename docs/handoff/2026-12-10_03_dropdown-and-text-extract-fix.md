@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-10
 - **分支 / 基线提交**：`feat/fast-startup-and-study-features` @ `526c00e`
-- **工作区状态**：已提交（提交标题「fix: 下拉选择填空只在本空菜单内选项，写作题正文不再被时间数字截断」；已重新打包 exe，待用户实测）
+- **工作区状态**：主修复已提交 `2e911ea`；后续「多题页同行题号误截断」补丁已随后单独提交。两次都已重新打包 exe，待用户实测
 - **记录人**：Claude
 - **实施方案**：[../plans/2026-12-10_02_dropdown-and-text-extract-fix.md](../plans/2026-12-10_02_dropdown-and-text-extract-fix.md)
 
@@ -53,13 +53,14 @@
 - `AnswerExecutor.LABELED_NUMBER_SEPARATOR_PATTERN`：带「空」或「Blank」前缀的题号放宽冒号限制，保证 `空1：3.14` 正常。
 - `NUMBER_PREFIX_PATTERN`：纯数字题号限 1~3 位，前后不能连着数字，四位年份不再被当成题号。`_number_prefix_pattern` 改成 classmethod，规则相同。
 - `_extract_answer_by_number`：不再预先插换行。本题的结束位置只认三种：**下一行行首的题号**、**同一行里的下一个题号（`question_number + 1`）**、**题型标签 + 题号**。都找不到就取到文本末尾。查找起点时先找行首，再找句中。
+- 补丁（`2e911ea` 之后）：新增 `_allows_inline_next_number(answer, question_number)`，决定「同一行里的下一题号」能不能当结尾。先收集第 2 行起各行行首的题号：一个都没有（整份回答挤在一行）时允许；下一题号本身出现在行首时不允许（真正的下一题另起一行，正文里的 `chapter 2.` 不算）；下一题号不在行首、但还有更大的行首题号（`1. A 2. B\n3. C`）时允许。所以分行作答时，第 N 题正文里同一行出现的 `N+1.` 不会再截断答案；最后一题正文里的 `chapter N+1.` 同样不会。
 - `_split_numbered_answers`：纯数字题号的冒号后同样不能紧跟数字（`1. 10:00 2. 14:30` 能拆成两空）。
 - `_clean_direct_text_answer`：用 `ANSWER_LABEL_PATTERN` 去掉开头的标签和换行，题号前缀同样遵守上面的分隔规则。
 - 新增 `Question.whole_text_answer` 字段和模块函数 `mark_whole_text_answer(questions)`。全页只有一道 TEXT/MY_VOICE_TEXT 题、且只有 1 个输入框时标记为 True。`AISolver` 在「共 N 道题目需要回答」之后（官方答案路径也会用到）和 AI 回答拆分前各调用一次。`_fill_text` 遇到这个标记时直接用 `_clean_direct_text_answer`，整段写入。
 - `_fill_text` 日志改为 `题N（X字）: …`。新增 `_warn_if_text_answer_truncated`：回答里没有其他行首题号、原文超过 80 字、提取后不到原文 60% 时，提醒一行。
 
 ### 测试
-- `tests/test_answer_parsing_and_config.py` 新增 `TextAnswerExtractionTests`（7 条）：19 分原案信件完整保留（`_extract_answer_by_number` 和 `_fill_text` 都测，有无整段写入标记两种情况）；小数、比例、年份、多个时间不截断；`_clean_direct_text_answer` 的边界；单题作文自带分点完整保留；多题页按题号拆分不串题；`mark_whole_text_answer` 的判定条件；填空答案带时间；截断提醒。
+- `tests/test_answer_parsing_and_config.py` 新增 `TextAnswerExtractionTests`（主修复 7 条，补丁再加 1 条 `test_inline_next_number_ignored_when_answers_are_line_separated`：分行作答时第 1、2 题正文里的 `chapter 2.`、`3)`、`chapter 3.` 不截断；单行作答、混合格式、带题型标签的写法仍能正确切分）：19 分原案信件完整保留（`_extract_answer_by_number` 和 `_fill_text` 都测，有无整段写入标记两种情况）；小数、比例、年份、多个时间不截断；`_clean_direct_text_answer` 的边界；单题作文自带分点完整保留；多题页按题号拆分不串题；`mark_whole_text_answer` 的判定条件；填空答案带时间；截断提醒。
 - 新增 `tests/test_dropdown_select.py`：
   - `DropdownHelperTests`（6 条，离线）：菜单检测区分 `None` 和 `[]`；选择器不含宽选择器；选项归一化匹配；`_force_select_by_js` 脚本里没有 `'click'`/`'mousedown'`；首次失败后重试成功且不输出「视觉反馈异常」；最终失败时只报一次错并兜底一次。
   - `DropdownBrowserTests`（3 条，无头 Chrome）：夹具是 3 个 `.scoop-select-wrapper`、挂在 body 上的 3 个 `.ant-dropdown` Portal，外加隐藏的干扰节点。菜单不响应 ESC，只在点击外部时关闭；第 1 空的第一次点击会被吞掉；第 3 个选项文本里带 `<br>` 和多余空格。场景 A：`parse()` 后菜单已关闭（事件记录证明切换了备选点击策略），3 空全部选对，没有调用兜底。场景 B：第 1 空菜单一直开着关不掉时，第 2、3 空仍各自选对，第 1 空没被误选。另一条测试确认隐藏残留不算打开的菜单，`_dismiss_open_dropdowns` 能关闭菜单。
@@ -67,12 +68,13 @@
 
 ## 4. 验证与测试结果
 
-- `UNIPUS_TEST_CHROMEDRIVER=...\158.0.8127.107\chromedriver.exe`，`.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"`：**Ran 482 tests, OK**（之前是 466 项，本次新增 16 项，没有跳过）。
-- 重新打包：用户关闭正在运行的 exe 后，执行 `.\build_windows.ps1 -DistributionName UnipusAI-Helper-Redo-FastStartup`，退出码 0，脚本自带的 `--smoke-test` 输出「EXE 自检通过（Torch 2.15.0+cpu，Whisper 20250625）」，`config.json` 与打包前一致。打包会清空发布目录的 `logs\`，打包前已备份到 `logs\dist-backup\20261210_163052\`，打包后已复制回去。
+- `UNIPUS_TEST_CHROMEDRIVER=...\158.0.8127.107\chromedriver.exe`，`.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"`：**Ran 482 tests, OK**（之前是 466 项，本次新增 16 项，没有跳过）。补丁后再跑一次：**Ran 483 tests, OK**。
+- 补丁后重新打包：退出码 0，自检通过，`config.json` 与打包前一致，`logs\` 备份在 `logs\dist-backup\20261210_164412\`，打包后已复制回去。
+- 主修复重新打包：用户关闭正在运行的 exe 后，执行 `.\build_windows.ps1 -DistributionName UnipusAI-Helper-Redo-FastStartup`，退出码 0，脚本自带的 `--smoke-test` 输出「EXE 自检通过（Torch 2.15.0+cpu，Whisper 20250625）」，`config.json` 与打包前一致。打包会清空发布目录的 `logs\`，打包前已备份到 `logs\dist-backup\20261210_163052\`，打包后已复制回去。
 - **未运行**：真实账号联调。还没在真实的 `_explorationpc_default` 播放器上验证下拉菜单的 DOM 结构，菜单选择器、关闭方式都是按 AntD 的惯例和夹具写的。
 
 ## 5. 后续注意事项
 
 - 如果真实页面的下拉菜单不是 `.ant-dropdown` / `.ant-select-dropdown` / `[role=listbox]`，新逻辑会认为菜单没打开，连续两次后改走 `_force_select_by_js` 兜底，而兜底很可能被 React 刷回去。遇到这种情况，看日志里的「诊断: 可见菜单 N 个」，然后补充 `VISIBLE_DROPDOWN_MENU_SELECTOR`。
 - `_force_select_by_js` 里沿 Fiber 调 `onChange(value)` 的方式没有改（方案第 1.2 节第 4 条），它只作为最后的兜底。
-- 多题页里，如果第 N 题正文中出现了 `N+1.` 这类同行题号（比如 `chapter 2.`），仍可能被截断。这是格式本身有歧义；单题页已经通过 `whole_text_answer` 避开了。
+- 多题页同行题号误截断：补丁已解决分行作答的情况。只剩一种：整份回答挤在一行，正文里又恰好出现下一题题号的写法。这种格式本身无法区分，仍可能被截断。单题页本来就不受影响，因为有 `whole_text_answer`。

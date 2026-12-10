@@ -20,7 +20,8 @@
 - **最后更新**：2026-12-10
 - **当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**：
-  - （最新提交）`fix: 下拉选择填空只在本空菜单内选项，写作题正文不再被时间数字截断`（见 [2026-12-10_03_dropdown-and-text-extract-fix.md](2026-12-10_03_dropdown-and-text-extract-fix.md)）
+  - （最新提交）`fix:` 分行作答时正文里同一行的下一题号不再截断答案（同上记录）
+  - `2e911ea`：下拉选择填空只在本空菜单内选项，写作题正文不再被时间数字截断（见 [2026-12-10_03_dropdown-and-text-extract-fix.md](2026-12-10_03_dropdown-and-text-extract-fix.md)）
   - `526c00e`：首次登录时登录页损坏或降级到旧版 CAS 页也能完成登录；新增四步拆分方案（见 [2026-12-10_02_login-form-missing-fix.md](2026-12-10_02_login-form-missing-fix.md)）
   - `63177e5`：SSO 过期时先重新登录，CAS 登录页加载不完整时自动刷新（见 [2026-12-10_sso-expire-and-broken-login-page.md](2026-12-10_sso-expire-and-broken-login-page.md)）
   - `0af29f6`：拆分任务处理日志为「任务信息」与「提醒与成功」；并入 SSO 掉线修复与交接文档
@@ -28,7 +29,7 @@
   - `4f853ca`：答题时课程浏览器不再弹到前台抢占桌面（`unipus_helper/window_guard.py`）
   - `cb14055`：账号管理与「我的作业」，修复旧版页面重做入口识别
   - `efbbffa`：低分重做入口、手动重新查分、SSO 自动重登与单元测试提交改进
-- **当前未提交改动**：无（方案文件 `docs/plans/2026-12-10_02_dropdown-and-text-extract-fix.md` 由用户提供，未纳入提交）。下拉/写作题合并修复已提交并重新打包 exe，待真实账号实测。
+- **当前未提交改动**：无。多题页同行题号误截断补丁已提交，483 项单测通过，已重新打包 exe，待真实账号实测。方案文件 `docs/plans/2026-12-10_02_dropdown-and-text-extract-fix.md` 由用户提供，未纳入提交。
 - **待办：拆分 `UnipusAI_Helper.py`**（17808 行）：分四步，每步新开会话执行，按顺序做，每步单独提交。方案见 `docs/plans/2026-12-10_split-01_runtime-and-login.md`、`..._split-02_parsing-prompt-ai.md`、`..._split-03_answer-executor-and-handlers.md`、`..._split-04_aisolver.md`。
 - **工作区既有未跟踪文件（用户本地调试/启动文件，严禁误删或提交）**：
   - `_debug/`、`_selftest.py`、`headless_*.py`、`submit_probe.py`、`启动U校园助手.bat`
@@ -45,7 +46,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
-| 2026-12-10 | [2026-12-10_03_dropdown-and-text-extract-fix.md](2026-12-10_03_dropdown-and-text-extract-fix.md) | 下拉选择填空：只认真正可见的菜单，只在本空自己的菜单里选，点空白处关闭不响应 ESC 的菜单，单空重试，兜底不再点开菜单；写作/简答：题号正则不再把 `10:00`、`2:1`、`3.5`、年份当题号，全页单题时整段写入，日志显示字数并提醒截断 | `UnipusAI_Helper.py`, `tests/test_dropdown_select.py`, `tests/test_answer_parsing_and_config.py` | 已通过 482 项单测（含无头 Chrome 夹具）、重打 exe，已提交；待真实账号联调 |
+| 2026-12-10 | [2026-12-10_03_dropdown-and-text-extract-fix.md](2026-12-10_03_dropdown-and-text-extract-fix.md) | 下拉选择填空：只认真正可见的菜单，只在本空自己的菜单里选，点空白处关闭不响应 ESC 的菜单，单空重试，兜底不再点开菜单；写作/简答：题号正则不再把 `10:00`、`2:1`、`3.5`、年份当题号，全页单题时整段写入，日志显示字数并提醒截断 | `UnipusAI_Helper.py`, `tests/test_dropdown_select.py`, `tests/test_answer_parsing_and_config.py` | 主修复已提交 `2e911ea`（482 项单测）；同行题号误截断补丁已提交（483 项单测、已重打 exe）；待真实账号联调 |
 | 2026-12-10 | [2026-12-10_02_login-form-missing-fix.md](2026-12-10_02_login-form-missing-fix.md) | SSO 过期后首次登录 30 秒报「登录页没有显示账号表单」：usso.min.js 加载失败时新版页降级到旧版 CAS 页（账号框无 id），`_login` 增加刷新、备用入口、旧版表单兼容、alert 处理和诊断日志 | `UnipusAI_Helper.py`, `tests/test_browser_startup_speed.py`, `tests/test_sso_relogin.py` | 已通过 466 项单测、重打 exe，已提交；待真实账号联调 |
 | 2026-12-10 | [2026-12-10_sso-expire-and-broken-login-page.md](2026-12-10_sso-expire-and-broken-login-page.md) | 开始任务后出现「二次密码验证」页：恢复会话补查 `SSOExpireTime`、开始任务前 SSO 过期则先重新登录、CAS 登录页没加载完整时自动刷新、修复旧版页面协议勾不上 | `UnipusAI_Helper.py`, `unipus_helper/workbench_controller.py`, `tests/test_sso_relogin.py`, `tests/test_browser_startup_speed.py` | 已通过 436 项单测、重打 exe 并通过自检，已提交 `63177e5`；待真实账号联调 |
 | 2026-12-09 | [2026-12-09_02_log-task-split.md](2026-12-09_02_log-task-split.md) | 将任务处理日志拆分为「任务信息」与「提醒与成功」两个独立分区 | `unipus_helper/log_sections.py`, `unipus_helper/workbench_controller.py`, `unipus_helper/native_ui.py`, `unipus_helper/qml/Main.qml`, `tests/test_log_sections.py`, `tests/test_log_selection_qml.py` | 已通过 417 项单测、重打 `UnipusAI-Helper-Redo-FastStartup.exe` 并提交 |

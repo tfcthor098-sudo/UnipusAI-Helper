@@ -390,6 +390,21 @@ class TextAnswerExtractionTests(unittest.TestCase):
         self.assertEqual(m.AnswerExecutor._extract_answer_by_number("1. alpha 2. beta 3. gamma", 2), "beta")
         self.assertEqual(m.AnswerExecutor._extract_answer_by_number("1.A 2.B", 2), "B")
 
+    def test_inline_next_number_ignored_when_answers_are_line_separated(self):
+        extract = m.AnswerExecutor._extract_answer_by_number
+        response = ("1. I read chapter 2. Then I wrote a summary.\n"
+                    "2. The plan has 3) parts and ends in chapter 3.")
+        self.assertEqual(extract(response, 1), "I read chapter 2. Then I wrote a summary.")
+        self.assertEqual(extract(response, 2), "The plan has 3) parts and ends in chapter 3.")
+        # 同一行挤在一起作答时仍按同行题号切分。
+        self.assertEqual(extract("1. alpha 2. beta 3. gamma", 1), "alpha")
+        self.assertEqual(extract("1. alpha 2. beta 3. gamma", 3), "gamma")
+        # 混合格式：下一题不在行首、但后面还有更大的行首题号。
+        mixed = "1. A 2. B\n3. C"
+        self.assertEqual([extract(mixed, n) for n in (1, 2, 3)], ["A", "B", "C"])
+        self.assertEqual(extract("简答题：1. Read chapter 2. first.\n简答题：2. Done.", 1),
+                         "Read chapter 2. first.")
+
     def test_mark_whole_text_answer_only_for_single_input_text(self):
         multi_input = m.Question(1, "Fill", m.QuestionType.TEXT, None, inputs=[object(), object()])
         choice = m.Question(1, "Choose", m.QuestionType.SINGLE_CHOICE, None)
