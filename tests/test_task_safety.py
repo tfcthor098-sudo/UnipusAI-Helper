@@ -11,6 +11,7 @@ from selenium.common.exceptions import InvalidSessionIdException, NoSuchElementE
 import UnipusAI_Helper as m
 import unipus_helper.answer_executor as answer_executor
 import unipus_helper.page_scripts as page_scripts
+import unipus_helper.page_waits as page_waits
 from unipus_helper.course_catalog import CourseCatalogMixin, select_course_unit
 from unipus_helper.workbench_controller import WorkbenchController
 
@@ -1005,7 +1006,7 @@ class UnitSelectionTests(QuietTests):
 
     def test_failed_unit_switch_never_opens_same_named_task(self):
         solver, container, tab = self.selected_solver()
-        with patch.object(m, 'WebDriverWait') as wait, \
+        with patch.object(m, 'WebDriverWait') as wait, patch.object(page_waits, 'WebDriverWait', wait), \
                 patch.object(m, 'select_course_unit', side_effect=TimeoutException('locked')):
             wait.return_value.until.return_value = container
             self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'skipped')
@@ -1021,7 +1022,8 @@ class UnitSelectionTests(QuietTests):
             m.AISolver._ensure_reading_context_for_ai(solver)
             return bool(solver.ai_client.material_messages)
         solver._process_tab_with_accumulation.side_effect = process_tab
-        with patch.object(m, 'WebDriverWait') as wait, patch.object(m, 'select_course_unit'):
+        with patch.object(m, 'WebDriverWait') as wait, patch.object(page_waits, 'WebDriverWait', wait), \
+                patch.object(m, 'select_course_unit'):
             wait.return_value.until.return_value = container
             self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'done')
         self.assertIn(passage, str(solver.ai_client.material_messages))
@@ -1029,7 +1031,8 @@ class UnitSelectionTests(QuietTests):
     def test_section_mismatch_blocks_same_named_task(self):
         solver, container, tab = self.selected_solver()
         solver.driver.execute_script.return_value = [{'index': 0, 'name': 'Practicing', 'section': 'Other section'}]
-        with patch.object(m, 'WebDriverWait') as wait, patch.object(m, 'select_course_unit'):
+        with patch.object(m, 'WebDriverWait') as wait, patch.object(page_waits, 'WebDriverWait', wait), \
+                patch.object(m, 'select_course_unit'):
             wait.return_value.until.return_value = container
             self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'skipped')
         solver._process_tab_with_accumulation.assert_not_called()
@@ -1084,7 +1087,8 @@ class Issue73ReliabilityTests(QuietTests):
             [{'index': 0, 'name': 'Reading', 'section': 'Unit test'}],
             None,
         ]
-        with patch.object(m, 'WebDriverWait') as wait, patch.object(m, 'select_course_unit'):
+        with patch.object(m, 'WebDriverWait') as wait, patch.object(page_waits, 'WebDriverWait', wait), \
+                patch.object(m, 'select_course_unit'):
             wait.return_value.until.side_effect = [
                 TimeoutException('spa slow 1'),
                 TimeoutException('spa slow 2'),
@@ -1104,7 +1108,7 @@ class Issue73ReliabilityTests(QuietTests):
             'body_head': '正在加载菜单…',
         }
         buf = io.StringIO()
-        with patch.object(m, 'WebDriverWait') as wait, \
+        with patch.object(m, 'WebDriverWait') as wait, patch.object(page_waits, 'WebDriverWait', wait), \
                 patch.object(m, 'select_course_unit',
                              side_effect=TimeoutException('Message: \nStacktrace:\n\tGetHandleVerifier [0x00007F]')), \
                 contextlib.redirect_stdout(buf):
