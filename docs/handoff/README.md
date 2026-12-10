@@ -20,6 +20,8 @@
 - **最后更新**：2026-12-10
 - **当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**：
+  - `520787b`：拆分第 2/4 步 2B：`QuestionParser`、全部 `*Strategy`、`PromptBuilder` 移到 `unipus_helper/`（见 [2026-12-10_05_split-02-parsing-prompt-ai.md](2026-12-10_05_split-02-parsing-prompt-ai.md)）
+  - `5ee92fe`：拆分第 2/4 步 2A：题目模型、文本规则、页面 JS、词汇、AI 接口、TTS 移到 `unipus_helper/`（同上）
   - `f0f7168`：拆分 `UnipusAI_Helper.py` 第 1/4 步：公共运行时、页面工具、登录/浏览器移到 `unipus_helper/`（见 [2026-12-10_04_split-01-runtime-and-login.md](2026-12-10_04_split-01-runtime-and-login.md)）
   - `d99046d`：分行作答时正文里同一行的下一题号不再截断答案（见 [2026-12-10_03_dropdown-and-text-extract-fix.md](2026-12-10_03_dropdown-and-text-extract-fix.md)）
   - `2e911ea`：下拉选择填空只在本空菜单内选项，写作题正文不再被时间数字截断（见 [2026-12-10_03_dropdown-and-text-extract-fix.md](2026-12-10_03_dropdown-and-text-extract-fix.md)）
@@ -30,8 +32,8 @@
   - `4f853ca`：答题时课程浏览器不再弹到前台抢占桌面（`unipus_helper/window_guard.py`）
   - `cb14055`：账号管理与「我的作业」，修复旧版页面重做入口识别
   - `efbbffa`：低分重做入口、手动重新查分、SSO 自动重登与单元测试提交改进
-- **当前未提交改动**：无（仅本条提交号更新）。上一步为拆分第 1 步（纯搬家）：新增 `unipus_helper/app_runtime.py`、`web_helper.py`、`page_scripts.py`、`sso_scripts.py`、`ucampus_bot.py`，主模块 18085 → 15821 行并保留转发导入；`workbench_controller.py` 的 debug 开关改读 `app_runtime.DEBUG_MODE`；两个测试文件改了 patch 目标。483 项单测通过（与基线一致），源码直跑冒烟通过，已重打 exe，已提交 `f0f7168`；待真实账号实测。方案文件 `docs/plans/2026-12-10_02_dropdown-and-text-extract-fix.md` 由用户提供，未纳入提交。
-- **待办：拆分 `UnipusAI_Helper.py`**：分四步，每步新开会话执行，按顺序做，每步单独提交。**第 1 步已完成并提交 `f0f7168`**，下一步见 `docs/plans/2026-12-10_split-02_parsing-prompt-ai.md`，之后 `..._split-03_answer-executor-and-handlers.md`、`..._split-04_aisolver.md`。各方案里的行号已失效，动手前 `grep -n` 重新定位。
+- **当前未提交改动**：无。上一步为拆分第 2 步（纯搬家，分 2A/2B 两次提交）：新增 `question_models`、`text_rules`、`vocabulary`、`ai_client`、`tts`、`parser_base`、`question_parser`、`parser_strategies`、`prompt_builder`，其余页面 JS 与下拉辅助函数并入 `page_scripts`；主模块 15821 → 11196 行并保留转发导入；`PublishQuestionParser._link_label` 的正则提成 `text_rules.link_label`（唯一非逐字改动）；`test_task_safety.py` 两条下拉测试补 patch `page_scripts.ActionChains`。483 项单测通过（与基线一致），源码直跑冒烟通过，已重打 exe；待真实账号实测。方案文件 `docs/plans/2026-12-10_02_dropdown-and-text-extract-fix.md` 由用户提供，未纳入提交。
+- **待办：拆分 `UnipusAI_Helper.py`**：分四步，每步新开会话执行，按顺序做，每步单独提交。**第 1 步 `f0f7168`、第 2 步 `5ee92fe` + `520787b` 已完成**，下一步见 `docs/plans/2026-12-10_split-03_answer-executor-and-handlers.md`，之后 `..._split-04_aisolver.md`。各方案里的行号已失效，动手前 `grep -n` 重新定位；留给第 3、4 步改 target 的测试 patch 清单见第 2 步交接文档 3.2 节。
 - **调试开关**：`DEBUG_MODE` 由 `Config.from_json` 写在 `unipus_helper/app_runtime.py`，代码里一律读 `app_runtime.DEBUG_MODE`；`from ... import DEBUG_MODE` 只是快照。
 - **拆分过渡期注入**：`UCampusBot.solver_cls = AISolver`、`UCampusBot.app_globals = globals()` 由主模块设置（文件末尾 `start_application` 前），子模块不得 `import UnipusAI_Helper`。
 - **工作区既有未跟踪文件（用户本地调试/启动文件，严禁误删或提交）**：
@@ -49,6 +51,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-10 | [2026-12-10_05_split-02-parsing-prompt-ai.md](2026-12-10_05_split-02-parsing-prompt-ai.md) | 拆分第 2/4 步（纯搬家，2A/2B 两次提交）：题目模型、文本规则、页面 JS 与下拉辅助、词汇、`OpenAICompatibleClient`、`TTSEngine`、`QuestionParser`、全部 `*Strategy`、`PromptBuilder` 移到 `unipus_helper/`；`link_label` 提到 `text_rules`；留给第 3/4 步的 patch 清单 | `UnipusAI_Helper.py`, `unipus_helper/{question_models,text_rules,page_scripts,vocabulary,ai_client,tts,parser_base,question_parser,parser_strategies,prompt_builder}.py`, `tests/test_task_safety.py`, `docs/CODEBASE_GUIDE.md` | 483 项单测通过、源码冒烟通过、已重打 exe，已提交 `5ee92fe` + `520787b`；待真实账号实测 |
 | 2026-12-10 | [2026-12-10_04_split-01-runtime-and-login.md](2026-12-10_04_split-01-runtime-and-login.md) | 拆分第 1/4 步（纯搬家）：`Config`/日志/临时目录等公共运行时、`Selectors`/`WebDriverHelper`、`UCampusBot`/`PopupWatcher`、SSO 与页面 JS 常量移到 `unipus_helper/`；`DEBUG_MODE` 改读 `app_runtime.DEBUG_MODE`；`solver_cls`/`app_globals` 两个过渡注入点 | `UnipusAI_Helper.py`, `unipus_helper/{app_runtime,web_helper,page_scripts,sso_scripts,ucampus_bot}.py`, `unipus_helper/workbench_controller.py`, `tests/test_browser_startup_speed.py`, `tests/test_answer_parsing_and_config.py` | 483 项单测通过、源码冒烟通过、已重打 exe，已提交 `f0f7168`；待真实账号实测 |
 | 2026-12-10 | [2026-12-10_03_dropdown-and-text-extract-fix.md](2026-12-10_03_dropdown-and-text-extract-fix.md) | 下拉选择填空：只认真正可见的菜单，只在本空自己的菜单里选，点空白处关闭不响应 ESC 的菜单，单空重试，兜底不再点开菜单；写作/简答：题号正则不再把 `10:00`、`2:1`、`3.5`、年份当题号，全页单题时整段写入，日志显示字数并提醒截断 | `UnipusAI_Helper.py`, `tests/test_dropdown_select.py`, `tests/test_answer_parsing_and_config.py` | 主修复已提交 `2e911ea`（482 项单测）；同行题号误截断补丁已提交（483 项单测、已重打 exe）；待真实账号联调 |
 | 2026-12-10 | [2026-12-10_02_login-form-missing-fix.md](2026-12-10_02_login-form-missing-fix.md) | SSO 过期后首次登录 30 秒报「登录页没有显示账号表单」：usso.min.js 加载失败时新版页降级到旧版 CAS 页（账号框无 id），`_login` 增加刷新、备用入口、旧版表单兼容、alert 处理和诊断日志 | `UnipusAI_Helper.py`, `tests/test_browser_startup_speed.py`, `tests/test_sso_relogin.py` | 已通过 466 项单测、重打 exe，已提交；待真实账号联调 |
