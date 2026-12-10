@@ -1,7 +1,17 @@
-"""注入课程页面执行的 JavaScript 片段。
+"""注入课程页面执行的 JavaScript 片段，以及围绕这些片段的页面元素小工具。
 
-拆分第 1 步只搬入 UCampusBot 用到的两段，第 2 步再把主模块其余页面 JS 常量挪进来。
+拆分第 1 步搬入 UCampusBot 用到的两段；第 2 步搬入下拉菜单、选中态/可见性判断、
+词汇卡、录音按钮与状态、页面得分等脚本和辅助函数（原样搬运）。
 """
+import json
+import re
+import time
+from typing import Any, List, Optional, Tuple
+
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+
 
 # 关键细节：录音器开始拉流后的前 ~0.6 秒必丢块并把丢失部分补成静音，
 # 所以参考音频前面要垫 LEAD_PAD 秒静音（实测 0.8s 时逐词满分）。
@@ -230,4 +240,795 @@ BACKGROUND_GUARD_JS = r"""
   wrapAudioContext('AudioContext');
   wrapAudioContext('webkitAudioContext');
 })();
+"""
+
+
+CLOZE_DROPDOWN_PLACEHOLDER = '点击选择'
+DROPDOWN_TRIGGER_SELECTOR = (
+    '.scoop-select-wrapper, .ant-select, .ant-select-selector, '
+    '.ant-dropdown-trigger, [role="combobox"], select'
+)
+
+DROPDOWN_TRIGGER_JS = """
+const root = arguments[0];
+const SEL = %s;
+const LABEL = %s;
+const visible = (el) => el && el.getClientRects && el.getClientRects().length > 0;
+const byText = [];
+const seen = new Set();
+const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+let node;
+while ((node = walker.nextNode())) {
+    if ((node.textContent || '').indexOf(LABEL) < 0) continue;
+    let el = node.parentElement;
+    let picked = null;
+    for (let i = 0; i < 4 && el && el !== root; i++) {
+        if (el.matches('a,button,[role="button"],[role="combobox"],[class*="select"],[class*="dropdown"],[tabindex]')) {
+            picked = el;
+            break;
+        }
+        el = el.parentElement;
+    }
+    const target = picked || node.parentElement;
+    if (visible(target) && !seen.has(target)) { seen.add(target); byText.push(target); }
+}
+if (byText.length) return byText;
+const bySelector = [];
+root.querySelectorAll(SEL).forEach(function (el) {
+    if (visible(el) && !seen.has(el)) { seen.add(el); bySelector.push(el); }
+});
+return bySelector;
+""" % (json.dumps(DROPDOWN_TRIGGER_SELECTOR, ensure_ascii=False),
+       json.dumps(CLOZE_DROPDOWN_PLACEHOLDER, ensure_ascii=False))
+
+
+def find_dropdown_triggers(driver, root):
+    try:
+        return driver.execute_script(DROPDOWN_TRIGGER_JS, root) or []
+    except Exception:
+        return []
+
+
+def has_visible_dropdown(driver, root) -> bool:
+    return bool(find_dropdown_triggers(driver, root))
+
+
+# 只认「当前真正可见」的下拉菜单容器；不再用 [class*="dropdown"] li 这种会命中隐藏残留节点的宽选择器。
+VISIBLE_DROPDOWN_MENU_SELECTOR = (
+    '.ant-dropdown:not(.ant-dropdown-hidden) .ant-dropdown-menu, '
+    '.ant-select-dropdown:not(.ant-select-dropdown-hidden), [role="listbox"]'
+)
+DROPDOWN_OPTION_SELECTOR = (
+    '.ant-dropdown-menu-item, .ant-select-item-option, [role="option"], li[class*="option"]'
+)
+DROPDOWN_OPEN_WAIT_SECONDS = 1.5
+DROPDOWN_POLL_SECONDS = 0.15
+
+VISIBLE_DROPDOWN_MENUS_JS = r"""
+const HIDDEN = /(^|\s)(ant-dropdown-hidden|ant-select-dropdown-hidden)(\s|$)/;
+const cls = (n) => (typeof n.className === 'string' ? n.className : (n.getAttribute('class') || ''));
+const visible = (el) => {
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+        if (HIDDEN.test(cls(n))) return false;
+        const cs = getComputedStyle(n);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+    }
+    const r = el.getBoundingClientRect();
+    return el.getClientRects().length > 0 && r.width > 0 && r.height > 0;
+};
+const found = [];
+document.querySelectorAll(arguments[0]).forEach((el) => {
+    if (!found.includes(el) && visible(el)) found.push(el);
+});
+return found.filter((el) => !found.some((other) => other !== el && other.contains(el)));
+"""
+
+# 与触发器距离最近的菜单排在前面（多个新菜单并存时用于绑定当前空）。
+NEAREST_DROPDOWN_MENU_JS = r"""
+const t = arguments[0].getBoundingClientRect();
+const tx = t.left + t.width / 2, ty = t.top + t.height / 2;
+const dist = (el) => {
+    const r = el.getBoundingClientRect();
+    const dx = Math.max(r.left - tx, 0, tx - r.right);
+    const dy = Math.max(r.top - ty, 0, ty - r.bottom);
+    return dx * dx + dy * dy;
+};
+return Array.from(arguments[1]).sort((a, b) => dist(a) - dist(b));
+"""
+
+# 在页面左上角非交互区域派发一次完整点击，用于关闭不响应 ESC 的 AntD 下拉菜单。
+DISMISS_DROPDOWN_JS = r"""
+const menus = Array.from(arguments[0] || []);
+const isInteractive = (el) => !el || el === document.documentElement ? false :
+    !!el.closest('a,button,input,textarea,select,label,[role="button"],[role="combobox"],'
+                 + '[role="option"],[role="listbox"],[class*="select"],[class*="dropdown"],[tabindex]');
+let target = document.body;
+const points = [[2, 2], [window.innerWidth - 3, 2], [2, window.innerHeight - 3],
+                [window.innerWidth - 3, window.innerHeight - 3]];
+for (const [x, y] of points) {
+    const el = document.elementFromPoint(x, y);
+    if (el && !isInteractive(el) && !menus.some((m) => m.contains(el))) { target = el; break; }
+}
+const opts = {bubbles: true, cancelable: true, view: window, clientX: 2, clientY: 2, button: 0};
+['mousedown', 'mouseup', 'click'].forEach((type) => target.dispatchEvent(new MouseEvent(type, opts)));
+return true;
+"""
+
+# 后台窗口里原生点击失灵时的兜底：对触发器（优先内部的 .user-answer-text）派发一次完整鼠标点击。
+DISPATCH_CLICK_JS = r"""
+const trigger = arguments[0];
+const target = trigger.querySelector('.user-answer-text') || trigger;
+const r = target.getBoundingClientRect();
+const opts = {bubbles: true, cancelable: true, view: window, button: 0,
+              clientX: r.left + r.width / 2, clientY: r.top + r.height / 2};
+['mousedown', 'mouseup', 'click'].forEach((type) => target.dispatchEvent(new MouseEvent(type, opts)));
+return true;
+"""
+
+
+def _find_visible_dropdown_menus(driver) -> Optional[List[Any]]:
+    """返回当前真正可见的下拉菜单；浏览器无法执行检测脚本时返回 None（与「没有菜单」区分）。"""
+    try:
+        menus = driver.execute_script(VISIBLE_DROPDOWN_MENUS_JS, VISIBLE_DROPDOWN_MENU_SELECTOR)
+    except Exception:
+        return None
+    if not isinstance(menus, list):
+        return None
+    visible = []
+    for menu in menus:
+        try:
+            if menu.is_displayed():
+                visible.append(menu)
+        except Exception:
+            continue
+    return visible
+
+
+def _dismiss_open_dropdowns(driver, timeout: float = 0.6) -> bool:
+    """关闭所有可见下拉菜单：先发 ESC，仍未关闭则点击页面空白处。返回是否已无可见菜单。"""
+    menus = _find_visible_dropdown_menus(driver)
+    if not menus:
+        return True
+    try:
+        ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+    except Exception:
+        pass
+    time.sleep(DROPDOWN_POLL_SECONDS)
+    menus = _find_visible_dropdown_menus(driver)
+    if not menus:
+        return True
+    try:
+        driver.execute_script(DISMISS_DROPDOWN_JS, menus)
+    except Exception:
+        pass
+    deadline = time.monotonic() + timeout
+    while True:
+        menus = _find_visible_dropdown_menus(driver)
+        if not menus:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(DROPDOWN_POLL_SECONDS)
+
+
+def _wait_new_dropdown_menu(driver, trigger, before: List[Any],
+                            timeout: float = DROPDOWN_OPEN_WAIT_SECONDS):
+    """等待点击后新出现的可见菜单；有多个时取离触发器最近的。超时返回 None。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        menus = _find_visible_dropdown_menus(driver)
+        if menus is None:
+            return None
+        fresh = [menu for menu in menus if menu not in before]
+        if len(fresh) == 1:
+            return fresh[0]
+        if fresh:
+            try:
+                ordered = driver.execute_script(NEAREST_DROPDOWN_MENU_JS, trigger, fresh)
+            except Exception:
+                ordered = None
+            return ordered[0] if isinstance(ordered, list) and ordered else fresh[0]
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(DROPDOWN_POLL_SECONDS)
+
+
+def _open_dropdown_for_trigger(driver, trigger, scroll_target=None):
+    """打开 trigger 对应的下拉菜单并返回该菜单；打不开或无法检测时返回 None。
+
+    依次尝试 trigger.click()、ActionChains 点击、JS 鼠标事件，任一策略弹出新菜单即停。
+    """
+    try:
+        driver.execute_script(
+            "arguments[0].scrollIntoView({block: 'center', behavior: 'instant'});",
+            scroll_target if scroll_target is not None else trigger)
+    except Exception:
+        pass
+    time.sleep(DROPDOWN_POLL_SECONDS)
+    _dismiss_open_dropdowns(driver)
+    before = _find_visible_dropdown_menus(driver)
+    if before is None:
+        return None
+    openers = (
+        lambda: trigger.click(),
+        lambda: ActionChains(driver).move_to_element(trigger).click().perform(),
+        lambda: driver.execute_script(DISPATCH_CLICK_JS, trigger),
+    )
+    for opener in openers:
+        try:
+            opener()
+        except Exception:
+            continue
+        menu = _wait_new_dropdown_menu(driver, trigger, before)
+        if menu is not None:
+            return menu
+        if _find_visible_dropdown_menus(driver) is None:
+            return None
+    return None
+
+
+def _normalize_option_text(text: str) -> str:
+    return re.sub(r'\s+', ' ', (text or '').replace('\u00a0', ' ')).strip().casefold()
+
+
+def _visible_dropdown_options(menu) -> List[Any]:
+    try:
+        options = menu.find_elements(By.CSS_SELECTOR, DROPDOWN_OPTION_SELECTOR)
+    except Exception:
+        return []
+    visible = []
+    for option in options if isinstance(options, list) else []:
+        try:
+            if option.is_displayed() and option not in visible:
+                visible.append(option)
+        except Exception:
+            continue
+    return visible
+
+
+def _dropdown_option_label(option) -> str:
+    for getter in (lambda: option.text, lambda: option.get_attribute('title'),
+                   lambda: option.get_attribute('textContent')):
+        try:
+            value = getter()
+        except Exception:
+            continue
+        if isinstance(value, str) and value.strip():
+            return re.sub(r'\s+', ' ', value.replace('\u00a0', ' ')).strip()
+    return ''
+
+
+_SELECTED_NEGATED_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:unselected|deselected|unselect|not[\s_-]?selected|non[\s_-]?selected|'
+    r'inactive|unchecked|selectable|noselect)(?:$|[\s_-])',
+    re.I,
+)
+_SELECTED_STRICT_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:selected|is[\s_-]?selected|checked|is[\s_-]?checked)(?:$|[\s_-])',
+    re.I,
+)
+_SELECTED_ACTIVE_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:active|is[\s_-]?active)(?:$|[\s_-])',
+    re.I,
+)
+_SELECTED_SELE_TOKEN_RE = re.compile(r'(?:^|[\s_-])sele(?:$|[\s_-])', re.I)
+_SELECTED_SELECT_TOKEN_RE = re.compile(r'(?:^|[\s_-])select(?:$|[\s_-])', re.I)
+_SELECT_WIDGET_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:ant|el|mui|rc|scoop|dropdown|wrapper|selector|menu|trigger|box|input|control|container|list)(?:$|[\s_-])',
+    re.I,
+)
+
+
+def _is_selected_css_classes(classes: str, *, include_active: bool = False,
+                             include_sele_token: bool = False,
+                             include_select_token: bool = False) -> bool:
+    """按 CSS 类名边界判断选项是否选中，避免把 unselected / selectable / not_selected 误判为已选。"""
+    raw = str(classes or '').strip()
+    if not raw:
+        return False
+    for token in raw.split():
+        # 将 camelCase / CSS Module 哈希后缀拆分（如 strongItem_seleActive__abc -> strong item_sele active abc）
+        parts = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', token).replace('__', ' ').lower()
+        if _SELECTED_NEGATED_CLASS_RE.search(parts):
+            continue
+        if _SELECTED_STRICT_CLASS_RE.search(parts):
+            return True
+        if include_active and _SELECTED_ACTIVE_CLASS_RE.search(parts):
+            return True
+        if include_sele_token and _SELECTED_SELE_TOKEN_RE.search(parts):
+            return True
+        if (include_select_token or include_sele_token) \
+                and _SELECTED_SELECT_TOKEN_RE.search(parts) \
+                and not _SELECT_WIDGET_CLASS_RE.search(parts):
+            semantic = token.split('__', 1)[0]
+            semantic_parts = [
+                p for p in re.split(r'[-_\s]+', re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', semantic).lower()) if p
+            ]
+            if semantic_parts and semantic_parts[-1] == 'select':
+                return True
+    return False
+
+
+def _is_element_visible(driver, elem) -> bool:
+    """跨 Python WebElement 与浏览器布局判断元素是否可见，避免直接调 JS 专属 getClientRects。"""
+    try:
+        if not elem.is_displayed():
+            return False
+    except Exception:
+        return False
+    if driver is None:
+        return True
+    try:
+        has_box = driver.execute_script(
+            "const el = arguments[0];"
+            "if (!el || !el.getClientRects) return true;"
+            "if (!el.getClientRects().length) return false;"
+            "const r = el.getBoundingClientRect();"
+            "return (r.width > 0 || r.height > 0);",
+            elem,
+        )
+        return True if has_box is None else bool(has_box)
+    except Exception:
+        return True
+
+
+VOCAB_READ_ALOUD_SELECTOR = '.vocabulary-wrapper'
+
+VOCAB_CARD_JS = r"""
+return (function (root) {
+  const scope = root || document;
+  const wrapper = (scope.matches && scope.matches('.vocabulary-wrapper'))
+      ? scope
+      : (scope.querySelector('.vocabulary-wrapper') ||
+         document.querySelector('.vocabulary-wrapper'));
+  if (!wrapper) { return {}; }
+  const slide = wrapper.querySelector('.swiper-slide-active') ||
+                wrapper.querySelector('.swiper-vocabulary-slide');
+  if (!slide) { return {}; }
+  const txt = function (sel) {
+    const n = slide.querySelector(sel);
+    return n ? (n.innerText || n.textContent || '').trim() : '';
+  };
+  const audioNode = slide.querySelector('.soundWrap .question-audio audio, .soundWrap audio');
+  const raw = audioNode
+      ? (audioNode.getAttribute('src') || audioNode.getAttribute('title') || '')
+      : '';
+  let duration = 0;
+  const dm = raw.match(/duration=([0-9.]+)/);
+  if (dm) { duration = parseFloat(dm[1]); }
+  let name = '';
+  const nm = raw.match(/name=([^&]*)/);
+  if (nm) { try { name = decodeURIComponent(nm[1]); } catch (e) { name = nm[1]; } }
+  let index = 0, total = 0;
+  const spans = wrapper.querySelectorAll('.progressBar .ratio span');
+  if (spans.length >= 2) {
+    index = parseInt((spans[0].innerText || spans[0].textContent || '').trim(), 10) || 0;
+    total = parseInt((spans[1].innerText || spans[1].textContent || '')
+        .replace(/[^0-9]/g, ''), 10) || 0;
+  }
+  const button = slide.querySelector('.ucomp-recorder .button-record, .button-record');
+  const recordings = Array.from(slide.querySelectorAll('.practice-recorder audio'))
+      .map(a => a.getAttribute('src') || '').filter(Boolean);
+  return {
+    word: txt('.vocWord .component-htmlview'),
+    definition: txt('.explanations'),
+    audio: raw,
+    duration: duration,
+    name: name,
+    index: index,
+    total: total,
+    slideCount: wrapper.querySelectorAll('.swiper-slide:not(.swiper-slide-duplicate)').length,
+    hasButton: !!button,
+    recording: !!(button && button.querySelector('svg rect[fill="currentColor"]')),
+    recordings: recordings
+  };
+})(arguments[0]);
+"""
+
+VOCAB_NEXT_JS = r"""
+return (function (root, reset) {
+  const scope = root || document;
+  const wrapper = (scope.matches && scope.matches('.vocabulary-wrapper'))
+      ? scope
+      : (scope.querySelector('.vocabulary-wrapper') ||
+         document.querySelector('.vocabulary-wrapper'));
+  if (!wrapper) { return ''; }
+  const sw = wrapper.querySelector('.swiper-container') ||
+             wrapper.querySelector('[class*="swiper-container"]');
+  const move = function (inst) {
+    const method = reset ? 'slideTo' : 'slideNext';
+    if (!inst || typeof inst[method] !== 'function') { return false; }
+    if (reset) { inst.slideTo(0, 0); } else { inst.slideNext(0); }
+    return true;
+  };
+  if (sw && move(sw.swiper)) {
+    return 'swiper';
+  }
+  const btn = !reset && wrapper.querySelector(
+      '.swiper-button-next, .action.next, [class*="vocNext"], [class*="next-btn"], [class*="nextBtn"]');
+  if (btn) { btn.click(); return 'button'; }
+  for (const key of ['vocSwiper', 'swiper', 'mySwiper']) {
+    const inst = window[key];
+    if (move(inst)) {
+      return 'window.' + key;
+    }
+  }
+  return '';
+})(arguments[0], arguments[1]);
+"""
+
+RECORD_BUTTON_SELECTOR = '.record-icon.button-record'
+
+RECORD_BUTTON_FALLBACKS = (
+    '.button-record',
+    '.oral-record-btn',
+    '.record-btn',
+    '.record-button',
+    '[class*="record"][class*="btn"]',
+)
+
+
+def record_button_selectors() -> Tuple[str, ...]:
+    return (RECORD_BUTTON_SELECTOR,) + RECORD_BUTTON_FALLBACKS
+
+
+SKIP_ASR_TITLE_KEYWORDS = ('skill', '技能')
+
+ANSWER_WIDGET_SELECTORS = (
+    '.question-common-abs-choice',
+    '.option-wrapper .option',
+    '.option-wrap',
+    '.banked-options',
+    '.fe-scoop',
+    '.question-common-abs-scoop',
+    '.comp-abs-input input',
+    '.question-inputbox',
+    '.question-common-abs-reply',
+    '.question-common-abs-textmatch .input-wrapper',
+    '.record-icon.button-record',
+    '.button-record',
+    '.blank-item',
+    '[class*="cloze"]',
+    '[class*="fill-blank"]',
+    'input[type="text"]',
+    'input[type="radio"]',
+    'input[type="checkbox"]',
+    'textarea',
+    'select',
+    '[contenteditable="true"]',
+)
+
+
+def find_record_buttons(driver, scope=None) -> List[Any]:
+    root = driver if scope is None else scope
+    for selector in record_button_selectors():
+        try:
+            buttons = root.find_elements(By.CSS_SELECTOR, selector)
+        except Exception:
+            continue
+        if not isinstance(buttons, (list, tuple)):
+            continue
+        usable = []
+        for button in buttons:
+            try:
+                if not button.is_displayed():
+                    continue
+                size = button.size or {}
+                if (size.get('width') or 0) > 180 or (size.get('height') or 0) > 180:
+                    continue
+            except Exception:
+                continue
+            usable.append(button)
+        if usable:
+            return usable
+    return []
+
+
+VOCAB_PAIRS_JS = r"""
+return (function () {
+  const out = [];
+  const seen = new Set();
+  const CJK = /[\u4e00-\u9fa5]/;
+  const push = function (en, zh) {
+    en = (en || '').replace(/\s+/g, ' ').trim().replace(/^[\s"'“”]+|[\s"'“”]+$/g, '');
+    zh = (zh || '').replace(/\s+/g, ' ').trim();
+    if (!en || !zh) { return; }
+    if (!/[A-Za-z]{2}/.test(en) || CJK.test(en)) { return; }
+    if (!CJK.test(zh)) { return; }
+    if (en.length > 80 || zh.length > 40) { return; }
+    const key = en.toLowerCase() + '|' + zh;
+    if (seen.has(key)) { return; }
+    seen.add(key);
+    out.push({ en: en, zh: zh });
+  };
+  const decodeName = function (raw) {
+    const match = raw.match(/name=([^&]*)/);
+    if (!match) { return ''; }
+    try { return decodeURIComponent(match[1]); } catch (e) { return match[1]; }
+  };
+  const rowText = function (row) {
+    const lines = (row.innerText || '').split('\n').map(function (s) { return s.trim(); })
+      .filter(function (s) { return s.length > 0; });
+    let en = '', zh = '';
+    for (const line of lines) {
+      if (!zh && CJK.test(line)) { zh = line; continue; }
+      if (!en && /[A-Za-z]{2}/.test(line) && !CJK.test(line) && line.length <= 80) { en = line; }
+    }
+    return { en: en, zh: zh };
+  };
+  const wrapRows = Array.from(document.querySelectorAll('.record-button-wrap'));
+  for (const wrap of wrapRows) {
+    const row = wrap.closest('.oral-study-sentence') || wrap.closest('.record-button-group') ||
+      wrap.parentElement;
+    if (!row) { continue; }
+    const text = rowText(row);
+    const audio = wrap.querySelector('audio');
+    const fromAudio = audio ? decodeName(audio.getAttribute('src') || '') : '';
+    push(fromAudio || text.en, text.zh);
+  }
+
+  const listRows = Array.from(document.querySelectorAll(
+    '.vocabulary-list li, .word-list li, .vocab-list li, .vocabulary-item, .word-item'));
+  for (const row of listRows) {
+    const text = rowText(row);
+    push(text.en, text.zh);
+  }
+  return out;
+})();
+"""
+
+
+RECORD_MIC_JS = r"""
+const done = arguments[arguments.length - 1];
+const b64 = arguments[0] || '';
+const pad = (typeof arguments[1] === 'number') ? arguments[1] : 0.8;
+const maxDur = (typeof arguments[2] === 'number') ? arguments[2] : 0;
+(async () => {
+  const api = window.__ucRec;
+  if (!api) { done({ ok: false, err: 'bootstrap missing' }); return; }
+  api.pad = pad;
+  api.maxDur = maxDur;
+  if (!b64) { done({ ok: true, dur: api.dur, srcDur: api.srcDur, pad: pad, reused: true }); return; }
+  const ctx = api.ctxOf();
+  const raw = atob(b64);
+  const u8 = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i);
+  const buf = await ctx.decodeAudioData(u8.buffer);
+  api.buf = buf;
+  api.srcDur = buf.duration;
+  const usable = maxDur > 0 ? Math.min(buf.duration, maxDur) : buf.duration;
+  api.dur = usable + pad;
+  done({ ok: true, dur: api.dur, srcDur: api.srcDur, sr: buf.sampleRate, pad: pad, maxDur: maxDur });
+})().catch((e) => done({ ok: false, err: String(e) }));
+"""
+
+RECORD_ITEMS_JS = r"""
+const root = arguments[0] || document;
+const tidy = function (value) {
+  let text = (value || '');
+  for (const mark of ['(w)', '(W)', '(s)', '(S)']) {
+    text = text.split(mark).join(' ');
+  }
+  return text.split(' ').filter(function (part) { return part.length > 0; })
+    .join(' ').trim();
+};
+const oneLine = function (value) {
+  const parts = (value || '').split(String.fromCharCode(10));
+  const out = [];
+  for (const part of parts) {
+    const clean = tidy(part);
+    if (clean) { out.push(clean); }
+  }
+  return out.join(' ');
+};
+const audioOf = function (scope) {
+  if (!scope) { return null; }
+  let nodes = [];
+  try { nodes = Array.from(scope.querySelectorAll('audio')); } catch (e) { nodes = []; }
+  const usable = nodes.filter(function (audio) {
+    if (audio.closest('.audio-replay')) { return false; }
+    const src = audio.getAttribute('src') || audio.getAttribute('data-src') ||
+      audio.getAttribute('title') || '';
+    return src.indexOf('http') === 0 || src.indexOf('data:') === 0;
+  });
+  const origin = usable.find(function (audio) {
+    return !!audio.closest('.question-audio');
+  });
+  return origin || usable[0] || null;
+};
+return Array.from(arguments[1]).map(function (button) {
+  const wrap = button.closest('.record-button-wrap');
+  const paragraph = button.closest('.oral-paragraph-container');
+  const group = button.closest('.record-button-group');
+
+
+  const oralBox = button.closest('.oral-personal-state-wrapper');
+  const row = button.closest('.oral-study-sentence') || paragraph || root;
+  let audio = null;
+  for (const scope of [paragraph, group, row]) {
+    audio = audioOf(scope);
+    if (audio) { break; }
+  }
+  if (!audio) { audio = audioOf(wrap); }
+  const song = (group && group.querySelector('.question-audio.audio-origin')) ||
+    (row && row.querySelector('.question-audio.audio-origin'));
+  const raw = audio
+    ? (audio.getAttribute('src') || audio.getAttribute('data-src') ||
+       audio.getAttribute('title') || '')
+    : (song ? (song.getAttribute('title') || '') : '');
+  let passage = null;
+  for (const scope of [paragraph, row]) {
+    if (!scope) { continue; }
+    passage = scope.querySelector('.sentence-html-container') ||
+      scope.querySelector('.oral-personal-state-sentence-container');
+    if (passage) { break; }
+  }
+  const text = passage ? oneLine(passage.innerText || passage.textContent || '') : '';
+
+  const promptBox = oralBox ? oralBox.querySelector('.oral-personal-state-oral-container') : null;
+  const promptText = promptBox
+    ? oneLine(promptBox.innerText || promptBox.textContent || '') : '';
+  let lines = [];
+  if (row) {
+    lines = (row.innerText || '').split(String.fromCharCode(10))
+      .map(function (part) { return tidy(part); })
+
+      .filter(function (part) {
+        return part.length > 0 && !/^\d{1,2}:\d{2}$/.test(part) &&
+          part.indexOf('点击按钮') === -1 && part.indexOf('结束录音') === -1;
+      });
+  }
+  const rows = Array.from(document.querySelectorAll('.oral-study-sentence'));
+  return {
+    raw: raw,
+    name: text || promptText || (lines.length ? lines[0] : ''),
+    text: text,
+
+    prompt: promptText,
+    lines: lines.slice(0, 4),
+    src: song ? (song.getAttribute('title') || '') : '',
+    rowIndex: rows.indexOf(row)
+  };
+});
+"""
+
+RECORD_ROW_STATE_JS = r"""
+return (function (root, idx, selectors) {
+  const blank = { text: '', score: null, stop: false, wave: '', recorded: false,
+                  htmlLen: 0, blob: 0, uploaded: 0 };
+  if (!root) { return blank; }
+  const sel = (selectors && selectors.length) ? selectors.join(',') : '.record-icon.button-record';
+  let rows;
+  try {
+    rows = (root.matches && root.matches('.oral-study-sentence'))
+      ? [root]
+      : Array.from(root.querySelectorAll('.oral-study-sentence'));
+  } catch (e) { rows = []; }
+  if (!rows.length) {
+    try {
+      rows = (root.matches && root.matches('.question-common-abs-reply > .item'))
+        ? [root]
+        : Array.from(root.querySelectorAll('.question-video-dub-pc .question-common-abs-reply > .item'));
+    } catch (e) { rows = []; }
+  }
+  if (!rows.length) {
+    try { rows = Array.from(root.querySelectorAll('.record-button-group')); } catch (e) { rows = []; }
+  }
+  if (!rows.length) { rows = [root]; }
+  const row = rows[idx] || rows[0];
+  if (!row) { return blank; }
+
+
+
+  let scope = row;
+  const outer = row.closest('.oral-paragraph-container, .p-oral-personal-state');
+  if (outer && !row.querySelector('.score_layout') &&
+      outer.querySelectorAll(sel).length === 1) {
+    scope = outer;
+  }
+  const node = row.querySelector('.score_layout') ||
+    (row.matches && row.matches('.item') ? row.querySelector('.score') : null) ||
+    scope.querySelector('.score_layout');
+  const text = node ? ((node.innerText || node.textContent || '').trim()) : '';
+  const match = text.match(/(\d{1,3})/);
+  const icon = row.querySelector(sel);
+
+  const stop = !!(icon && icon.querySelector('svg rect[fill="currentColor"]'));
+  const waveNode = scope.querySelector('.audio-control-box.audio-control-wave');
+
+
+  const audios = Array.from(scope.querySelectorAll('audio')).filter(function (a) {
+    if (a.closest('.paragraphPlayerContainer')) { return false; }
+    if (a.closest('.record-button-wrap') && !a.closest('.audio-replay')) { return false; }
+    return ((a.getAttribute('src') || '').length > 0);
+  });
+  const blob = audios.filter(function (a) {
+    const src = a.getAttribute('src') || '';
+    return src.indexOf('blob:') === 0 || src.indexOf('data:') === 0;
+  }).length;
+  const uploaded = audios.length - blob;
+  return {
+    text: text,
+    score: match ? parseInt(match[1], 10) : null,
+    stop: stop,
+    wave: waveNode ? waveNode.className : '',
+    recorded: (blob + uploaded) > 0,
+    htmlLen: (scope.innerHTML || '').length,
+    blob: blob,
+    uploaded: uploaded
+  };
+})(arguments[0], arguments[1], arguments[2]);
+"""
+ORAL_ALOUD_STATE_JS = r"""
+const score = document.querySelector('.score_layout');
+const btn = document.querySelector('.p-oral-aloud-button');
+const timer = document.querySelector('.count-down-time');
+const text = score ? (score.innerText || '').replace(/[^0-9.]/g, '') : '';
+return {
+    score: text,
+    btn: btn ? (btn.innerText || '').replace(/\s+/g, ' ').trim() : '',
+    timer: timer ? (timer.innerText || '').trim() : '',
+    recording: !!document.querySelector('[class*="record-sentence-container"]'),
+    done: !!document.querySelector('.p-oral-aloud [class*="luyin"], .p-oral-aloud [class*="huifang"]')
+};
+"""
+
+
+RECORD_STATE_JS = r"""
+return (function () {
+
+  const rows = Array.from(document.querySelectorAll('.oral-study-sentence, .record-button-group'));
+  const pick = (row) => {
+    const score = row.querySelector('.score_layout');
+    const wave = row.querySelector('.audio-control-box.audio-control-wave');
+    return {
+      score: score ? (score.innerText || score.textContent || '').trim() : '',
+      wave: wave ? (wave.className || '') : '',
+      text: (row.innerText || '').trim().slice(0, 80).replace(/\s+/g, ' '),
+    };
+  };
+  return {
+    rows: rows.map(pick),
+    buttons: document.querySelectorAll('.record-icon.button-record').length,
+    calls: (window.__ucRec && window.__ucRec.calls) || 0,
+  };
+})();
+"""
+
+
+PAGE_SCORE_JS = r"""
+    const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+    const visible = e => {
+        if (!e || !e.getClientRects().length) return false;
+        const style = window.getComputedStyle ? window.getComputedStyle(e) : null;
+        return !style || (style.visibility !== 'hidden' && style.visibility !== 'collapse');
+    };
+    const ignoreSel = 'nav, header, script, style, [class*="slider-menu"], [class*="pc-menu"], '
+                    + '[class*="break-crumb"], [class*="breadcrumb"], [class*="pc-header"]';
+    const texts = [];
+    if (document.body) {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+            const parent = node.parentElement;
+            if (!parent || !visible(parent) || parent.closest(ignoreSel)) continue;
+            const t = (node.nodeValue || '').trim();
+            if (t) texts.push(t);
+        }
+    }
+    const body = clean(texts.join(' '));
+
+    const summary = body.match(/(?:最终得分|本次得分|得分|成绩|分数|总分)\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)(?:\s*分)?(?![\u4e00-\u9fffA-Za-z0-9.])/)
+                 || body.match(/(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*分(?![\u4e00-\u9fffA-Za-z0-9])/);
+    if (summary) return parseFloat(summary[1]);
+    const scores = [];
+    for (const el of document.querySelectorAll('.score_layout')) {
+        if (!visible(el)) continue;
+        const hit = clean(el.innerText).match(/(\d{1,3}(?:\.\d+)?)/);
+        if (hit) scores.push(parseFloat(hit[1]));
+    }
+    if (!scores.length) return null;
+    if (scores.length === 1) return scores[0];
+
+    return Math.round(scores.reduce((a, b) => a + b, 0) / scores.length * 10) / 10;
 """

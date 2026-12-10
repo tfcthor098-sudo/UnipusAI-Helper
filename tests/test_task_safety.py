@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 from selenium.common.exceptions import InvalidSessionIdException, NoSuchElementException, TimeoutException
 
 import UnipusAI_Helper as m
+import unipus_helper.page_scripts as page_scripts
 from unipus_helper.course_catalog import CourseCatalogMixin, select_course_unit
 from unipus_helper.workbench_controller import WorkbenchController
 
@@ -488,7 +489,8 @@ class QuestionIntegrityTests(QuietTests):
                 executor._force_select_by_js = MagicMock(side_effect=results)
                 question = m.Question(1, 'Select both', m.QuestionType.DROPDOWN_SELECT, None,
                                       banked_blanks=[{'element': MagicMock()} for _ in results])
-                with patch.object(m, 'ActionChains'), patch.object(m, 'WebDriverWait') as wait:
+                with patch.object(m, 'ActionChains'), patch.object(page_scripts, 'ActionChains'), \
+                        patch.object(m, 'WebDriverWait') as wait:
                     wait.return_value.until.return_value = None
                     self.assertEqual(executor.execute(question, '1. alpha\n2. beta'), expected)
 
@@ -508,7 +510,8 @@ class QuestionIntegrityTests(QuietTests):
         wrapper.find_element.side_effect = [MagicMock(), NoSuchElementException('answer missing')]
         question = m.Question(1, 'Select', m.QuestionType.DROPDOWN_SELECT, None,
                               banked_blanks=[{'element': wrapper}])
-        with patch.object(m, 'ActionChains'), patch.object(m, 'WebDriverWait'):
+        with patch.object(m, 'ActionChains'), patch.object(page_scripts, 'ActionChains'), \
+                patch.object(m, 'WebDriverWait'):
             self.assertFalse(m.AnswerExecutor(driver).execute(question, '1. alpha'))
 
     def test_dropdown_dom_text_alone_does_not_confirm_selection(self):
