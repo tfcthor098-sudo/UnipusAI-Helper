@@ -274,8 +274,8 @@ class TaskAuthRecoveryTests(unittest.TestCase):
         ]
 
         tab = {'_unit_idx': 0, '_unit_id': 'u1', '_section_title': 'Skill sharpening', '_name_occurrence': 0}
-        with patch.object(app, '_wait_for_unit_container', return_value=unit_container), \
-                patch.object(app, 'select_course_unit'):
+        with patch('unipus_helper.solver.task_flow._wait_for_unit_container', return_value=unit_container), \
+                patch('unipus_helper.solver.task_flow.select_course_unit'):
             result = AISolver._click_directory_task(solver, tab, 'Exercise', self.COURSE_URL)
 
         self.assertEqual(result, 'clicked')
@@ -291,7 +291,7 @@ class TaskAuthRecoveryTests(unittest.TestCase):
         solver._recover_sso_login = Mock(return_value=False)
 
         tab = {'_unit_idx': 0, '_unit_id': 'u1'}
-        with patch.object(app, '_wait_for_unit_container', side_effect=_SsoRedirectError(self.UAI_SSO_URL)):
+        with patch('unipus_helper.solver.task_flow._wait_for_unit_container', side_effect=_SsoRedirectError(self.UAI_SSO_URL)):
             result = AISolver._click_directory_task(solver, tab, 'Exercise', self.COURSE_URL)
 
         self.assertEqual(result, 'auth_failed')

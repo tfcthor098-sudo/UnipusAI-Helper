@@ -32,12 +32,11 @@ from unipus_helper.browser import driver_api, get_spec, quit_driver
 from unipus_helper.environment_checker import EnvironmentChecker
 from unipus_helper.page_scripts import BACKGROUND_GUARD_JS, RECORD_MIC_BOOTSTRAP_JS
 from unipus_helper.paths import app_data_dir
+from unipus_helper.solver import AISolver
 
 
 class UCampusBot:
-    # 拆分过渡期的注入点：AISolver 还在主模块里，子模块不能 import 主模块，
-    # 由 UnipusAI_Helper 在定义 AISolver 后设置。第 4 步 AISolver 搬走后改回直接 import。
-    solver_cls = None
+    solver_cls = AISolver
     # 主模块的 globals()，传给 NativeModernGUI → WorkbenchController（取 APP_VERSION、WebDriverHelper 等）。
     app_globals = None
 

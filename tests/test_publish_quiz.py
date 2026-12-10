@@ -229,7 +229,7 @@ class BlankSlicingAndGroupPromptTests(QuietQuizTests):
         solver._publish_group_index = lambda key: 0
 
         with patch('UnipusAI_Helper.PublishPlayer.reset'), \
-                patch('UnipusAI_Helper.PublishFrameContext') as ctx:
+                patch('unipus_helper.solver.publish_flow.PublishFrameContext') as ctx:
             ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             outcome = solver._publish_answer_group(group, 'fill_blanks_choice_group', 'g1')
 
@@ -291,7 +291,7 @@ class BlankSlicingAndGroupPromptTests(QuietQuizTests):
         solver.publish_parser.parse_group.side_effect = [[original], [fresh]]
         solver.publish_parser._question_nodes.return_value = [original.element]
 
-        with patch('UnipusAI_Helper.PublishFrameContext') as context, \
+        with patch('unipus_helper.solver.publish_flow.PublishFrameContext') as context, \
                 patch('UnipusAI_Helper.time.sleep'):
             context.return_value.enter.return_value = True
             context.return_value.__enter__.return_value = SimpleNamespace(entered=True)
@@ -471,7 +471,7 @@ class PublishQuizFlowTests(QuietQuizTests):
         link = MagicMock()
         solver.driver.find_elements.return_value = [link]
 
-        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+        with patch('unipus_helper.solver.publish_quiz.PublishFrameContext') as ctx, \
                 patch('UnipusAI_Helper.WebDriverHelper.safe_click') as safe_click:
             ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             result = solver._publish_process_quiz()
@@ -497,9 +497,9 @@ class PublishQuizFlowTests(QuietQuizTests):
             [frame] if value == 'iframe[src*="/learner/testing/"]' else find_elements(by, value)
         )
 
-        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+        with patch('unipus_helper.solver.publish_quiz.PublishFrameContext') as ctx, \
                 patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True), \
-                patch('UnipusAI_Helper.WebDriverWait') as wait_cls:
+                patch('unipus_helper.solver.publish_quiz.WebDriverWait') as wait_cls:
             ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             wait_results = iter([True, frame, '最终得分：20 分'])
             wait_cls.return_value.until.side_effect = lambda predicate: next(wait_results)
@@ -622,9 +622,9 @@ class PublishQuizFlowTests(QuietQuizTests):
         solver.ai_client.ask.side_effect = fake_ask
 
         wait_results = iter([True, frame, True, confirm_btn, '最终得分：100'])
-        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+        with patch('unipus_helper.solver.publish_quiz.PublishFrameContext') as ctx, \
                 patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True), \
-                patch('UnipusAI_Helper.WebDriverWait') as wait_cls, \
+                patch('unipus_helper.solver.publish_quiz.WebDriverWait') as wait_cls, \
                 patch.object(solver.stop_requested, 'wait', return_value=False) as wait_progress:
             ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             wait_cls.return_value.until.side_effect = lambda pred: next(wait_results)
@@ -686,9 +686,9 @@ class PublishQuizFlowTests(QuietQuizTests):
                     solver.publish_parser._question_nodes.return_value = [q_bad.element]
 
                 wait_results = iter([True, frame, True])
-                with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                with patch('unipus_helper.solver.publish_quiz.PublishFrameContext') as ctx, \
                         patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True), \
-                        patch('UnipusAI_Helper.WebDriverWait') as wait_cls:
+                        patch('unipus_helper.solver.publish_quiz.WebDriverWait') as wait_cls:
                     ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
                     wait_cls.return_value.until.side_effect = lambda pred: next(wait_results)
                     result = solver._publish_process_quiz()
@@ -717,9 +717,9 @@ class PublishQuizFlowTests(QuietQuizTests):
         solver.ai_client.ask.return_value = '1.A'
 
         wait_results = iter([True, frame, True, confirm_btn, '最终得分：100'])
-        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+        with patch('unipus_helper.solver.publish_quiz.PublishFrameContext') as ctx, \
                 patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True), \
-                patch('UnipusAI_Helper.WebDriverWait') as wait_cls:
+                patch('unipus_helper.solver.publish_quiz.WebDriverWait') as wait_cls:
             ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             wait_cls.return_value.until.side_effect = lambda pred: next(wait_results)
             result = solver._publish_process_quiz()
@@ -751,9 +751,9 @@ class PublishQuizFlowTests(QuietQuizTests):
                 solver.ai_client.ask.return_value = 'A'
                 output = io.StringIO()
 
-                with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+                with patch('unipus_helper.solver.publish_quiz.PublishFrameContext') as ctx, \
                         patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True) as safe_click, \
-                        patch('UnipusAI_Helper.WebDriverWait') as wait_cls, \
+                        patch('unipus_helper.solver.publish_quiz.WebDriverWait') as wait_cls, \
                         patch.object(solver, '_publish_wait_quiz_progress',
                                      side_effect=lambda: AISolver._publish_wait_quiz_progress(solver, timeout=0)), \
                         contextlib.redirect_stdout(output):
@@ -887,9 +887,9 @@ class PublishQuizFlowTests(QuietQuizTests):
         solver.publish_parser.collect_groups.side_effect = TimeoutException(
             '', stacktrace=['chromedriver!GetHandleVerifier'])
         output = io.StringIO()
-        with patch('UnipusAI_Helper.PublishFrameContext') as ctx, \
+        with patch('unipus_helper.solver.publish_quiz.PublishFrameContext') as ctx, \
                 patch('UnipusAI_Helper.WebDriverHelper.safe_click', return_value=True), \
-                patch('UnipusAI_Helper.WebDriverWait') as wait_cls, \
+                patch('unipus_helper.solver.publish_quiz.WebDriverWait') as wait_cls, \
                 contextlib.redirect_stdout(output):
             ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             wait_cls.return_value.until.side_effect = [True, frame, True]

@@ -1,0 +1,1144 @@
+"""AISolver 的 PageFlowMixin（拆分第 4 步从 UnipusAI_Helper.AISolver 原样搬来）：当前页处理：累积作答、素材预取、处理当前任务页、单题作答、内容哈希、一二级 Tab、确认弹窗。"""
+import hashlib
+import re
+import time
+from typing import List, Optional, Dict, Any
+
+from selenium.webdriver.common.by import By
+
+from unipus_helper.record_skip import should_skip_record_question
+from unipus_helper.app_runtime import logger
+from unipus_helper.question_models import QuestionType, Question
+from unipus_helper.text_rules import is_expression_bank_question
+from unipus_helper.web_helper import Selectors, WebDriverHelper
+from unipus_helper.page_scripts import ANSWER_WIDGET_SELECTORS
+from unipus_helper.answer_executor import mark_whole_text_answer, AnswerExecutor
+from unipus_helper.answer_prefetch import AnswerPrefetch
+from unipus_helper.page_waits import _dismiss_known_info_overlays, _install_submit_network_hook
+
+# 方法体里写死的 AISolver.xxx 在运行时按本模块的全局名查找（测试会传 MagicMock(spec=AISolver) 作 self
+# 直接调用这些方法，所以不能改成 type(self).xxx）。本模块不能 import solver.py（循环导入），
+# 由 unipus_helper.solver.solver 在定义 AISolver 后设置。
+AISolver = None
+
+
+class PageFlowMixin:
+    def _is_skipped_record_only_page(self) -> bool:
+        mode = self._skip_record_mode()
+        if mode == 'off':
+            return False
+        try:
+            questions, _ = self.parser.parse_all()
+        except Exception:
+            return False
+        if not questions or self.parser.incomplete:
+            return False
+        return all(should_skip_record_question(q, mode) for q in questions)
+
+    def _process_tab_with_accumulation(self, tab_name: str, l1_idx: int, l2_idx: int) -> bool:
+
+        if self._should_stop():
+            return False
+        if not getattr(self, '_redo_current_attempt', False):
+            self._retry_hint = ''
+        tab_key = f"{tab_name}|{l1_idx}|{l2_idx}"
+        video_handler = getattr(self, 'video_handler', None)
+        if video_handler is not None:
+            if hasattr(video_handler, 'clear_preprocessed_played'):
+                video_handler.clear_preprocessed_played()
+            if hasattr(video_handler, 'set_active_tab'):
+                video_handler.set_active_tab(tab_key)
+        if self._is_publish_page():
+            print("    检测到新版 ipublish 播放器，跳过旧版音视频预处理")
+            return self._process_current_tab_content(
+                self.ai_client.current_chapter_id or "unknown", tab_name, l1_idx, l2_idx
+            )
+        if self._is_skipped_record_only_page():
+            return self._process_current_tab_content(
+                self.ai_client.current_chapter_id or "unknown", tab_name, l1_idx, l2_idx
+            )
+
+        # 客观题优先尝试官方答案接口：命中或未配置 AI 时跳过音频转写、视频转写与 AI 后台预取
+        self._answer_api_reset_tab()
+        official_covers = self._answer_api_covers_current_page()
+        if official_covers or not self._ai_available():
+            if official_covers and (self._has_video_on_page() or self._has_audio_on_page()):
+                print("    本页客观题已命中官方答案，跳过音视频转写与 AI 预取")
+            if self._has_video_on_page():
+                if not self._preprocess_video_if_needed(
+                        tab_name, l1_idx, l2_idx, skip_transcription=True):
+                    return False
+                if self._should_stop():
+                    return False
+            return self._process_current_tab_content(
+                self.ai_client.current_chapter_id or "unknown", tab_name, l1_idx, l2_idx,
+                api_prepared=True,
+            )
+
+        skip_asr = self._skip_transcription(tab_name)
+        prefetch_holder = {}
+        prefetch_signature = ""
+        on_transcript = None
+        prepared = self._prepare_media_prefetch(skip_asr)
+        if prepared:
+            all_questions, candidates, directions, prefetch_signature = prepared
+        def on_transcript(transcript):
+            nonlocal prepared, candidates, directions, prefetch_signature
+            if not transcript or self._should_stop():
+                return
+            if not prepared:
+                prepared = self._prepare_media_prefetch(False)
+                if not prepared:
+                    return
+                _all, candidates, directions, prefetch_signature = prepared
+            prefetch_holder['answer'] = self._start_answer_prefetch(candidates, directions)
+        if not self._preprocess_video_if_needed(
+                tab_name, l1_idx, l2_idx, skip_transcription=skip_asr,
+                on_transcript=on_transcript):
+            return False
+        if self._should_stop():
+            return False
+        if not self._preprocess_audio_if_needed(tab_name, l1_idx, l2_idx,
+                                               skip_transcription=skip_asr,
+                                               on_transcript=on_transcript):
+            return False
+        if self._should_stop():
+            return False
+
+        current_passage = self._extract_passage()
+        if self._should_stop():
+            return False
+        if current_passage:
+            self.ai_client.add_passage_if_new(current_passage)
+
+        return self._process_current_tab_content(
+            self.ai_client.current_chapter_id or "unknown", tab_name, l1_idx, l2_idx,
+            prefetch=prefetch_holder.get('answer'),
+            prefetch_signature=prefetch_signature,
+            api_prepared=True,
+        )
+
+    def _prepare_media_prefetch(self, skip_asr: bool = False):
+        if not (self._has_video_on_page() or self._has_audio_on_page()):
+            return None
+        try:
+            questions, directions = self.parser.parse_all()
+            if self.parser.incomplete:
+                return None
+        except Exception as exc:
+            print(f"    预取解析题目失败: {str(exc)[:60]}")
+            return None
+        excluded = {
+            QuestionType.VIDEO, QuestionType.AUDIO,
+            QuestionType.VOCABULARY_FLASHCARD, QuestionType.SELF_CHECK,
+            QuestionType.DISCUSSION_BOARD, QuestionType.RECORD,
+            QuestionType.ORAL_ALOUD, QuestionType.MY_VOICE_TEXT,
+        }
+        if any(q.q_type in (QuestionType.RECORD, QuestionType.ORAL_ALOUD,
+                            QuestionType.MY_VOICE_TEXT) for q in questions):
+            return None
+        candidates = [q for q in questions if q.q_type not in excluded]
+        if not candidates:
+            return None
+        large_fill = any(
+            q.q_type in (QuestionType.FILL_IN, QuestionType.BANKED_CLOZE)
+            and len(q.inputs) > 8 and not is_expression_bank_question(q)
+            for q in candidates)
+        if large_fill:
+            return None
+        signature = self._generate_questions_signature(questions)
+        return questions, candidates, directions, signature
+
+    def _start_answer_prefetch(self, questions, directions) -> Optional[AnswerPrefetch]:
+        prompt = self.prompt_builder.build(questions, directions)
+        if not prompt:
+            return None
+        shot = self._question_screenshot(questions)
+        print(f"    后台预取答案（{len(questions)} 题，与视频播放并行）...")
+        return AnswerPrefetch(self.ai_client, prompt, shot, self.stop_requested,
+                              require_image=self._requires_image_context(questions))
+
+    def _material_corpus(self) -> str:
+        parts = []
+        for msg in getattr(self.ai_client, 'material_messages', []) or []:
+            text = msg.get('content', '') if isinstance(msg, dict) else ''
+            if text:
+                parts.append(text)
+        return "\n".join(parts)
+
+    @staticmethod
+    def _normalize_for_match(text: str) -> str:
+        value = (text or '').lower().replace('’', "'").replace('‘', "'")
+        value = re.sub(r'[^a-z0-9%$.\s-]', ' ', value)
+        return re.sub(r'\s+', ' ', value).strip()
+
+    def _reorder_sorting_by_transcript(self, q: Question, order: List[str]) -> List[str]:
+        if not order:
+            return order
+        corpus = self._normalize_for_match(self._material_corpus())
+        if not corpus:
+            return order
+        positions = {}
+        for letter in order:
+            opt = next((o for o in q.options if o.letter == letter), None)
+            text = self._normalize_for_match(opt.text if opt else '')
+            if not text:
+                return order
+            pos = corpus.find(text)
+            if pos < 0 and len(text.split()) > 8:
+                pos = corpus.find(' '.join(text.split()[:8]))
+            if pos >= 0:
+                positions[letter] = pos
+        if len(positions) != len(order):
+            positions = self._keyword_positions(corpus, q, order)
+        if len(positions) != len(order) or len(set(positions.values())) != len(positions):
+            return order
+        corrected = sorted(order, key=lambda letter: positions[letter])
+        if corrected != order:
+            print(f"    按原文顺序校正排序: {order} -> {corrected}")
+        return corrected
+
+    def _keyword_positions(self, corpus: str, q: Question, order: List[str]) -> Dict[str, int]:
+        sentences = [s for s in re.split(r'(?<=[.!?])\s+', corpus) if s.strip()]
+        if not sentences:
+            return {}
+        stop = {'the', 'and', 'that', 'with', 'from', 'this', 'have', 'were', 'their',
+                'they', 'into', 'such', 'when', 'what', 'which', 'been', 'also', 'more',
+                'some', 'many', 'other', 'after', 'before', 'over', 'than', 'them'}
+        result = {}
+        for letter in order:
+            opt = next((o for o in q.options if o.letter == letter), None)
+            words = {w for w in self._normalize_for_match(opt.text if opt else '').split()
+                     if len(w) > 2 and w not in stop}
+            if len(words) < 2:
+                return {}
+            best_idx, best_score = -1, 0.0
+            for idx, sentence in enumerate(sentences):
+                overlap = len(words & set(sentence.split()))
+                score = overlap / len(words)
+                if score > best_score:
+                    best_idx, best_score = idx, score
+            if best_idx < 0 or best_score < 0.34:
+                return {}
+            result[letter] = best_idx
+        return result
+
+    def _process_current_tab_content(self, chapter_name: str, tab_name: str, l1_idx: int, l2_idx: int,
+                                     prefetch: Optional[AnswerPrefetch] = None,
+                                     prefetch_signature: str = "",
+                                     api_prepared: bool = False) -> bool:
+        self._last_tab_outcome = ''
+        if self._should_stop():
+            return False
+        relogin_tried = False
+        if AISolver._is_currently_on_sso(self):
+            if not self._recover_sso_login():
+                self._last_tab_outcome = 'auth_failed'
+                return False
+            relogin_tried = True
+            if self.stop_requested.wait(2.0):
+                return False
+            if AISolver._is_currently_on_sso(self):
+                self._last_tab_outcome = 'auth_failed'
+                return False
+        direction_part = self._generate_content_hash_from_direction()
+        if direction_part == "empty":
+            direction_part = "no_direction"
+
+        content_hash = f"{chapter_name}|{tab_name}|{l1_idx}|{l2_idx}|{direction_part}"
+
+        print(f"    内容标识: {hashlib.md5(content_hash.encode()).hexdigest()[:16]}...")
+
+        if content_hash in self.processed_hashes:
+            print(f"   【跳过】已处理过，跳过")
+            return False
+
+        if self._is_publish_page():
+            success = self._process_publish_content(tab_name)
+            if success:
+                self.processed_hashes.add(content_hash)
+            return success
+
+        # 老播放器：切到新任务后清空上一题的答案状态（若外层已预查则复用）
+        if not api_prepared:
+            self._answer_api_reset_tab()
+
+        if not self._prepare_selected_low_score_redo(tab_name):
+            return False
+
+        page_num = 1
+        total_answered = 0
+        total_record_skipped = 0
+        last_questions_signature = ""
+
+        while True:
+            if self._should_stop():
+                print("    已请求停止，当前任务提前结束")
+                return False
+            if AISolver._is_currently_on_sso(self):
+                if relogin_tried or not self._recover_sso_login():
+                    self._last_tab_outcome = 'auth_failed'
+                    return False
+                relogin_tried = True
+                if self.stop_requested.wait(2.0):
+                    return False
+                if AISolver._is_currently_on_sso(self):
+                    self._last_tab_outcome = 'auth_failed'
+                    return False
+                if self._is_publish_page():
+                    success = self._process_publish_content(tab_name)
+                    if success:
+                        self.processed_hashes.add(content_hash)
+                    return success
+                continue
+
+            if not self._is_skipped_record_only_page():
+                official_covers = self._answer_api_covers_current_page()
+                if official_covers or not self._ai_available():
+                    if self._has_video_on_page():
+                        if not self._preprocess_video_if_needed(tab_name, l1_idx, l2_idx,
+                                                               skip_transcription=True):
+                            return False
+                        if self._should_stop():
+                            return False
+                else:
+                    skip_asr = self._skip_transcription(tab_name)
+                    if not self._preprocess_video_if_needed(tab_name, l1_idx, l2_idx,
+                                                           skip_transcription=skip_asr):
+                        return False
+                    if self._should_stop():
+                        return False
+                    if not self._preprocess_audio_if_needed(tab_name, l1_idx, l2_idx,
+                                                           skip_transcription=skip_asr):
+                        return False
+                    if self._should_stop():
+                        return False
+            questions, directions = self.parser.parse_all()
+            location = f"第{page_num}页"
+            if self.parser.incomplete:
+                self._track_questions(questions, location, coverage="本页有题目未能识别，列表不完整。")
+                print("    本页有交互题未能解析，停止当前任务")
+                return False
+            if self._should_stop():
+                return False
+            visible_passage = self._extract_passage()
+            if visible_passage and not self._wait_for_reading_passage(visible_passage):
+                return False
+            self._harvest_vocabulary()
+            self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
+            print(f"\n    处理第 {page_num} 页题目...")
+            print(f"    找到 {len(questions)} 个可见题目")
+
+            current_signature = self._generate_questions_signature(questions)
+
+            if current_signature == last_questions_signature and page_num > 1:
+                self._track_question_coverage("未确认翻页，列表仅包含已读取的页面。")
+                print(f"    题目内容与上次相同，无法确认翻页完成")
+                return False
+
+            last_questions_signature = current_signature
+            page_keys = dict(zip(map(id, questions), self._track_questions(questions, location)))
+            filled_keys = set()
+
+            def note(question, status, detail):
+                key = page_keys.get(id(question))
+                if key is not None:
+                    if status == 'filled':
+                        filled_keys.add(key)
+                    elif status != 'pending':
+                        filled_keys.discard(key)
+                    if status != 'pending' or key not in filled_keys:
+                        self._track_question(key, status, detail)
+
+            def update_submit_state(status, detail):
+                for key in filled_keys:
+                    self._track_question(key, status, detail)
+                if status == 'done':
+                    filled_keys.clear()
+
+            def refresh_page_keys():
+                page_keys.clear()
+                page_keys.update(zip(map(id, questions), self._track_questions(questions, location)))
+                filled_keys.intersection_update(page_keys.values())
+
+            special_handled = False
+            self_check_handled = False
+            for q in questions:
+                if self._should_stop():
+                    return False
+                for handler in self.content_handlers:
+                    if self._should_stop():
+                        return False
+                    if handler.can_handle(q):
+                        if q.q_type == QuestionType.DISCUSSION_BOARD and not self._ai_available():
+                            note(q, 'pending', '未配置 AI，未处理讨论题。')
+                            print("    讨论区发帖需要 AI 作答，但未配置 AI 接口，跳过该任务")
+                            self._last_tab_outcome = 'skipped_no_ai'
+                            return False
+                        if q.q_type == QuestionType.VIDEO and hasattr(handler, 'set_active_tab'):
+                            handler.set_active_tab(f"{tab_name}|{l1_idx}|{l2_idx}")
+                        print(f"     使用 {handler.__class__.__name__} 处理")
+                        handled = handler.handle(q)
+                        if not handled or self._should_stop():
+                            note(q, 'unknown', '未确认这项内容处理完成。')
+                            return False
+                        if q.q_type == QuestionType.AUDIO:
+                            note(q, 'done', '音频播放完成（不需要答题提交）。')
+                            special_handled = True
+                            break
+                        if self._should_stop():
+                            return False
+                        special_handled = True
+                        if q.q_type == QuestionType.SELF_CHECK:
+                            self_check_handled = True
+                            note(q, 'filled', '已执行勾选，等待提交确认。')
+                        if q.q_type in [QuestionType.VOCABULARY_FLASHCARD, QuestionType.VIDEO]:
+                            note(q, 'done', '学习内容处理完成（不需要答题提交）。')
+                            print(f"    特殊内容处理完成")
+                            self.processed_hashes.add(content_hash)
+                            return True
+                        if q.q_type == QuestionType.DISCUSSION_BOARD:
+                            note(q, 'done', '已确认讨论发布。')
+                            print(f"    讨论区已处理")
+                            self.processed_hashes.add(content_hash)
+                            return True
+                        break
+
+            normal_questions = [q for q in questions if q.q_type not in [
+                QuestionType.VOCABULARY_FLASHCARD,
+                QuestionType.VIDEO,
+                QuestionType.AUDIO,
+                QuestionType.SELF_CHECK,
+                QuestionType.DISCUSSION_BOARD
+            ]]
+
+            skip_mode = self._skip_record_mode()
+            record_questions = [q for q in normal_questions
+                                if q.q_type in (QuestionType.RECORD, QuestionType.ORAL_ALOUD)]
+            skipped_records = [q for q in record_questions
+                               if should_skip_record_question(q, skip_mode)]
+            active_records = [q for q in record_questions if q not in skipped_records]
+            if skipped_records:
+                total_record_skipped += len(skipped_records)
+                print(f"    本页 {len(skipped_records)} 道跟读/录音题，已按配置（{skip_mode}）自动跳过")
+                for question in skipped_records:
+                    note(question, 'pending', '按设置跳过录音。')
+                normal_questions = [q for q in normal_questions if q not in skipped_records]
+
+            total_questions = len(normal_questions)
+
+            all_self_submitting = (
+                bool(active_records)
+                and len(active_records) == total_questions
+                and all(q.is_self_submitting_record for q in active_records)
+            )
+            record_answered = 0
+            if active_records:
+                if page_num == 1 and not len(self._vocab()) and self._needs_vocabulary(active_records):
+                    switched = self._harvest_from_vocabulary_tab()
+                    if switched is None:
+                        return False
+                    if switched:
+                        questions, directions = self.parser.parse_all()
+                        if self.parser.incomplete or self._should_stop():
+                            if self.parser.incomplete:
+                                self._track_question_coverage("重新读取时有题目未能识别，列表不完整。")
+                            return False
+                        refresh_page_keys()
+                        normal_questions = [q for q in questions if q.q_type not in [
+                            QuestionType.VOCABULARY_FLASHCARD,
+                            QuestionType.VIDEO,
+                            QuestionType.AUDIO,
+                            QuestionType.SELF_CHECK,
+                            QuestionType.DISCUSSION_BOARD
+                        ]]
+                        record_questions = [q for q in normal_questions
+                                            if q.q_type in (QuestionType.RECORD, QuestionType.ORAL_ALOUD)]
+                        skipped_records = [q for q in record_questions
+                                           if should_skip_record_question(q, skip_mode)]
+                        active_records = [q for q in record_questions if q not in skipped_records]
+                        normal_questions = [q for q in normal_questions if q not in skipped_records]
+                        total_questions = len(normal_questions)
+                        prefetch = None
+                print(f"    本页 {len(active_records)} 道录音题，开始逐条录音...")
+                for q in active_records:
+                    if self._should_stop():
+                        return False
+                    needs_tts = q.needs_speech_script or q.q_type == QuestionType.ORAL_ALOUD
+                    if needs_tts and not self._tts().enabled:
+                        note(q, 'pending', '录音题缺少原声，且语音合成已关闭。')
+                        print("    录音题没有原声，TTS 已关闭，跳过该题")
+                        continue
+                    script = ""
+                    if q.q_type == QuestionType.RECORD and q.needs_speech_script:
+                        if not self._ai_available():
+                            note(q, 'pending', '未配置 AI，未生成口语稿。')
+                            print("    主观口语题需要 AI 写稿，但未配置 AI 接口，跳过该任务")
+                            self._last_tab_outcome = 'skipped_no_ai'
+                            return False
+                        script = self._speaking_script_for(q, directions)
+                        if not script:
+                            note(q, 'pending', '没有获得口语稿。')
+                            continue
+                    if self.executor.execute(q, script):
+                        record_answered += 1
+                        if q.is_self_submitting_record:
+                            note(q, 'done', '已确认录音上传或评分。')
+                        else:
+                            note(q, 'filled', '已录制，等待提交确认。')
+                    else:
+                        note(q, 'unknown', '未确认录音完成。')
+                print(f"    录音题完成 {record_answered}/{len(active_records)}")
+                if record_answered < len(active_records):
+                    print("    录音题未完成，停止当前页")
+                    return False
+                normal_questions = [q for q in normal_questions
+                                    if q.q_type not in (QuestionType.RECORD,
+                                                        QuestionType.ORAL_ALOUD)]
+                if not normal_questions:
+                    total_answered += record_answered
+                    print(f"    本页成功填写 {record_answered}/{total_questions} 题")
+
+            if normal_questions:
+                print(f"    共 {total_questions} 道题目需要回答")
+                success_count = record_answered
+                mark_whole_text_answer(normal_questions)
+
+                # 官方答案接口命中时跳过 AI。
+                official_answers = None
+                api_provider = getattr(self, 'answer_api', None)
+                if api_provider is not None and getattr(api_provider, 'enabled', False) \
+                        and not getattr(api_provider, 'abandoned', False):
+                    official_answers = self._answer_api_page_answers(normal_questions)
+                if official_answers is not None:
+                    filled_official = 0
+                    self.executor._exact_official_mode = True
+                    try:
+                        for question, answer in zip(normal_questions, official_answers):
+                            if self._should_stop():
+                                return False
+                            if answer and self.executor.execute(question, answer):
+                                filled_official += 1
+                                note(question, 'filled', '已填写，等待提交确认。')
+                            elif answer:
+                                note(question, 'unknown', '未确认写入成功。')
+                    finally:
+                        self.executor._exact_official_mode = False
+                    if filled_official == len(normal_questions):
+                        print(f"    本页 {filled_official} 题已使用官方答案填写，跳过 AI")
+                        success_count += filled_official
+                        normal_questions = []
+                        prefetch = None
+                    else:
+                        print(f"    官方答案仅写入 {filled_official}/{len(normal_questions)} 题，"
+                              f"本页改回 AI 流程")
+
+                # 仅在未命中官方答案、确实要走 AI 流程时，才补抓隔壁原文 / 词汇表 / 音视频转写
+                if normal_questions:
+                    if not self._ai_available():
+                        for question in normal_questions:
+                            note(question, 'pending', '未配置 AI，未继续作答。')
+                        print("    本页需要 AI 作答，但未配置 AI 接口，跳过该任务")
+                        self._last_tab_outcome = 'skipped_no_ai'
+                        return False
+                    dom_refreshed = False
+                    if self._ensure_reading_context_for_ai():
+                        dom_refreshed = True
+                    if self._should_stop():
+                        return False
+                    if page_num == 1 and not len(self._vocab()) and self._needs_vocabulary(normal_questions):
+                        switched = self._harvest_from_vocabulary_tab()
+                        if switched is None:
+                            return False
+                        if switched:
+                            dom_refreshed = True
+                    if dom_refreshed:
+                        questions, directions = self.parser.parse_all()
+                        if self.parser.incomplete:
+                            self._track_question_coverage("重新读取时有题目未能识别，列表不完整。")
+                            print("    本页有交互题未能解析，停止当前任务")
+                            return False
+                        if self._should_stop():
+                            return False
+                        refresh_page_keys()
+                        normal_questions = [q for q in questions if q.q_type not in [
+                            QuestionType.VOCABULARY_FLASHCARD,
+                            QuestionType.VIDEO,
+                            QuestionType.AUDIO,
+                            QuestionType.SELF_CHECK,
+                            QuestionType.DISCUSSION_BOARD,
+                            QuestionType.RECORD,
+                            QuestionType.ORAL_ALOUD,
+                        ]]
+                        if prefetch is not None:
+                            print("    上下文页面切换后，放弃预取答案")
+                            prefetch = None
+                    if self._has_video_on_page():
+                        if not self._preprocess_video_if_needed(tab_name, l1_idx, l2_idx,
+                                                               skip_transcription=False):
+                            return False
+                        if self._should_stop():
+                            return False
+                    if self._has_audio_on_page():
+                        if not self._preprocess_audio_if_needed(tab_name, l1_idx, l2_idx,
+                                                               skip_transcription=False):
+                            return False
+                        if self._should_stop():
+                            return False
+                    fallback_passage = self._extract_passage()
+                    if fallback_passage:
+                        self.ai_client.add_passage_if_new(fallback_passage)
+
+                large_fills = [q for q in normal_questions
+                               if q.q_type in (QuestionType.FILL_IN, QuestionType.BANKED_CLOZE)
+                               and len(q.inputs) > 8
+                               and not is_expression_bank_question(q)]
+                for q in large_fills:
+                    if self._should_stop():
+                        return False
+                    def track_blank_progress(filled, total, question=q):
+                        note(question, 'filled' if filled == total else 'partial', f'已校验 {filled}/{total} 空。')
+
+                    if self._answer_chunked_fill(q, directions, on_progress=track_blank_progress):
+                        success_count += 1
+                        note(q, 'filled', '所有空已填写，等待提交确认。')
+                normal_questions = [q for q in normal_questions if q not in large_fills]
+
+                ai_response = None
+                used_prefetch = (prefetch is not None and page_num == 1
+                                 and current_signature == prefetch_signature
+                                 and not self._retry_hint
+                                 and prefetch.materials == tuple(
+                                     (m['role'], m['content']) for m in self.ai_client.material_messages))
+                if used_prefetch:
+                    print(f"    等待播放期间的 AI 预取答案（已运行 {prefetch.elapsed:.1f}s）...")
+                    ai_response = prefetch.wait(timeout=180)
+                    if ai_response:
+                        print(f"    预取答案已就绪（总耗时 {prefetch.elapsed:.1f}s）")
+                    else:
+                        print("    预取未返回，改为同步请求")
+                if not ai_response:
+                    prompt = self.prompt_builder.build(normal_questions, directions) if normal_questions else ""
+                    if prompt and self._retry_hint:
+                        prompt = AISolver._with_retry_answers(self, prompt)
+                    if self._should_stop():
+                        return False
+                    shot = self._question_screenshot(normal_questions)
+                    ai_response = self.ai_client.ask(
+                        prompt, stop_requested=self.stop_requested, screenshot=shot,
+                        require_image=self._requires_image_context(normal_questions),
+                        **({'remember': False} if self._retry_hint else {})
+                    ) if normal_questions else None
+                if self._should_stop():
+                    return False
+                if ai_response:
+                    failed_questions = []
+                    prepared_items = []
+                    mark_whole_text_answer(normal_questions)
+
+                    for q in normal_questions:
+                        if self._should_stop():
+                            return False
+                        if q.q_type in [QuestionType.SINGLE_CHOICE, QuestionType.LISTENING_CHOICE,
+                                        QuestionType.VIDEO_CHOICE, QuestionType.MULTIPLE_CHOICE,
+                                        QuestionType.VOCABULARY_TEST]:
+                            ans = self._extract_single_answer(ai_response, q.number)
+                        elif q.q_type in [QuestionType.BANKED_CLOZE, QuestionType.FILL_IN,
+                                          QuestionType.DROPDOWN_SELECT]:
+                            ans = ai_response
+                        elif q.q_type == QuestionType.SORTING and len(normal_questions) > 1:
+                            ans = self._extract_single_answer(ai_response, q.number)
+                        else:
+                            ans = ai_response
+
+                        if ans and q.q_type == QuestionType.SORTING:
+                            letters = [opt.letter for opt in q.options]
+                            order = self.executor._parse_sorting_order(ans, letters)
+                            corrected = self._reorder_sorting_by_transcript(q, order)
+                            if corrected and corrected != order:
+                                ans = ' '.join(corrected)
+                        prepared_items.append((q, ans or ""))
+
+                    for q, ans in prepared_items:
+                        if self._should_stop():
+                            return False
+                        if ans:
+                            if self.executor.execute(q, ans):
+                                success_count += 1
+                                note(q, 'filled', '已填写，等待提交确认。')
+                            else:
+                                note(q, 'unknown', '未确认写入成功。')
+                                failed_questions.append(q)
+                        else:
+                            note(q, 'pending', '未获取到这道题的答案。')
+                            print(f"    题目 {q.number} 无答案")
+                            failed_questions.append(q)
+
+                    if failed_questions:
+                        repaired = self._repair_questions(failed_questions, directions, on_repaired=(
+                            lambda question: note(question, 'filled', '重试填写成功，等待提交确认。')
+                        ))
+                        success_count += repaired
+                        print(f"    二次修正成功 {repaired}/{len(failed_questions)} 题")
+
+                    total_answered += success_count
+                    print(f"    本页成功填写 {success_count}/{total_questions} 题")
+                    if success_count != total_questions:
+                        print("    本页未完整填写，停止当前任务，请检查答案和选项状态")
+                        return False
+                elif normal_questions:
+                    for question in normal_questions:
+                        note(question, 'pending', 'AI 未返回答案。')
+                    print("    AI 未返回答案，停止当前任务")
+                    return False
+                else:
+                    total_answered += success_count
+                    print(f"    本页成功填写 {success_count}/{total_questions} 题")
+                    if success_count != total_questions:
+                        print("    本页未完整填写，停止当前任务，请检查答案和选项状态")
+                        return False
+
+            if self._should_stop():
+                return False
+            if self_check_handled and not normal_questions:
+                _dismiss_known_info_overlays(self.driver)
+                _install_submit_network_hook(self.driver)
+                if not self.executor.submit() or not self._wait_for_submit_complete():
+                    update_submit_state('filled', '已填写，未确认提交。')
+                    return False
+                update_submit_state('done', '已确认本页提交。')
+                if self._should_stop():
+                    return False
+            next_btn = self._find_next_question_button()
+            if next_btn:
+                self._track_question_coverage("只显示已读取的页面；翻页不代表已确认提交。")
+                update_submit_state('filled', '已填写；翻页前未确认本页提交。')
+                print(f"    点击下一题...")
+                pre_click_signature = current_signature
+
+                if self._should_stop():
+                    return False
+                if not WebDriverHelper.safe_click(self.driver, next_btn):
+                    print(f"    点击下一题失败")
+                    return False
+
+                if not self._wait_for_content_change(pre_click_signature, timeout=30):
+                    if self._should_stop():
+                        return False
+                    print(f"    内容未变化，未确认翻页完成")
+                    return False
+
+                page_num += 1
+
+                if page_num > 50:
+                    print(f"    达到最大页数限制，停止")
+                    return False
+                continue
+
+            if self._should_stop():
+                return False
+            submit_override = getattr(self, '_page_submit_override', None)
+            custom_submit = bool(total_questions) and callable(submit_override)
+            if total_questions and not custom_submit:
+                _dismiss_known_info_overlays(self.driver)
+                _install_submit_network_hook(self.driver)
+            if custom_submit:
+                # 「我的作业」只能提交一次：交给专用提交流程按平台弹窗确认，不重复点击提交。
+                if not submit_override():
+                    update_submit_state('filled', '已填写，未确认提交。')
+                    self._last_tab_outcome = 'error'
+                    return False
+                update_submit_state('done', '已确认提交。')
+                print(f"    已提交")
+            elif total_questions and self.executor.submit():
+                if not self._wait_for_submit_complete():
+                    update_submit_state('filled', '已填写，未确认提交。')
+                    self._last_tab_outcome = 'error'
+                    return False
+                update_submit_state('done', '已确认本页提交。')
+                if self._should_stop():
+                    return False
+                print(f"    已自动提交")
+            elif total_questions and all_self_submitting:
+                print(f"    本页录音已逐条上传/评分，无需点击页面提交按钮")
+            elif total_questions:
+                update_submit_state('filled', '已填写，未找到可用的提交按钮。')
+                print(f"    没找到可点击的提交按钮，请手动提交")
+                self._last_tab_outcome = 'error'
+                return False
+            elif not special_handled:
+                if total_record_skipped > 0 and total_answered == 0:
+                    print("    本任务为跟读/录音任务，已按配置自动跳过")
+                    self._last_tab_outcome = 'skipped_record'
+                    return False
+                if total_record_skipped > 0 and total_answered > 0:
+                    print("    本页跟读/录音题已按配置跳过，其余页面已完成")
+                    break
+                if AISolver._is_currently_on_sso(self):
+                    if not relogin_tried and self._recover_sso_login():
+                        relogin_tried = True
+                        if not self.stop_requested.wait(2.0) and not AISolver._is_currently_on_sso(self):
+                            continue
+                    self._last_tab_outcome = 'auth_failed'
+                    return False
+                non_answer = getattr(self.parser, 'non_answer_containers', 0)
+                if (isinstance(non_answer, int) and non_answer > 0
+                        and not self.parser.incomplete and not self._page_needs_answer()):
+                    print("    该页无需作答（未检测到作答控件），跳过并继续")
+                    self._last_tab_outcome = 'skipped'
+                    return False
+                print("    未确认有可处理内容，保留任务为未完成")
+                self._last_tab_outcome = 'error'
+                return False
+            print(f"    没有更多题目了")
+            self._track_question_coverage(
+                "已读取到最后一页；之前页面的提交状态以各题记录为准。" if page_num > 1
+                else "明细显示本次在页面中识别到的题目。"
+            )
+            break
+        print(f"    总共回答 {total_answered} 题")
+        self._answer_api_report()
+        self.processed_hashes.add(content_hash)
+        self._last_tab_outcome = 'done'
+        return True
+
+    def _extract_single_answer(self, ai_response: str, question_number: int) -> str:
+        answer = AnswerExecutor._extract_answer_by_number(ai_response, question_number)
+        if answer:
+            return answer
+        if re.search(AnswerExecutor.NUMBER_PREFIX_PATTERN, ai_response, re.IGNORECASE):
+            return ""
+        lines = [l.strip() for l in ai_response.split('\n') if l.strip()]
+        if 1 <= question_number <= len(lines):
+            return lines[question_number - 1]
+        return ""
+
+    def _generate_questions_signature(self, questions: List[Question]) -> str:
+        if not questions:
+            return "empty"
+
+        parts = []
+        for q in questions:
+            q_type = q.q_type.name if q.q_type else "UNKNOWN"
+            text_preview = re.sub(r'\s+', ' ', q.text or '').strip()
+            if q.q_type in (QuestionType.RECORD, QuestionType.ORAL_ALOUD):
+                stable = [(item.get('prompt') or item.get('text') or '').strip()
+                          for item in (q.record_items or [])]
+                stable = [value for value in stable if value]
+                text_preview = '|'.join(stable)
+            option_preview = "|".join(opt.text[:30] for opt in q.options[:4])
+            page_progress = ""
+            if q.q_type == QuestionType.RECORD:
+                try:
+                    page_progress = self.driver.execute_script("""
+                        const progress = document.querySelector('.comp-question-progress .percent');
+                        return progress ? progress.style.width : '';
+                    """) or ""
+                except Exception:
+                    pass
+            parts.append(f"{q.number}:{q_type}:{text_preview}:{option_preview}:{page_progress}")
+
+        return hashlib.md5("|".join(parts).encode()).hexdigest()[:16]
+
+    def solve_current_page(self, chapter_name: str = "unknown") -> bool:
+        print("\n" + "=" * 60)
+        print(" 开始处理当前停留的页面")
+        print("=" * 60)
+
+        self._publish_processed_groups = set()
+        self._inline_learning_tried = False
+        self._reading_ctx_tried = False
+        self._pending_reading_context = None
+
+        if AISolver._is_currently_on_sso(self):
+            if not self._recover_sso_login():
+                print("\n" + "=" * 60)
+                print(" 登录状态已失效且未完成重新登录，当前页面未处理完成")
+                print("=" * 60)
+                return False
+            if self.stop_requested.wait(2.0):
+                return False
+
+        quick_tab_name = f"quick_current_page_{int(time.time())}"
+        self.ai_client.force_reset(f"{chapter_name}_{quick_tab_name}")
+
+        state_key = self._generate_content_hash()
+
+        if not state_key or state_key == "empty":
+            state_key = f"{chapter_name}_{int(time.time())}"
+
+        print(f"    内容标识: {state_key[:50]}...")
+
+        if state_key in self.processed_hashes:
+            print(f"   【继续】该页面的哈希已被记录，正在执行作答...")
+
+        self.processed_hashes.add(state_key)
+
+        try:
+            page_text = (self.driver.find_element(By.TAG_NAME, 'body').text or "").lower()
+        except Exception:
+            page_text = ""
+        if 'collocation' in page_text or 'from the texts' in page_text:
+            self._pending_reading_context = {'mode': 'current_page'}
+
+        success = self._process_current_tab_content(
+            chapter_name,
+            quick_tab_name,
+            0,
+            0
+        )
+
+        print(f"\n{'=' * 60}")
+        print(" 当前页面处理已停止" if self._should_stop() else
+              (" 当前页面处理完毕" if success else " 当前页面未处理完成"))
+        print(f"{'=' * 60}")
+        return success
+
+    def _find_next_question_button(self) -> Optional[Any]:
+        selectors = [
+            '.next-question-btn:not(.disabled)',
+            '.btn-next:not([disabled])',
+            'button.next:not(.disabled)',
+            '.pagination-next:not(.disabled)',
+            '.question-next:not(.disabled)',
+            '.action.next:not(.disabled)',
+            '.submit-bar-pc--btn-next:not(.disabled)',
+        '.next-btn:not(.disabled)',
+            '[class*="next"]:not(.disabled)',
+            '.question-common-course-page a.btn',
+            '.question-common-course-page .btn',
+            'a.btn',
+            'a[class*="btn"]',
+        ]
+
+        for selector in selectors:
+            try:
+                btns = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                for btn in btns:
+                    if btn.is_displayed() and btn.is_enabled():
+                        text = btn.text.lower()
+                        aria_label = (btn.get_attribute('aria-label') or '').lower()
+                        if any(k in text or k in aria_label for k in ['下一题', 'next', '下一页', 'next question']):
+                            return btn
+            except Exception as e:
+                error_msg = str(e)
+                print(f"操作失败: {error_msg[:50]}")
+                logger.error(f"详细错误: {error_msg}", exc_info=True)
+                continue
+
+        try:
+            all_btns = self.driver.find_elements(By.CSS_SELECTOR, 'button, a')
+            for btn in all_btns:
+                if not btn.is_displayed():
+                    continue
+                text = btn.text.lower()
+                if any(k in text for k in ['下一题', 'next question', '下一页', 'next']):
+                    if 'submit' not in text and '提交' not in text:
+                        return btn
+        except:
+            pass
+
+        return None
+
+    def _generate_content_hash_from_direction(self) -> str:
+        if self._is_publish_page():
+            return hashlib.md5(self._publish_current_url().encode()).hexdigest()[:16]
+        try:
+            direction_elem = WebDriverHelper.safe_find_element(
+                self.driver,
+                ['.abs-direction', '.layout-direction-container', '.direction-container']
+            )
+            if direction_elem:
+                text = direction_elem.text.strip()
+                if text:
+                    return hashlib.md5(text.encode()).hexdigest()[:16]
+        except:
+            pass
+        return "empty"
+
+    def _generate_content_hash(self) -> str:
+        if self._is_publish_page():
+            return hashlib.md5(self._publish_current_url().encode()).hexdigest()[:16]
+        try:
+            direction_elem = WebDriverHelper.safe_find_element(
+                self.driver,
+                ['.abs-direction', '.layout-direction-container', '.discussion-title']
+            )
+            if direction_elem:
+                text = direction_elem.text.strip()
+                if text:
+                    return hashlib.md5(text.encode()).hexdigest()[:16]
+
+            questions, _ = self.parser.parse_all()
+            if questions:
+                content = "|".join([f"{q.number}:{q.text[:30]}" for q in questions[:3]])
+                return hashlib.md5(content.encode()).hexdigest()[:16]
+
+            body = self.driver.find_element(By.TAG_NAME, 'body').text[:300]
+            return hashlib.md5(body.encode()).hexdigest()[:16]
+
+        except Exception as e:
+            error_msg = str(e)
+            print(f"    生成哈希失败:{error_msg[:50]} ")
+            logger.error(f"详细错误: {error_msg}", exc_info=True)
+            return "empty"
+
+    def _get_level1_tabs(self) -> List[Dict]:
+        tabs = []
+        elements = WebDriverHelper.safe_find_elements(self.driver, Selectors.LEVEL1_TABS)
+        seen = set()
+        for elem in elements:
+            try:
+                title = elem.get_attribute('title') or elem.text.strip().split('\n')[0]
+                if title and title not in seen and len(title) < 50:
+                    seen.add(title)
+                    tabs.append({
+                        'element': elem,
+                        'title': title,
+                        'is_active': 'activity' in (elem.get_attribute('class') or '').lower()
+                    })
+            except:
+                continue
+        return tabs
+
+    def _get_level2_tabs(self) -> List[Dict]:
+        tabs = []
+        container = WebDriverHelper.safe_find_element(
+            self.driver,
+            ['.pc-header-tasks-container', '.pc-header-tasks-layout']
+        )
+        if not container:
+            return tabs
+        elements = WebDriverHelper.safe_find_elements(
+            self.driver,
+            Selectors.LEVEL2_TABS,
+            parent=container
+        )
+        seen = set()
+        for elem in elements:
+            try:
+                title = elem.text.strip().split('\n')[0]
+                if title and title not in seen and len(title) < 50:
+                    seen.add(title)
+                    tabs.append({
+                        'element': elem,
+                        'title': title,
+                        'is_active': 'activity' in (elem.get_attribute('class') or '').lower()
+                    })
+            except:
+                continue
+        return tabs
+
+    def _extract_passage(self) -> str:
+        selectors = [
+            '.question-common-abs-material',
+            '.text-material-wrapper',
+            '.reading-passage',
+            '.passage-content',
+        ]
+
+        for selector in selectors:
+            try:
+                elems = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                for elem in elems:
+                    if elem.find_elements(By.TAG_NAME, 'video'):
+                        continue
+                    text = elem.text.strip()
+                    if len(text) > 200:
+                        return text
+            except:
+                continue
+
+        return ""
+
+    def _handle_confirm_dialog(self):
+        self._last_dialog_kind = None
+        self._last_dialog_text = ''
+        if self._should_stop():
+            return False
+        try:
+            res = self.driver.execute_script("""
+                const clean = t => (t || '').replace(/\\s+/g, ' ').trim();
+                const styleVisible = el => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                    return !style || (style.display !== 'none' && style.visibility !== 'hidden');
+                };
+                const vis = el => {
+                    if (!el) return false;
+                    if (el.getClientRects && el.getClientRects().length) return true;
+                    const wrap = typeof el.closest === 'function' ? el.closest('.ant-modal-wrap') : null;
+                    return !!(wrap && styleVisible(wrap) && styleVisible(el));
+                };
+                const containers = [...document.querySelectorAll(
+                    '[role="dialog"], .ant-modal, .ant-modal-confirm, [class*="modal"], [class*="dialog"]'
+                )].filter(el => vis(el) && !el.classList.contains('ant-modal-mask'));
+                if (!containers.length) return null;
+
+                for (let i = containers.length - 1; i >= 0; i--) {
+                    const modal = containers[i];
+                    const modalText = clean(modal.innerText);
+                    if (!modalText) continue;
+
+                    const isValidationError = /还有.*没有作答|请完成后提交|请先作答|字数不足|不能少于|请先上传/.test(modalText);
+                    const isInfoOverlay = /本单元学习时间|学习截止时间已过|是否必修/.test(modalText) ||
+                        !!modal.querySelector('.system-info-cloud-ok-button');
+
+                    const btns = [...modal.querySelectorAll('button, a.btn, .btn, a')].filter(vis);
+                    let target = null;
+                    if (isValidationError || isInfoOverlay) {
+                        target = btns.find(b => b.classList && b.classList.contains('system-info-cloud-ok-button')) ||
+                            btns.find(b => /我知道了|确定|确认|ok/i.test(clean(b.innerText))) ||
+                            btns[0];
+                        if (target) {
+                            target.click();
+                            return {
+                                kind: isValidationError ? 'validation_error' : 'info_overlay',
+                                text: modalText.slice(0, 120)
+                            };
+                        }
+                    } else {
+                        for (const b of btns) {
+                            const txt = clean(b.innerText).replace(/\\s+/g, '');
+                            if (!txt || /取消|cancel|关闭|close|返回/i.test(txt)) continue;
+                            if (/确认提交|确认|确定|提交|我知道了|继续|ok|submit/i.test(txt)) {
+                                target = b;
+                                break;
+                            }
+                        }
+                        if (target) {
+                            target.click();
+                            return {kind: 'confirm', text: modalText.slice(0, 120)};
+                        }
+                    }
+                }
+                return null;
+            """)
+            if isinstance(res, dict) and res.get('kind'):
+                self._last_dialog_kind = res['kind']
+                self._last_dialog_text = res.get('text', '')
+                if self.stop_requested.wait(1):
+                    return False
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _page_needs_answer(self) -> bool:
+        driver = getattr(self, 'driver', None)
+        if driver is None:
+            return True
+        for selector in ANSWER_WIDGET_SELECTORS:
+            try:
+                elements = driver.find_elements(By.CSS_SELECTOR, selector)
+            except Exception:
+                continue
+            if not isinstance(elements, (list, tuple)):
+                continue
+            for element in elements:
+                try:
+                    if element.is_displayed():
+                        return True
+                except Exception:
+                    continue
+        return False

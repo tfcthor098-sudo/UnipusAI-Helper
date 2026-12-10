@@ -110,7 +110,7 @@ class RedoOutcomeTests(unittest.TestCase):
             return None
 
         solver._prepare_completed_task_redo = Mock(side_effect=scan)
-        with patch('UnipusAI_Helper.logger') as log, patch('builtins.print') as out:
+        with patch('unipus_helper.solver.task_flow.logger') as log, patch('builtins.print') as out:
             self.assertFalse(solver._prepare_selected_low_score_redo('Country profile'))
         logged = ' '.join(str(arg) for arg in log.warning.call_args.args)
         self.assertIn('pc.html', logged)

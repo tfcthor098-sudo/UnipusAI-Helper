@@ -130,7 +130,7 @@ class PageScoreReaderTests(unittest.TestCase):
     def _read(self, items):
         solver = self._solver()
         solver.driver.execute_script.return_value = items
-        with patch('UnipusAI_Helper.PublishFrameContext') as ctx:
+        with patch('unipus_helper.solver.task_flow.PublishFrameContext') as ctx:
             ctx.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             return solver._read_publish_scope_score()
 

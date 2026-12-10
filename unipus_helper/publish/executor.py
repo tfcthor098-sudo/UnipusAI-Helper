@@ -24,9 +24,9 @@ from unipus_helper.publish.frame import (
     PublishPlayer, PublishFrameContext, _get_publish_iframe_depth, _set_publish_iframe_depth,
 )
 
-# 拆分过渡期注入点：AISolver 还在主模块里，子模块不能 import 主模块。下面的方法会调用
-# AISolver._is_fatal_driver_error / _is_window_closed_error，由 UnipusAI_Helper 在定义 AISolver 后设置。
-# 第 4 步 AISolver 搬走后改回直接 import。
+# 下面的方法会调用 AISolver._is_fatal_driver_error / _is_window_closed_error。AISolver 所在的
+# unipus_helper.solver 会 import 本模块，这里不能反过来在顶层 import 它（循环导入），
+# 由 unipus_helper.solver.solver 在定义 AISolver 后设置。
 AISolver = None
 
 

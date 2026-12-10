@@ -99,7 +99,7 @@ class PublishTranscriptFillTests(unittest.TestCase):
 
     def _run_group(self):
         with patch('UnipusAI_Helper.PublishPlayer.reset'), patch('UnipusAI_Helper.time.sleep'), \
-                patch('UnipusAI_Helper.PublishFrameContext') as context:
+                patch('unipus_helper.solver.publish_flow.PublishFrameContext') as context:
             context.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             context.return_value.enter.return_value = True
             return self.solver._publish_answer_group(self.group, 'fill_blanks_group', 'group')

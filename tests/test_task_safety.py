@@ -580,7 +580,7 @@ class MaterialTests(QuietTests):
         solver._extract_audio_urls_from_page.return_value = ['https://example.test/audio.mp3']
         solver.video_handler.transcriber.transcribe.side_effect = ['', 'The interview.']
         notify = MagicMock()
-        with patch.object(m, 'find_record_buttons', return_value=[]), \
+        with patch('unipus_helper.solver.media.find_record_buttons', return_value=[]), \
                 patch.object(m.AudioStrategy, 'is_audio_only_page', return_value=False):
             self.assertFalse(m.AISolver._preprocess_audio_if_needed(solver, 'Task', 0, 0, False, notify))
             notify.assert_not_called()
@@ -616,7 +616,7 @@ class MaterialTests(QuietTests):
                 solver.video_handler.video_transcript = ' \n '
                 solver.video_handler._play_video_and_handle_popups.return_value = True
                 notify = MagicMock()
-                with patch.object(m, 'find_record_buttons', return_value=[]), \
+                with patch('unipus_helper.solver.media.find_record_buttons', return_value=[]), \
                         patch.object(m.AudioStrategy, 'is_audio_only_page', return_value=False):
                     result = getattr(m.AISolver, f'_preprocess_{media}_if_needed')(
                         solver, 'Task', 0, 0, False, notify)
@@ -734,8 +734,8 @@ class VideoPlaybackTests(QuietTests):
             def until(self, predicate):
                 return predicate(self.driver)
 
-        with patch('UnipusAI_Helper.PublishFrameContext') as context, \
-                patch('UnipusAI_Helper.WebDriverWait', ImmediateWait), \
+        with patch('unipus_helper.solver.publish_flow.PublishFrameContext') as context, \
+                patch('unipus_helper.solver.publish_flow.WebDriverWait', ImmediateWait), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             context.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             result = m.AISolver._publish_play_task_media(solver)
@@ -776,8 +776,8 @@ class VideoPlaybackTests(QuietTests):
             def until(self, predicate):
                 return predicate(self.driver)
 
-        with patch('UnipusAI_Helper.PublishFrameContext') as context, \
-                patch('UnipusAI_Helper.WebDriverWait', ImmediateWait), \
+        with patch('unipus_helper.solver.publish_flow.PublishFrameContext') as context, \
+                patch('unipus_helper.solver.publish_flow.WebDriverWait', ImmediateWait), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             context.return_value.__enter__.return_value = SimpleNamespace(entered=True)
             result = m.AISolver._publish_play_task_media(solver)
@@ -1006,8 +1006,8 @@ class UnitSelectionTests(QuietTests):
 
     def test_failed_unit_switch_never_opens_same_named_task(self):
         solver, container, tab = self.selected_solver()
-        with patch.object(m, 'WebDriverWait') as wait, patch.object(page_waits, 'WebDriverWait', wait), \
-                patch.object(m, 'select_course_unit', side_effect=TimeoutException('locked')):
+        with patch.object(page_waits, 'WebDriverWait') as wait, \
+                patch('unipus_helper.solver.task_flow.select_course_unit', side_effect=TimeoutException('locked')):
             wait.return_value.until.return_value = container
             self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'skipped')
         solver._process_tab_with_accumulation.assert_not_called()
@@ -1022,8 +1022,8 @@ class UnitSelectionTests(QuietTests):
             m.AISolver._ensure_reading_context_for_ai(solver)
             return bool(solver.ai_client.material_messages)
         solver._process_tab_with_accumulation.side_effect = process_tab
-        with patch.object(m, 'WebDriverWait') as wait, patch.object(page_waits, 'WebDriverWait', wait), \
-                patch.object(m, 'select_course_unit'):
+        with patch.object(page_waits, 'WebDriverWait') as wait, \
+                patch('unipus_helper.solver.task_flow.select_course_unit'):
             wait.return_value.until.return_value = container
             self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'done')
         self.assertIn(passage, str(solver.ai_client.material_messages))
@@ -1031,8 +1031,8 @@ class UnitSelectionTests(QuietTests):
     def test_section_mismatch_blocks_same_named_task(self):
         solver, container, tab = self.selected_solver()
         solver.driver.execute_script.return_value = [{'index': 0, 'name': 'Practicing', 'section': 'Other section'}]
-        with patch.object(m, 'WebDriverWait') as wait, patch.object(page_waits, 'WebDriverWait', wait), \
-                patch.object(m, 'select_course_unit'):
+        with patch.object(page_waits, 'WebDriverWait') as wait, \
+                patch('unipus_helper.solver.task_flow.select_course_unit'):
             wait.return_value.until.return_value = container
             self.assertEqual(m.AISolver._process_selected_tab(solver, tab, 1, 2, 'Chapter', 'directory'), 'skipped')
         solver._process_tab_with_accumulation.assert_not_called()
@@ -1087,8 +1087,8 @@ class Issue73ReliabilityTests(QuietTests):
             [{'index': 0, 'name': 'Reading', 'section': 'Unit test'}],
             None,
         ]
-        with patch.object(m, 'WebDriverWait') as wait, patch.object(page_waits, 'WebDriverWait', wait), \
-                patch.object(m, 'select_course_unit'):
+        with patch.object(page_waits, 'WebDriverWait') as wait, \
+                patch('unipus_helper.solver.task_flow.select_course_unit'):
             wait.return_value.until.side_effect = [
                 TimeoutException('spa slow 1'),
                 TimeoutException('spa slow 2'),
@@ -1108,8 +1108,8 @@ class Issue73ReliabilityTests(QuietTests):
             'body_head': '正在加载菜单…',
         }
         buf = io.StringIO()
-        with patch.object(m, 'WebDriverWait') as wait, patch.object(page_waits, 'WebDriverWait', wait), \
-                patch.object(m, 'select_course_unit',
+        with patch.object(page_waits, 'WebDriverWait') as wait, \
+                patch('unipus_helper.solver.task_flow.select_course_unit',
                              side_effect=TimeoutException('Message: \nStacktrace:\n\tGetHandleVerifier [0x00007F]')), \
                 contextlib.redirect_stdout(buf):
             wait.return_value.until.return_value = container
