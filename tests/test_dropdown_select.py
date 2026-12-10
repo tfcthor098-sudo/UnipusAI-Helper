@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import quote
 
 import UnipusAI_Helper as m
+import unipus_helper.answer_executor as answer_executor
 
 OPTIONS = ['Date and venue', 'Purpose of the meeting', 'Contact information']
 ANSWER = '1. Date and venue\n2. Purpose of the meeting\n3. Contact information'
@@ -80,7 +81,7 @@ class DropdownHelperTests(unittest.TestCase):
         question = m.Question(1, 'Select', m.QuestionType.DROPDOWN_SELECT, None,
                               banked_blanks=[{'element': MagicMock()}])
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), patch.object(m, '_dismiss_open_dropdowns', return_value=True):
+        with contextlib.redirect_stdout(out), patch.object(answer_executor, '_dismiss_open_dropdowns', return_value=True):
             self.assertTrue(executor._fill_dropdown_select(question, '1. alpha'))
         self.assertEqual(executor._select_dropdown_blank_once.call_count, 2)
         executor._force_select_by_js.assert_not_called()
@@ -94,7 +95,7 @@ class DropdownHelperTests(unittest.TestCase):
         question = m.Question(1, 'Select', m.QuestionType.DROPDOWN_SELECT, None,
                               banked_blanks=[{'element': MagicMock()}])
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), patch.object(m, '_dismiss_open_dropdowns', return_value=True):
+        with contextlib.redirect_stdout(out), patch.object(answer_executor, '_dismiss_open_dropdowns', return_value=True):
             self.assertFalse(executor._fill_dropdown_select(question, '1. alpha'))
         self.assertEqual(executor._select_dropdown_blank_once.call_count,
                          m.AnswerExecutor.DROPDOWN_BLANK_ATTEMPTS)
