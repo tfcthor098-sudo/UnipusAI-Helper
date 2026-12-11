@@ -33,6 +33,33 @@ ApplicationWindow {
         }
         configEditor.save(values)
     }
+    function textValue(key, fallback) {
+        let value = configEditor.values[key]
+        return value == null || value === "" ? (fallback === undefined ? "" : String(fallback)) : String(value)
+    }
+    // 输入后属性绑定会被打断，重新打开窗口时要显式把控件同步回磁盘上的配置。
+    function syncFromConfig() {
+        for (let i = 0; i < fields.count; ++i) {
+            let row = fields.itemAt(i)
+            if (row) row.value = window.textValue(row.fieldKey)
+        }
+        tokenInput.text = window.textValue("token_full")
+        readingSpeedInput.text = window.textValue("reading_speed_wpm", 220)
+        typingSpeedInput.text = window.textValue("typing_speed_cpm", 180)
+        studyPacingCheck.checked = !!configEditor.values.study_pacing_enabled
+        debugCheck.checked = !!configEditor.values.debug_mode
+        screenshotCheck.checked = !!configEditor.values.screenshot
+        answerApiCheck.checked = configEditor.values.answer_api_enabled === true
+        skipRecordCombo.currentIndex = Math.max(0, skipRecordCombo.indexOfValue(window.textValue("skip_record_mode", "off")))
+    }
+    onVisibleChanged: {
+        if (!visible || configEditor.firstRun)
+            return
+        window.notice = ""
+        if (typeof configEditor.reload === "function")
+            configEditor.reload()
+        window.syncFromConfig()
+    }
     Connections {
         target: configEditor
         function onSaved(message, ok) { window.notice = message; window.noticeOk = ok; if (ok && configEditor.firstRun) window.close() }
@@ -49,7 +76,7 @@ ApplicationWindow {
             Layout.fillWidth: true
             spacing: 5
             UiText { text: "配置"; font.pixelSize: 26; font.weight: Font.DemiBold }
-            UiText { text: configEditor.firstRun ? "设置模型和浏览器（均可稍后修改）；账号请在主界面的「账号管理」中添加" : "设置模型和浏览器，保存后重新启动生效；账号请在「账号管理」中维护"; color: Theme.muted; font.pixelSize: 13 }
+            UiText { text: configEditor.firstRun ? "设置模型和浏览器（均可稍后修改）；账号请在主界面的「账号管理」中添加" : "设置模型、作答策略和浏览器，保存后立即生效（切换浏览器需重启浏览器）；账号请在「账号管理」中维护"; color: Theme.muted; font.pixelSize: 13 }
         }
         ScrollView {
             id: scroll
@@ -152,7 +179,7 @@ ApplicationWindow {
                                         Accessible.name: "文本输入字每分钟"
                                     }
                                 }
-                                UiText { text: "仅用于测试作答节奏；中文阅读按字数估算。速度设为 30–600，保存后重启生效。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                UiText { text: "仅用于测试作答节奏；中文阅读按字数估算。速度设为 30–600，保存后立即生效。"; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             }
                         }
                         RowLayout {

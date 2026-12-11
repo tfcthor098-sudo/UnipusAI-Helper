@@ -779,6 +779,35 @@ class OfficialAnswerProvider:
         self._disabled_reason = ""
         self.stats = {"requests": 0, "cache_hits": 0, "used": 0, "fallback": 0}
 
+    def apply_config(self, config: Any) -> None:
+        """保存配置后原地热更新开关、密钥、地址与超时；本地缓存文件和统计保留。
+
+        因缺少依赖而停用（``_disabled_reason``）的状态不会被重新打开。"""
+        was_enabled = self.enabled
+        self.config = config
+        wanted = _truthy(getattr(config, "answer_api_enabled", None), default=False)
+        self.enabled = wanted and not self._disabled_reason
+        self.secret = (str(getattr(config, "answer_api_secret", "") or "").strip()
+                       or DEFAULT_SECRET)
+        self.host = (str(getattr(config, "answer_api_host", "") or "").strip()
+                     or DEFAULT_HOST)
+        try:
+            timeout = float(getattr(config, "answer_api_timeout", 30) or 30)
+        except (TypeError, ValueError):
+            timeout = 30.0
+        self.timeout = min(120.0, max(5.0, timeout))
+        self._configured_open_id = str(getattr(config, "answer_api_open_id", "") or "").strip()
+        if hasattr(self.cache, "enabled"):
+            self.cache.enabled = _truthy(getattr(config, "answer_api_cache", True))
+        if self._disabled_reason:
+            self.reason = self._disabled_reason
+        elif not self.enabled:
+            self.reason = "已在配置里关闭官方答案接口"
+            self.active = False
+            self.abandoned = False
+        elif not was_enabled:
+            self.reason = "尚未准备"
+
     # -- 状态 ------------------------------------------------------------- #
     @property
     def item_count(self) -> int:

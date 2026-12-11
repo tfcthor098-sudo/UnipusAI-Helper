@@ -34,7 +34,7 @@ UnipusAI_Helper.py (__main__)
 | --- | --- | --- |
 | `UnipusAI_Helper.py` | 主程序入口 `start_application()`；已搬走的名字都保留转发导入，`UnipusAI_Helper.X` 仍可用；设置 `UCampusBot.app_globals = globals()` | 启动参数、启动失败提示 |
 | `unipus_helper/solver/` | 批量求解 `AISolver`（`solver.py`）及其 9 个 mixin，方法分布见下方「AISolver 方法分布」 | 任务流程、提交确认、重做、媒体处理 |
-| `unipus_helper/app_runtime.py` | 公共运行时：`BASE_DIR`、`ensure_writable_temp_dir()`、`_selenium_offline_env()`、`gui_log_queue`、`logger`/`setup_logging()`、`APP_VERSION`、`DEBUG_MODE`、`Config`、`_parse_auth_token()` | 配置字段/校验、日志初始化、临时目录、版本号；`DEBUG_MODE` 要读 `app_runtime.DEBUG_MODE`（`Config.from_json` 改写的是这里） |
+| `unipus_helper/app_runtime.py` | 公共运行时：`BASE_DIR`、`ensure_writable_temp_dir()`、`_selenium_offline_env()`、`gui_log_queue`、`logger`/`setup_logging()`、`APP_VERSION`、`DEBUG_MODE`、`Config`、`_parse_auth_token()` | 配置字段/校验、日志初始化、临时目录、版本号；`DEBUG_MODE` 要读 `app_runtime.DEBUG_MODE`（`Config.from_json`/`from_dict` 改写的是这里）；热更新与冷启动共用 `Config.from_dict` 校验 |
 | `unipus_helper/ucampus_bot.py` | 登录与课程浏览器：`UCampusBot`（启动工作台、按账号创建浏览器、`_login()`、会话 cookie 保存/恢复、SSO 过期判断）和 `PopupWatcher` | 浏览器打不开、登录失败、会话恢复、弹窗处理 |
 | `unipus_helper/web_helper.py` | 页面选择器 `Selectors` 与通用 DOM 操作 `WebDriverHelper`（查找、点击、输入、聚焦） | 通用点击/输入不稳定 |
 | `unipus_helper/sso_scripts.py` | SSO 登录页常量与脚本：`SSO_LOGIN_HOSTS`、`SSO_PAGE_BROKEN_JS`、`SSO_AUTOFILL_JS`（`AISolver._SSO_*` 是同一对象） | 登录页损坏判断、自动填表 |
@@ -106,7 +106,7 @@ UnipusAI_Helper.py (__main__)
 
 | 现象 | 建议检查顺序 |
 | --- | --- |
-| 程序打不开、配置未生效 | `UnipusAI_Helper.py` 的入口 -> `unipus_helper/app_runtime.py` 的 `Config.from_json()` -> `unipus_helper/ucampus_bot.py` 的 `UCampusBot` 初始化 -> `unipus_helper/native_ui.py` 的 `ConfigEditor.save()`；确认改的是本地 `config.json` 还是模板 `config.example.json` |
+| 程序打不开、配置未生效 | `UnipusAI_Helper.py` 的入口 -> `unipus_helper/app_runtime.py` 的 `Config.from_json()` -> `unipus_helper/ucampus_bot.py` 的 `UCampusBot` 初始化 -> `unipus_helper/native_ui.py` 的 `ConfigEditor.save()`；保存后不生效看热更新链路 `ConfigEditor._apply_saved()` -> `WorkbenchController.apply_config()` -> `UCampusBot.apply_config()` / `AISolver.apply_config()` -> 各组件 `apply_config()`（切换浏览器类型需「重启浏览器」）；确认改的是本地 `config.json` 还是模板 `config.example.json` |
 | 浏览器打不开、登录失败、登录后未就绪 | 账号管理页「登录该账号」-> `WorkbenchController.login_account()` -> `UCampusBot.activate_account()`（`unipus_helper/ucampus_bot.py`）-> `UCampusBot._ensure_environment()` / `_create_driver()` / `_login()` -> `unipus_helper/browser.py` -> 环境检查；再看日志里的 Selenium 错误 |
 | 扫描不到课程、漏任务、重复任务 | `unipus_helper/course_catalog.py` 的 `scan_tasks()`、`_scan_course_directory()`、单元选择逻辑 -> 页面路由与 DOM 选择器 -> `unipus_helper/workbench_controller.py` 的扫描结果装载 |
 | 任务状态、计分、成绩显示错误 | `unipus_helper/task_grading.py` 的记录匹配与汇总 -> `course_catalog.py` 的数据采集 -> `WorkbenchController.snapshot()` -> `NativeBridge.refresh()` |

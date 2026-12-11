@@ -435,6 +435,36 @@ class UCampusBot:
 
         return True
 
+    def apply_config(self, new_config: Config) -> dict:
+        """保存配置后热更新浏览器类型、登录地址、Token 等，返回变更摘要。
+
+        config.json 不保存账号密码（由「账号管理」维护），当前已登录账号的凭据由
+        activate_account 注入 self.config，这里必须保留，否则后续 SSO 自动重登会拿到空账号。
+        已启动的浏览器不会被动到：换浏览器类型要等「重启浏览器」或下次登录。"""
+        current = getattr(self, 'config', None)
+        if current is not None:
+            merged = dataclass_replace(new_config, username=getattr(current, 'username', ''),
+                                       password=getattr(current, 'password', ''))
+        else:
+            merged = new_config
+
+        def pick(config, *names):
+            return tuple(getattr(config, name, None) for name in names)
+
+        browser_changed = pick(current, 'browser') != pick(merged, 'browser')
+        browser_running = getattr(self, 'driver', None) is not None
+        info = {
+            'browser_changed': browser_changed,
+            'browser_running': browser_running,
+            'needs_browser_restart': browser_changed and browser_running,
+            'auth_changed': pick(current, 'url', 'token_full') != pick(merged, 'url', 'token_full'),
+            'ai_changed': (pick(current, 'api_key', 'base_url', 'model')
+                           != pick(merged, 'api_key', 'base_url', 'model')),
+        }
+        self.config = merged
+        self.browser = get_spec(merged.browser)
+        return info
+
     def activate_account(self, username: str, password: str):
         """切换到指定账号：按账号重建课程浏览器（各账号使用独立的浏览器配置目录），返回 (driver, solver)。
 

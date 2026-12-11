@@ -61,6 +61,10 @@ class AnswerExecutor:
         self.driver = driver
         self.tts = tts
         self.stop_requested = stop_requested if stop_requested is not None else threading.Event()
+        self.apply_config(config)
+
+    def apply_config(self, config) -> None:
+        """设置配置并按学习节奏重算逐字输入间隔；保存配置后热更新也走这里。"""
         self.config = config
         self.typing_interval = 0.0
         if getattr(config, 'study_pacing_enabled', False):

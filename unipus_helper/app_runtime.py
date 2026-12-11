@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from glob import glob
 from logging.handlers import RotatingFileHandler
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from unipus_helper.browser import DEFAULT_BROWSER, normalize_browser
 from unipus_helper.paths import PROJECT_ROOT
@@ -260,6 +260,14 @@ class Config:
     def from_json(cls, path: str = "config.json") -> "Config":
         with open(path, "r", encoding="UTF-8") as f:
             data = json.load(f)
+        return cls.from_dict(data)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Config":
+        """按 config.json 的原始字典构建 Config；冷启动与保存后热更新共用同一套校验。
+
+        同时刷新 ``app_runtime.DEBUG_MODE``。不修改传入的字典。"""
+        data = dict(data or {})
         for key, default in (("record_score_threshold", 70), ("score_threshold", 80)):
             try:
                 data[key] = float(data.get(key, default))

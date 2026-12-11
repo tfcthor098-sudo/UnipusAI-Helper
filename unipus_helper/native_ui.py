@@ -94,17 +94,30 @@ def save_config(path, data: dict):
 
 class ConfigEditor(QObject):
     saved = Signal(str, bool)
+    valuesChanged = Signal()
 
-    def __init__(self, path, first_run=False):
+    def __init__(self, path, first_run=False, on_saved=None):
+        """on_saved(data) 在写盘成功后调用（主界面传入热更新回调），返回提示文案或 {"ok", "message"}。"""
         super().__init__()
         self.path = path
         self.first_run = first_run
         self.completed = False
+        self._on_saved = on_saved
         self.cfg = load_config(path)
 
-    @Property("QVariantMap", constant=True)
+    @Property("QVariantMap", notify=valuesChanged)
     def values(self):
         return self.cfg
+
+    @Slot()
+    def reload(self):
+        """重新从磁盘读取配置：复用的隐藏配置窗口再次打开时丢掉上次未保存的修改。"""
+        try:
+            self.cfg = load_config(self.path)
+        except (OSError, ValueError) as exc:
+            self.saved.emit(f"读取配置失败：{exc}", False)
+            return
+        self.valuesChanged.emit()
 
     @Property(bool, constant=True)
     def firstRun(self):
@@ -168,7 +181,24 @@ class ConfigEditor(QObject):
             return
         self.cfg = data
         self.completed = True
-        self.saved.emit("配置已保存" if self.first_run else "配置已保存，重新启动后生效", True)
+        message, ok = ("配置已保存", True) if self.first_run else self._apply_saved()
+        self.saved.emit(message, ok)
+        self.valuesChanged.emit()
+
+    def _apply_saved(self):
+        """写盘成功后热更新运行中的程序；失败时配置已落盘，提示重启后生效。"""
+        if not callable(self._on_saved):
+            return "配置已保存，重新启动后生效", True
+        try:
+            # 读回刚写入的文件，与冷启动 Config.from_json 看到的内容完全一致。
+            with open(self.path, "r", encoding="utf-8") as f:
+                written = json.load(f)
+            result = self._on_saved(written)
+        except Exception as exc:  # noqa: BLE001
+            return f"配置已保存，热更新失败（重启后生效）：{exc}", False
+        if isinstance(result, dict):
+            return (str(result.get("message") or "配置已保存并立即生效"), bool(result.get("ok", True)))
+        return (str(result) if result else "配置已保存并立即生效"), True
 
 
 def setup_first_run():
@@ -731,7 +761,13 @@ class NativeModernGUI(WorkbenchController):
         previous_handler = qInstallMessageHandler(qt_message)
         engine = QQmlApplicationEngine()
         bridge = NativeBridge(self)
-        config_editor = ConfigEditor(PROJECT_ROOT / "config.json")
+
+        def on_config_saved(data):
+            result = self.apply_config(data)
+            bridge.refresh(force=True)
+            return result
+
+        config_editor = ConfigEditor(PROJECT_ROOT / "config.json", on_saved=on_config_saved)
         engine.rootContext().setContextProperty("configEditor", config_editor)
         engine.rootContext().setContextProperty("workbench", bridge)
         engine.rootContext().setContextProperty("taskModel", bridge.task_model)

@@ -39,6 +39,21 @@ class OpenAICompatibleClient:
         self.current_chapter_id: Optional[str] = None
         self.accumulated_passages: set = set()
 
+    def apply_config(self, config: Config) -> None:
+        """保存配置后原地热更新：只换接口与生成参数，已积累的对话、材料和阅读节奏钩子保持不动。"""
+        old = getattr(self, 'config', None)
+        old_endpoint = (getattr(old, 'api_key', None), getattr(old, 'base_url', None))
+        self.config = config
+        self.enabled = bool(
+            (getattr(config, 'api_key', '') or '').strip()
+            and (getattr(config, 'base_url', '') or '').strip()
+            and (getattr(config, 'model', '') or '').strip()
+        )
+        if not self.enabled:
+            self.client = None
+        elif getattr(self, 'client', None) is None or old_endpoint != (config.api_key, config.base_url):
+            self.client = OpenAI(api_key=config.api_key, base_url=config.base_url)
+
     def start_new_chapter(self, chapter_id: str):
         self.current_chapter_id = chapter_id
         print(f" 记录章节: {chapter_id[:50]}")
@@ -104,14 +119,17 @@ class OpenAICompatibleClient:
     def ask(self, prompt: str, retry_count: int = 3, stop_requested: Optional[threading.Event] = None,
             screenshot: Optional[bytes] = None, remember: bool = True,
             require_image: bool = False) -> Optional[str]:
-        if not getattr(self, 'enabled', True) or self.client is None:
+        # 先取局部引用：保存配置时可能热更新 self.client / self.config，进行中的这次请求保持用旧对象。
+        client = self.client
+        config = getattr(self, 'config', None)
+        if not getattr(self, 'enabled', True) or client is None:
             print("    未配置 AI 接口，无法调用大模型作答")
             return None
         if require_image and not screenshot:
             print("   需要题目图片上下文但截图不可用，停止作答")
             return None
         print(f"当前ai对话历史共{len(self.conversation_history)}条")
-        max_tokens = max(self.config.max_tokens, 32768)
+        max_tokens = max(config.max_tokens, 32768)
         for attempt in range(retry_count):
             if stop_requested is not None and stop_requested.is_set():
                 return None
@@ -137,9 +155,9 @@ class OpenAICompatibleClient:
                 if app_runtime.DEBUG_MODE:
                     print("\n" + "=" * 60)
                     print(" [DEBUG] API 请求详情")
-                    print(f"   base_url: {self.config.base_url}")
-                    print(f"   model:    {self.config.model}")
-                    print(f"   temperature: {self.config.temperature}")
+                    print(f"   base_url: {config.base_url}")
+                    print(f"   model:    {config.model}")
+                    print(f"   temperature: {config.temperature}")
                     print(f"   max_tokens:  {max_tokens}")
                     print(f"   消息条数: {len(messages)}")
                     for i, msg in enumerate(messages):
@@ -157,16 +175,16 @@ class OpenAICompatibleClient:
                 print(f"【请求】已向 AI 发送请求（题目提示 {len(ask_prompt)} 字，"
                       f"阅读/音视频材料 {material_characters} 字，消息 {len(messages)} 条{shot}，"
                       f"max_tokens={max_tokens}，"
-                      f"第 {attempt + 1}/{retry_count} 次），等待 {self.config.model} 返回...")
+                      f"第 {attempt + 1}/{retry_count} 次），等待 {config.model} 返回...")
                 request_started = time.time()
 
                 request_tokens = max_tokens
                 while True:
                     try:
-                        response = self.client.chat.completions.create(
-                            model=self.config.model,
+                        response = client.chat.completions.create(
+                            model=config.model,
                             messages=messages,
-                            temperature=self.config.temperature,
+                            temperature=config.temperature,
                             max_tokens=request_tokens
                         )
                         break

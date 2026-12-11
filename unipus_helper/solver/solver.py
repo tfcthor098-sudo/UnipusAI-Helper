@@ -88,6 +88,28 @@ class AISolver(TaskFlowMixin, PageFlowMixin, ReadingContextMixin, AnswerApiMixin
         if getattr(config, 'study_pacing_enabled', False):
             self.ai_client.reading_pause = self._wait_for_reading_passage
 
+    def apply_config(self, config: Config) -> None:
+        """保存配置后原地热更新：向 AI 客户端、TTS、两个执行器、视频弹题和官方答案接口逐个下发。
+
+        只换配置，不重建组件：AI 对话/材料上下文、已处理记录和进行中的请求都不受影响，
+        下一题或下一个操作自然按新配置执行。各子组件都做存在性检查，兼容测试里的轻量替身。"""
+        self.config = config
+        ai_client = getattr(self, 'ai_client', None)
+        if ai_client is not None:
+            if hasattr(ai_client, 'apply_config'):
+                ai_client.apply_config(config)
+            ai_client.reading_pause = (self._wait_for_reading_passage
+                                       if getattr(config, 'study_pacing_enabled', False) else None)
+        tts_engine = getattr(self, 'tts_engine', None)
+        if tts_engine is not None and hasattr(tts_engine, 'apply_config'):
+            tts_engine.apply_config(getattr(config, 'tts_engine', 'auto') or 'auto',
+                                    getattr(config, 'tts_voice', '') or '',
+                                    getattr(config, 'tts_proxy', '') or '')
+        for name in ('executor', 'publish_executor', 'video_handler', 'answer_api'):
+            component = getattr(self, name, None)
+            if component is not None and hasattr(component, 'apply_config'):
+                component.apply_config(config)
+
     def _wait_for_reading_passage(self, passage: str) -> bool:
         passage_hash = hashlib.md5((passage or '').encode()).hexdigest()
         if passage_hash in self._paced_passages:

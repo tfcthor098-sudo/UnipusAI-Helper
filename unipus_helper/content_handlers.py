@@ -363,6 +363,22 @@ class VideoHandler(ContentHandler):
         self._preprocessed_video_marker: Optional[Dict[str, Any]] = None
         self._active_tab_key: str = ""
 
+    def apply_config(self, config: Config) -> None:
+        """保存配置后原地热更新视频弹题分析用的 AI 客户端；转写缓存与监控线程保持不动。"""
+        old = getattr(self, 'config', None)
+        old_endpoint = (getattr(old, 'api_key', None), getattr(old, 'base_url', None))
+        self.config = config
+        ai_ready = bool(
+            (getattr(config, 'api_key', '') or '').strip()
+            and (getattr(config, 'base_url', '') or '').strip()
+            and (getattr(config, 'model', '') or '').strip()
+        )
+        if not ai_ready:
+            self.analyzer_client = None
+        elif (getattr(self, 'analyzer_client', None) is None
+              or old_endpoint != (config.api_key, config.base_url)):
+            self.analyzer_client = OpenAI(api_key=config.api_key, base_url=config.base_url)
+
     @staticmethod
     def _normalize_video_url(url: str) -> str:
         return (url or '').strip().split('#')[0]
@@ -758,23 +774,26 @@ class VideoHandler(ContentHandler):
         question = question_data['question']
         options = question_data['options']
 
-        if self.analyzer_client is None:
+        # 局部引用：保存配置热更新时可能替换 analyzer_client / config。
+        analyzer_client = getattr(self, 'analyzer_client', None)
+        config = getattr(self, 'config', None)
+        if analyzer_client is None:
             print("      [监视器] 未配置 AI 接口，使用关键词匹配")
             return self._keyword_match(question, options)
 
         print(f"      [监视器]  分析问题: {question[:50]}...")
         prompt = self._build_analysis_prompt(question, options)
 
-        configured_model = getattr(self.config, 'model', '') or 'kimi-k2-turbo-preview'
-        configured_temp = getattr(self.config, 'temperature', 0.1)
+        configured_model = getattr(config, 'model', '') or 'kimi-k2-turbo-preview'
+        configured_temp = getattr(config, 'temperature', 0.1)
         try:
-            configured_max = int(getattr(self.config, 'max_tokens', 2048) or 2048)
+            configured_max = int(getattr(config, 'max_tokens', 2048) or 2048)
         except (TypeError, ValueError):
             configured_max = 2048
         popup_max_tokens = min(max(configured_max, 512), 2048) if configured_max > 0 else 1024
 
         try:
-            response = self.analyzer_client.chat.completions.create(
+            response = analyzer_client.chat.completions.create(
                 model=configured_model,
                 messages=[
                     {

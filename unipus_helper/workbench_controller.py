@@ -13,6 +13,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+from dataclasses import replace as dataclass_replace
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -103,6 +104,7 @@ class WorkbenchController(CourseCatalogMixin):
         self._already_completed = 0
         self._skipped = 0
         self._api_testing = False
+        self._api_generation = 0
         self._api_status, self._api_ok, self._api_fail = (
             ("未检测", False, False) if self._has_ai_config() else ("未配置 API", False, False)
         )
@@ -115,6 +117,64 @@ class WorkbenchController(CourseCatalogMixin):
         key = str(getattr(config, "api_key", "") or "").strip()
         model = str(getattr(config, "model", "") or "").strip()
         return bool(base and key and model)
+
+    def apply_config(self, raw_data):
+        """保存配置后把新配置热更新到 bot / solver 全链路，返回 {"ok", "message"}。
+
+        raw_data 是刚写入 config.json 的原始字典，经 Config.from_dict 与冷启动同一套校验。
+        进行中的任务不会被打断：组件原地换配置，下一步操作按新配置执行。"""
+        new_config = app_runtime.Config.from_dict(raw_data)
+        with self._lock:
+            busy = self._operation is not None
+            old_config = getattr(self.bot, "config", None) or getattr(self.solver, "config", None)
+            info = {}
+            if self.bot is not None and hasattr(self.bot, "apply_config"):
+                info = self.bot.apply_config(new_config) or {}
+                active_config = getattr(self.bot, "config", new_config)
+            else:
+                active_config = new_config
+                if old_config is not None:
+                    active_config = dataclass_replace(
+                        new_config, username=getattr(old_config, "username", "") or "",
+                        password=getattr(old_config, "password", "") or "")
+                if self.bot is not None:
+                    self.bot.config = active_config
+            if self.solver is not None:
+                if hasattr(self.solver, "apply_config"):
+                    self.solver.apply_config(active_config)
+                else:
+                    self.solver.config = active_config
+
+            def pick(config, *names):
+                return tuple(getattr(config, name, None) for name in names)
+
+            ai_changed = info.get("ai_changed", pick(old_config, "api_key", "base_url", "model")
+                                  != pick(active_config, "api_key", "base_url", "model"))
+            if ai_changed:
+                # 旧检测结果对应旧接口；进行中的检测作废（_probe_api 按代号丢弃结果）。
+                self._api_generation = getattr(self, "_api_generation", 0) + 1
+                self._api_testing = False
+                self._api_status, self._api_ok, self._api_fail = (
+                    ("未检测", False, False) if self._has_ai_config() else ("未配置 API", False, False))
+            logged_in = bool(getattr(self, "_ready", False) or getattr(self, "driver", None) is not None)
+            if info.get("needs_browser_restart"):
+                message = "配置已保存并生效；切换浏览器需点击「重启浏览器」后生效"
+            elif info.get("auth_changed") and logged_in:
+                message = "配置已保存；登录地址/Token 将在下次登录或重启浏览器时生效"
+            elif busy:
+                message = "配置已保存，已立即生效（进行中的步骤完成后将按新配置执行）"
+            else:
+                message = "配置已保存并立即生效"
+        self._add_log(f"配置已热更新：{message}", "success", section="startup")
+        return {"ok": True, "message": message}
+
+    def _sync_solver_config(self, solver):
+        """登录/重启浏览器期间保存过配置时，新建的 solver 拿的可能是旧配置，这里补一次热更新。调用方持有锁。"""
+        config = getattr(self.bot, "config", None)
+        if solver is None or config is None or getattr(solver, "config", None) is config:
+            return
+        if hasattr(type(solver), "apply_config"):
+            solver.apply_config(config)
 
     def test_api(self):
         with self._lock:
@@ -148,6 +208,7 @@ class WorkbenchController(CourseCatalogMixin):
         return (time.monotonic() - started) * 1000
 
     def _probe_api(self):
+        generation = getattr(self, "_api_generation", 0)
         try:
             config = getattr(self.bot, "config", None)
             if not self._has_ai_config():
@@ -164,12 +225,15 @@ class WorkbenchController(CourseCatalogMixin):
                 except Exception as exc:  # noqa: BLE001
                     status, ok, fail = "接口连不上 · %s" % type(exc).__name__, False, True
             with self._lock:
+                if generation != getattr(self, "_api_generation", 0):
+                    return  # 检测期间改了接口配置，结果已作废
                 self._api_status, self._api_ok, self._api_fail = status, ok, fail
                 self._add_log("模型接口检测：%s" % status, "success" if ok else "warning" if fail else "info",
                               section="startup")
         finally:
             with self._lock:
-                self._api_testing = False
+                if generation == getattr(self, "_api_generation", 0):
+                    self._api_testing = False
 
     @staticmethod
     def after(ms, callback):
@@ -999,6 +1063,7 @@ class WorkbenchController(CourseCatalogMixin):
             with self._lock:
                 self.driver = driver
                 self.solver = solver
+                self._sync_solver_config(solver)
             self._add_log("课程浏览器已启动，正在连接 U校园…", section="startup")
             if not self.bot._login():
                 raise RuntimeError("登录没有完成：请查看运行日志；如遇验证码，请在课程浏览器中手动完成后重新登录。")
@@ -1052,6 +1117,7 @@ class WorkbenchController(CourseCatalogMixin):
             with self._lock:
                 self.driver = driver
                 self.solver = solver
+                self._sync_solver_config(solver)
                 self._tasks = []
                 self._selected = set()
             for task in self._tasks:

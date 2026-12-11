@@ -32,6 +32,21 @@ class TTSEngine:
         self._edge_failures = 0
         self._cache: Dict[str, Tuple[str, bytes]] = {}
 
+    def apply_config(self, engine: str = "auto", voice: str = "", proxy: str = "") -> bool:
+        """保存配置后原地热更新引擎、音色与代理；有变化时清空音频缓存和 Edge 失败计数。
+
+        返回是否发生了变化。执行器（AnswerExecutor / PublishAnswerExecutor）共享同一实例，一处更新三处生效。"""
+        new_engine = (engine or "auto").strip().lower()
+        new_voice = (voice or "").strip()
+        new_proxy = (proxy or os.environ.get("UNIPUS_TTS_PROXY", "") or "").strip()
+        if (new_engine, new_voice, new_proxy) == (self.engine, self.voice, self.proxy):
+            return False
+        self.engine, self.voice, self.proxy = new_engine, new_voice, new_proxy
+        self._cache.clear()
+        self._edge_failures = 0
+        self.last_error = ""
+        return True
+
     @property
     def enabled(self) -> bool:
         return self.engine not in ("off", "none", "disable", "disabled")
