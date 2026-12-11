@@ -100,6 +100,94 @@ class KeepInBackgroundTests(unittest.TestCase):
         driver.switch_to.new_window.assert_called_once_with('tab')
 
 
+class AllowCaptureTests(unittest.TestCase):
+    def _run(self, user32, windows, rect=ON_SCREEN, operation=None):
+        calls = []
+
+        def set_placement(hwnd, show_cmd, target):
+            calls.append(('placement', hwnd, show_cmd, target))
+            return True
+
+        def transparent(hwnd, click_through=False):
+            calls.append(('transparent', hwnd, click_through))
+            return 0x100
+
+        with patch.object(G, '_api', return_value=SimpleNamespace(user32=user32)), \
+                patch.object(G, '_browser_pid', return_value=123), \
+                patch.object(G, '_browser_windows', return_value=list(windows)), \
+                patch.object(G, '_placement',
+                             return_value=SimpleNamespace(rcNormalPosition=SimpleNamespace(
+                                 left=rect[0], top=rect[1], right=rect[2], bottom=rect[3]))), \
+                patch.object(G, '_set_placement', side_effect=set_placement), \
+                patch.object(G, '_make_transparent', side_effect=transparent), \
+                patch.object(G, '_send_to_bottom', side_effect=lambda h: calls.append(('bottom', h))), \
+                patch.object(G, '_restore_style', side_effect=lambda h, s: calls.append(('restore', h, s))), \
+                patch.object(G, '_work_area', return_value=(0, 0, 1920, 1040)), \
+                patch.object(G.time, 'sleep'):
+            with G.allow_capture(object()) as guard:
+                calls.append(('capture',))
+                if operation:
+                    operation(user32)
+        return guard, calls
+
+    def test_does_nothing_when_window_is_not_minimized(self):
+        for foreground in (1, 99):
+            user32 = FakeUser32(foreground=foreground, iconic={1: False})
+            guard, calls = self._run(user32, [1])
+            self.assertFalse(guard.active)
+            self.assertEqual(calls, [('capture',)])
+            user32.SetForegroundWindow.assert_not_called()
+
+    def test_minimized_window_is_hidden_restored_for_capture_and_reminimized(self):
+        user32 = FakeUser32(foreground=99, iconic={1: True})
+        guard, calls = self._run(user32, [1])
+        self.assertTrue(guard.active)
+        self.assertEqual(calls, [
+            ('transparent', 1, True),
+            ('placement', 1, G.SW_SHOWNOACTIVATE, ON_SCREEN),
+            ('bottom', 1),
+            ('capture',),
+            ('placement', 1, G.SW_SHOWMINNOACTIVE, ON_SCREEN),
+            ('restore', 1, 0x100),
+        ])
+        user32.SetForegroundWindow.assert_not_called()
+
+    def test_off_screen_restore_position_is_moved_on_screen(self):
+        user32 = FakeUser32(foreground=99, iconic={1: True})
+        guard, calls = self._run(user32, [1], rect=G._offscreen(ON_SCREEN))
+        restore = [c for c in calls if c[0] == 'placement' and c[2] == G.SW_SHOWNOACTIVATE][0]
+        self.assertFalse(G._is_off_screen(restore[3]))
+
+    def test_window_activated_during_capture_gives_focus_back(self):
+        user32 = FakeUser32(foreground=99, iconic={1: True})
+
+        def activate(u):
+            u.foreground = 1
+
+        guard, calls = self._run(user32, [1], operation=activate)
+        self.assertIn(('placement', 1, G.SW_MINIMIZE, ON_SCREEN), calls)
+        user32.SetForegroundWindow.assert_called_once_with(99)
+
+    def test_no_op_without_windows_api(self):
+        with patch.object(G, '_api', return_value=None), patch.object(G, '_browser_windows') as windows:
+            with G.allow_capture(object()) as guard:
+                pass
+        self.assertFalse(guard.active)
+        windows.assert_not_called()
+
+    def test_click_through_style_adds_transparent_flag(self):
+        user32 = Mock()
+        user32.GetWindowLongPtrW.return_value = 0x10
+        with patch.object(G, '_api', return_value=SimpleNamespace(user32=user32)):
+            original = G._make_transparent(5, click_through=True)
+            G._make_transparent(6)
+        self.assertEqual(original, 0x10)
+        self.assertEqual(user32.SetWindowLongPtrW.call_args_list[0].args,
+                         (5, G.GWL_EXSTYLE, 0x10 | G.WS_EX_LAYERED | G.WS_EX_TRANSPARENT))
+        self.assertEqual(user32.SetWindowLongPtrW.call_args_list[1].args,
+                         (6, G.GWL_EXSTYLE, 0x10 | G.WS_EX_LAYERED))
+
+
 class GeometryTests(unittest.TestCase):
     def test_offscreen_keeps_size(self):
         rect = G._offscreen(ON_SCREEN)

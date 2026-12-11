@@ -1,14 +1,36 @@
 """AISolver 的 MediaMixin（拆分第 4 步从 UnipusAI_Helper.AISolver 原样搬来）：音视频与截图：转写器释放、看图题截图、音频/视频预处理与检测。"""
 import time
 import base64
+import contextlib
 from typing import List, Optional, Callable
 
 from selenium.webdriver.common.by import By
 
+from unipus_helper import window_guard
 from unipus_helper.app_runtime import logger
+from unipus_helper.web_helper import is_driver_unrecoverable_error, pause_popup_watcher
 from unipus_helper.question_models import QuestionType
 from unipus_helper.page_scripts import SKIP_ASR_TITLE_KEYWORDS, find_record_buttons
 from unipus_helper.parser_strategies import AudioStrategy
+
+
+# 截图命令单次最多等这么久；正常截图 1 秒内返回，卡住时不用等满默认的 120 秒。
+SCREENSHOT_COMMAND_TIMEOUT = 30
+
+
+@contextlib.contextmanager
+def _command_timeout(driver, seconds):
+    """临时收紧 chromedriver HTTP 读超时；拿不到数值型超时（如单测里的 mock driver）时不改。"""
+    config = getattr(getattr(driver, 'command_executor', None), '_client_config', None)
+    original = getattr(config, 'timeout', None)
+    if isinstance(original, bool) or not isinstance(original, (int, float)) or original <= seconds:
+        yield
+        return
+    config.timeout = seconds
+    try:
+        yield
+    finally:
+        config.timeout = original
 
 
 class MediaMixin:
@@ -82,64 +104,86 @@ class MediaMixin:
         if not elements:
             return None
         try:
-            size = self.driver.execute_script("return [window.innerWidth, window.innerHeight];")
-            self.driver.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
-                'width': max(1400, int(size[0])), 'height': max(1200, int(size[1])),
-                'deviceScaleFactor': 1, 'mobile': False})
-            try:
-                time.sleep(0.5)
-                self.driver.execute_script("""
-                    const btn = [...document.querySelectorAll('button, span, div')].find(e => {
-                        if (e.children.length || !e.getClientRects().length) return false;
-                        const t = (e.innerText || '').trim();
-                        return /^(我知道了|知道了)$/.test(t);
-                    });
-                    if (!btn) return false;
-                    const opts = {bubbles: true, cancelable: true, view: window};
-                    ['mouseover', 'mousedown', 'mouseup', 'click'].forEach(ev =>
-                        btn.dispatchEvent(new MouseEvent(ev, opts)));
-                    return true;
-                """)
-                time.sleep(0.6)
-                rect = self.driver.execute_script("""
-                    const els = arguments[0];
-                    if (!els.length) return null;
-                    els[0].scrollIntoView({block: 'start'});
-                    const sx = window.scrollX, sy = window.scrollY;
-                    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-                    for (const el of els) {
-                        for (const target of [el, ...el.querySelectorAll('table')]) {
-                            const r = target.getBoundingClientRect();
-                            if (!r.width || !r.height) continue;
-                            left = Math.min(left, r.left + sx);
-                            top = Math.min(top, r.top + sy);
-                            right = Math.max(right, r.right + sx);
-                            bottom = Math.max(bottom, r.bottom + sy);
-                        }
+            # 浏览器最小化时不出新帧，直接截图会卡死 chromedriver；截图期间暂停弹窗监控，避免后台线程并发发命令。
+            with pause_popup_watcher(self.driver), window_guard.allow_capture(self.driver):
+                return self._capture_question_area(elements)
+        except Exception as exc:
+            if is_driver_unrecoverable_error(exc):
+                print(f"    题目截图超时/浏览器无响应，中止本次作答: {type(exc).__name__}: {str(exc)[:100]}")
+                raise
+            print(f"    题目截图失败: {str(exc)[:60]}")
+            return None
+
+    def _capture_question_area(self, elements) -> Optional[bytes]:
+        size = self.driver.execute_script("return [window.innerWidth, window.innerHeight];")
+        self.driver.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
+            'width': max(1400, int(size[0])), 'height': max(1200, int(size[1])),
+            'deviceScaleFactor': 1, 'mobile': False})
+        failed = False
+        clear_override = True
+        try:
+            time.sleep(0.5)
+            self.driver.execute_script("""
+                const btn = [...document.querySelectorAll('button, span, div')].find(e => {
+                    if (e.children.length || !e.getClientRects().length) return false;
+                    const t = (e.innerText || '').trim();
+                    return /^(我知道了|知道了)$/.test(t);
+                });
+                if (!btn) return false;
+                const opts = {bubbles: true, cancelable: true, view: window};
+                ['mouseover', 'mousedown', 'mouseup', 'click'].forEach(ev =>
+                    btn.dispatchEvent(new MouseEvent(ev, opts)));
+                return true;
+            """)
+            time.sleep(0.6)
+            rect = self.driver.execute_script("""
+                const els = arguments[0];
+                if (!els.length) return null;
+                els[0].scrollIntoView({block: 'start'});
+                const sx = window.scrollX, sy = window.scrollY;
+                let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+                for (const el of els) {
+                    for (const target of [el, ...el.querySelectorAll('table')]) {
+                        const r = target.getBoundingClientRect();
+                        if (!r.width || !r.height) continue;
+                        left = Math.min(left, r.left + sx);
+                        top = Math.min(top, r.top + sy);
+                        right = Math.max(right, r.right + sx);
+                        bottom = Math.max(bottom, r.bottom + sy);
                     }
-                    if (!isFinite(left) || !isFinite(top)) return null;
-                    return {x: Math.max(0, left), y: Math.max(0, top),
-                            w: right - left, h: Math.min(bottom - top, 6000)};
-                """, elements)
-                if not rect:
-                    return None
-                width, height = int(rect.get('w') or 0), int(rect.get('h') or 0)
-                if width < 40 or height < 20:
-                    return None
-                scale = 1.5 if width <= 900 else 1.0
+                }
+                if (!isFinite(left) || !isFinite(top)) return null;
+                return {x: Math.max(0, left), y: Math.max(0, top),
+                        w: right - left, h: Math.min(bottom - top, 6000)};
+            """, elements)
+            if not rect:
+                return None
+            width, height = int(rect.get('w') or 0), int(rect.get('h') or 0)
+            if width < 40 or height < 20:
+                return None
+            scale = 1.5 if width <= 900 else 1.0
+            with _command_timeout(self.driver, SCREENSHOT_COMMAND_TIMEOUT):
                 shot = self.driver.execute_cdp_cmd('Page.captureScreenshot', {
                     'format': 'png',
                     'captureBeyondViewport': True,
                     'clip': {'x': rect['x'], 'y': rect['y'], 'width': width,
                              'height': height, 'scale': scale},
                 })
-                return base64.b64decode(shot.get('data') or '')
-            finally:
-                self.driver.execute_cdp_cmd('Emulation.clearDeviceMetricsOverride', {})
-                time.sleep(0.3)
+            return base64.b64decode(shot.get('data') or '')
         except Exception as exc:
-            print(f"    题目截图失败: {str(exc)[:60]}")
-            return None
+            failed = True
+            # chromedriver 已卡死或断开时再发 clearDeviceMetricsOverride 只会再卡一次。
+            clear_override = not is_driver_unrecoverable_error(exc)
+            raise
+        finally:
+            if clear_override:
+                try:
+                    self.driver.execute_cdp_cmd('Emulation.clearDeviceMetricsOverride', {})
+                    time.sleep(0.3)
+                except Exception as clear_exc:
+                    if not failed and is_driver_unrecoverable_error(clear_exc):
+                        raise
+                    logger.debug(f"恢复截图视口失败: {str(clear_exc)[:120]}")
 
     def _preprocess_audio_if_needed(self, tab_name: str, l1_idx: int, l2_idx: int,
                                     skip_transcription: Optional[bool] = None,

@@ -1,9 +1,13 @@
 """页面元素选择器（Selectors）与通用 WebDriver 操作（WebDriverHelper）。"""
+import contextlib
 import random
 import time
 from typing import Any, List, Optional
 
-from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException, TimeoutException
+from selenium.common.exceptions import (
+    InvalidSessionIdException, NoSuchElementException, NoSuchWindowException,
+    StaleElementReferenceException, TimeoutException,
+)
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -11,6 +15,47 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from unipus_helper.app_runtime import logger
+
+_FATAL_DRIVER_TOKENS = (
+    'invalid session id', 'disconnected', 'not connected to devtools', 'chrome not reachable',
+    'unable to connect', 'connection refused', 'session deleted',
+    'no such window', 'target window already closed', 'web view not found',
+)
+
+
+def is_driver_timeout_error(exc: BaseException) -> bool:
+    """浏览器命令超时：chromedriver 卡住（ReadTimeoutError）或渲染进程无响应。"""
+    msg = str(exc).lower()
+    if isinstance(exc, TimeoutException):
+        return 'receiving message from renderer' in msg or 'script timeout' in msg
+    return type(exc).__name__ in ('ReadTimeoutError', 'TimeoutError') or 'read timed out' in msg
+
+
+def is_fatal_driver_error(exc: BaseException) -> bool:
+    """浏览器会话或窗口已不可用，继续发命令没有意义。"""
+    if isinstance(exc, (InvalidSessionIdException, NoSuchWindowException,
+                        ConnectionRefusedError, ConnectionResetError)):
+        return True
+    msg = str(exc).lower()
+    return any(token in msg for token in _FATAL_DRIVER_TOKENS)
+
+
+def is_driver_unrecoverable_error(exc: BaseException) -> bool:
+    """超时或断连：这类异常不能吞掉重试，要立刻上抛给任务流程熔断。"""
+    return is_driver_timeout_error(exc) or is_fatal_driver_error(exc)
+
+
+def raise_if_unrecoverable(exc: BaseException) -> None:
+    if is_driver_unrecoverable_error(exc):
+        raise exc
+
+
+def pause_popup_watcher(driver):
+    """截图等关键 CDP 操作期间暂停弹窗监控，避免后台线程并发访问同一个 driver；没有监控时什么都不做。"""
+    watcher = getattr(driver, '_unipus_popup_watcher', None)
+    if getattr(watcher, 'IS_UNIPUS_POPUP_WATCHER', False) is True:
+        return watcher.paused()
+    return contextlib.nullcontext()
 
 
 class Selectors:
@@ -99,14 +144,15 @@ class WebDriverHelper:
                 "arguments[0].scrollIntoView({block: 'center', inline: 'nearest', behavior: 'auto'});",
                 element,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
 
     @staticmethod
     def _is_element_focused(driver, element) -> bool:
         try:
             return bool(driver.execute_script("return document.activeElement === arguments[0];", element))
-        except Exception:
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
             return False
 
     @staticmethod
@@ -118,11 +164,12 @@ class WebDriverHelper:
                 return True
             try:
                 element.click()
-            except Exception:
+            except Exception as exc:
+                raise_if_unrecoverable(exc)
                 try:
                     ActionChains(driver).move_to_element(element).click().perform()
-                except Exception:
-                    pass
+                except Exception as action_exc:
+                    raise_if_unrecoverable(action_exc)
             if WebDriverHelper._is_element_focused(driver, element):
                 return True
             try:
@@ -131,8 +178,8 @@ class WebDriverHelper:
                     "catch (e) { arguments[0].focus(); }",
                     element,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                raise_if_unrecoverable(exc)
             if WebDriverHelper._is_element_focused(driver, element):
                 return True
             time.sleep(0.1)
@@ -174,25 +221,26 @@ class WebDriverHelper:
     def clear_input_verified(driver, element) -> bool:
         try:
             element.clear()
-        except Exception:
-            pass
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
         try:
             current = element.get_attribute('value') or ''
-        except Exception:
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
             current = ''
         if current:
             try:
                 element.send_keys(Keys.CONTROL, 'a')
                 element.send_keys(Keys.BACKSPACE)
                 current = element.get_attribute('value') or ''
-            except Exception:
-                pass
+            except Exception as exc:
+                raise_if_unrecoverable(exc)
         if current:
             try:
                 WebDriverHelper.set_value_via_js(driver, element, '', dispatch_blur=False)
                 current = element.get_attribute('value') or ''
-            except Exception:
-                pass
+            except Exception as exc:
+                raise_if_unrecoverable(exc)
         return not current
 
     @staticmethod
@@ -240,7 +288,8 @@ class WebDriverHelper:
 
                 try:
                     element.click()
-                except:
+                except Exception as click_exc:
+                    raise_if_unrecoverable(click_exc)
                     driver.execute_script("arguments[0].click();", element)
                 return True
 
@@ -249,6 +298,7 @@ class WebDriverHelper:
                     time.sleep(1)
                     continue
             except Exception as e:
+                raise_if_unrecoverable(e)
                 if i < retries - 1:
                     time.sleep(0.5)
                     continue

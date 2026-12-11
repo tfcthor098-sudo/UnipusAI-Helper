@@ -17,9 +17,10 @@
 
 ## 当前项目状态快照
 
-- **最后更新**：2026-12-10
+- **最后更新**：2026-12-11
 - **当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**：
+  - （本次提交）：最小化浏览器下题目截图不再卡死 chromedriver（`window_guard.allow_capture`）；截图超时不再二次阻塞，直接上抛给熔断；填答辅助函数不再吞掉超时/断连；`PopupWatcher` 截图期间暂停，超时退避，连续超时自动停止且不再刷诊断报告（见 [2026-12-11_minimized-screenshot-timeout-fix.md](2026-12-11_minimized-screenshot-timeout-fix.md)）
   - `b858d36`：拆分第 4/4 步（系列收尾）：`AISolver` 按职责拆成本体 + 9 个 mixin，移到 `unipus_helper/solver/`；主模块 5666 → 281 行（见 [2026-12-10_07_split-04-aisolver-mixins.md](2026-12-10_07_split-04-aisolver-mixins.md)）
   - `b83008f`：拆分第 3/4 步 3C：内容处理器、`AnswerPrefetch`、页面等待/提交辅助函数移到 `unipus_helper/`（见 [2026-12-10_06_split-03-answer-executor-and-handlers.md](2026-12-10_06_split-03-answer-executor-and-handlers.md)）
   - `dec23e9`：拆分第 3/4 步 3B：`PublishPlayer`/iframe 深度状态/`PublishFrameContext`/`PublishTaskScope`、`PublishQuestionParser`、`PublishAnswerExecutor` 移到 `unipus_helper/publish/`（同上）
@@ -36,9 +37,10 @@
   - `4f853ca`：答题时课程浏览器不再弹到前台抢占桌面（`unipus_helper/window_guard.py`）
   - `cb14055`：账号管理与「我的作业」，修复旧版页面重做入口识别
   - `efbbffa`：低分重做入口、手动重新查分、SSO 自动重登与单元测试提交改进
-- **当前未提交改动**：无。上一步为拆分第 4 步（纯搬家）：`AISolver` 拆成 `unipus_helper/solver/` 下的本体 `solver.py` 和 9 个 mixin（`task_flow`、`page_flow`、`reading_context`、`answer_api_mixin`、`publish_flow`、`publish_quiz`、`sso_recovery`、`media`、`submit_wait`），方法逐字搬运，只有 `_ensure_active_window` 加了一行延迟导入 `UCampusBot`。测试改了 37 处 patch target（改到调用方所在的 mixin 模块）。483 项单测通过（与基线一致），源码直跑冒烟通过，已重打 exe 并通过 `--smoke-test`；待真实账号实测。方案文件 `docs/plans/2026-12-10_02_dropdown-and-text-extract-fix.md` 由用户提供，未纳入提交。
+- **当前未提交改动**：无。上一步修复最小化浏览器截图卡死与超时静默挂起：新增 `window_guard.allow_capture`、`web_helper.is_driver_*_error` / `raise_if_unrecoverable` / `pause_popup_watcher`，改了 `solver/media.py`（拆出 `_capture_question_area`、截图命令超时临时收紧到 30s）、`solver/reading_context.py`、`answer_executor.py`、`ucampus_bot.PopupWatcher`。509 项单测通过（新增 26 项），真机最小化 Chrome 探针验证截图 0.3s 内返回且不抢焦点；已重打 exe 并通过 `--smoke-test`；待真实账号实测。方案文件 `docs/plans/2026-12-10_02_*.md`、`docs/plans/2026-12-11_*.md` 由用户提供，未纳入提交。
 - **拆分 `UnipusAI_Helper.py`：已全部完成**（第 1 步 `f0f7168`、第 2 步 `5ee92fe` + `520787b`、第 3 步 `6334091` + `dec23e9` + `b83008f`、第 4 步 `b858d36`）。主模块现在只剩转发导入、`UCampusBot.app_globals = globals()` 和 `start_application`。
 - **先看哪个文件**：任务流程（批量处理、选任务、读分、重做、当前页作答、Publish 题组与测验、SSO 恢复、音视频、提交等待）看 `unipus_helper/solver/`，方法在哪个 mixin 见 `docs/CODEBASE_GUIDE.md` 的「AISolver 方法分布」；题目解析看 `question_parser.py`/`parser_strategies.py`/`publish/parser.py`；填答看 `answer_executor.py`/`publish/executor.py`；登录与浏览器看 `ucampus_bot.py`；界面与调度看 `workbench_controller.py`、`qml/`。
+- **浏览器命令超时/断连**：判定统一用 `unipus_helper/web_helper.py` 的 `is_driver_timeout_error` / `is_fatal_driver_error` / `is_driver_unrecoverable_error`；辅助函数里的宽泛 `except` 遇到这类异常要 `raise_if_unrecoverable(exc)` 上抛，交给 `process_selected_tabs` 熔断，不能吞掉重试。任何截图（CDP `Page.captureScreenshot`、`element.screenshot_as_png`）都要包在 `pause_popup_watcher(driver)` + `window_guard.allow_capture(driver)` 里，否则浏览器最小化时会卡死 chromedriver。
 - **调试开关**：`DEBUG_MODE` 由 `Config.from_json` 写在 `unipus_helper/app_runtime.py`，代码里一律读 `app_runtime.DEBUG_MODE`；`from ... import DEBUG_MODE` 只是快照。
 - **`AISolver` 名字注入**：mixin 方法体里写死的 `AISolver.xxx`（测试会传 `MagicMock(spec=AISolver)` 作 `self`，不能改成 `type(self).xxx`）按模块全局名查找。`solver/{task_flow,page_flow,publish_flow,publish_quiz,sso_recovery}.py` 和 `publish/frame.py`、`publish/executor.py`、`page_waits.py` 的模块级 `AISolver`（占位 `None`）由 `solver/solver.py` 末尾统一赋值；`UCampusBot.solver_cls` 在 `ucampus_bot.py` 里直接 import；`UCampusBot.app_globals = globals()` 仍由主模块设置。子模块不得 `import UnipusAI_Helper`。测试里替换名字类的 patch 要打到调用方所在的 mixin 模块。
 - **工作区既有未跟踪文件（用户本地调试/启动文件，严禁误删或提交）**：
@@ -56,6 +58,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-11 | [2026-12-11_minimized-screenshot-timeout-fix.md](2026-12-11_minimized-screenshot-timeout-fix.md) | 最小化浏览器下 CDP 题目截图卡死 chromedriver：`allow_capture` 截图时静默还原（透明、鼠标穿透、置底、不激活）；截图超时不再发 `clearDeviceMetricsOverride`，直接上抛熔断；`WebDriverHelper`/`AnswerExecutor` 不再吞超时/断连；`PopupWatcher` 截图时暂停、超时退避、连续超时停止，不再刷诊断报告 | `unipus_helper/{window_guard,web_helper,answer_executor,ucampus_bot}.py`, `unipus_helper/solver/{media,reading_context,solver}.py`, `tests/test_window_guard.py`, `tests/test_screenshot_and_timeout.py` | 509 项单测通过、真机最小化 Chrome 探针通过、已重打 exe；已提交推送；待真实账号实测 |
 | 2026-12-10 | [2026-12-10_07_split-04-aisolver-mixins.md](2026-12-10_07_split-04-aisolver-mixins.md) | 拆分第 4/4 步（纯搬家，系列收尾）：`AISolver` 拆成本体 + 9 个 mixin（`unipus_helper/solver/`）；方法体里的 `AISolver.xxx` 保持不变，占位改由 `solver.py` 赋值；`UCampusBot` 直接 import `AISolver`；37 处 patch 改 target；重写 CODEBASE_GUIDE 模块地图 | `UnipusAI_Helper.py`, `unipus_helper/solver/*.py`, `unipus_helper/ucampus_bot.py`, `unipus_helper/{page_waits,publish/frame,publish/executor}.py`, `tests/test_{publish_quiz,publish_transcript_fill,redo_controls,rescore,sso_relogin,task_safety}.py`, `docs/CODEBASE_GUIDE.md` | 483 项单测通过、源码冒烟通过、已重打 exe，已提交 `b858d36`；待真实账号实测 |
 | 2026-12-10 | [2026-12-10_06_split-03-answer-executor-and-handlers.md](2026-12-10_06_split-03-answer-executor-and-handlers.md) | 拆分第 3/4 步（纯搬家，3A/3B/3C 三次提交）：`AnswerExecutor`、Publish 播放器/解析器/答题器（`publish/` 子包，iframe 深度状态只在 `frame.py`）、内容处理器、`AnswerPrefetch`、页面等待与提交辅助函数移出；新增 3 个 `AISolver` 注入点；9 处 patch 改 target；留给第 4 步的 patch 清单 | `UnipusAI_Helper.py`, `unipus_helper/{answer_executor,content_handlers,answer_prefetch,page_waits}.py`, `unipus_helper/publish/{frame,parser,executor}.py`, `tests/test_task_safety.py`, `tests/test_dropdown_select.py`, `docs/CODEBASE_GUIDE.md` | 483 项单测通过、源码冒烟通过、已重打 exe，已提交 `6334091` + `dec23e9` + `b83008f`；待真实账号实测 |
 | 2026-12-10 | [2026-12-10_05_split-02-parsing-prompt-ai.md](2026-12-10_05_split-02-parsing-prompt-ai.md) | 拆分第 2/4 步（纯搬家，2A/2B 两次提交）：题目模型、文本规则、页面 JS 与下拉辅助、词汇、`OpenAICompatibleClient`、`TTSEngine`、`QuestionParser`、全部 `*Strategy`、`PromptBuilder` 移到 `unipus_helper/`；`link_label` 提到 `text_rules`；留给第 3/4 步的 patch 清单 | `UnipusAI_Helper.py`, `unipus_helper/{question_models,text_rules,page_scripts,vocabulary,ai_client,tts,parser_base,question_parser,parser_strategies,prompt_builder}.py`, `tests/test_task_safety.py`, `docs/CODEBASE_GUIDE.md` | 483 项单测通过、源码冒烟通过、已重打 exe，已提交 `5ee92fe` + `520787b`；待真实账号实测 |

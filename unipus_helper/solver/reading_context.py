@@ -12,7 +12,7 @@ from unipus_helper.app_runtime import logger
 from unipus_helper.question_models import QuestionType, Question
 from unipus_helper.text_rules import blank_cjk_hints
 from unipus_helper.vocabulary import VocabularyStore
-from unipus_helper.web_helper import WebDriverHelper
+from unipus_helper.web_helper import WebDriverHelper, is_driver_unrecoverable_error, pause_popup_watcher
 from unipus_helper.page_scripts import VOCAB_PAIRS_JS
 from unipus_helper.tts import TTSEngine
 from unipus_helper.page_waits import _wait_for_unit_container
@@ -528,8 +528,12 @@ class ReadingContextMixin:
                 print("    口语题需要识别图片，请在配置中启用截图并使用支持图片的模型")
                 return ""
             try:
-                screenshot = images[0].screenshot_as_png
-            except Exception:
+                with pause_popup_watcher(self.driver), window_guard.allow_capture(self.driver):
+                    screenshot = images[0].screenshot_as_png
+            except Exception as exc:
+                if is_driver_unrecoverable_error(exc):
+                    print(f"    口语题图片截图超时/浏览器无响应，中止本次作答: {type(exc).__name__}: {str(exc)[:100]}")
+                    raise
                 print("    口语题图片截图失败，停止作答")
                 return ""
             if not screenshot:

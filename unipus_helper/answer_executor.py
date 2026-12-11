@@ -26,7 +26,7 @@ from unipus_helper.page_scripts import (
     _dropdown_option_label, VOCAB_CARD_JS, VOCAB_NEXT_JS, record_button_selectors, find_record_buttons,
     RECORD_MIC_JS, RECORD_ROW_STATE_JS, ORAL_ALOUD_STATE_JS,
 )
-from unipus_helper.web_helper import Selectors, WebDriverHelper
+from unipus_helper.web_helper import Selectors, WebDriverHelper, raise_if_unrecoverable
 from unipus_helper.tts import TTSEngine
 
 
@@ -372,6 +372,7 @@ class AnswerExecutor:
                     success_count += 1
 
                 except Exception as e:
+                    raise_if_unrecoverable(e)
                     error_msg = str(e)
                     print(f"      填空 {i + 1} 失败:{error_msg[:50]} ")
                     logger.error(f"详细错误: {error_msg}", exc_info=True)
@@ -1340,16 +1341,16 @@ class AnswerExecutor:
                 time.sleep(0.2)
                 if self._input_value_matches(inp, ans):
                     return True
-            except Exception:
-                pass
+            except Exception as exc:
+                raise_if_unrecoverable(exc)
             print("\t长文本输入未匹配，重试 JS 同步值")
             try:
                 WebDriverHelper.set_value_via_js(self.driver, inp, ans, dispatch_blur=True)
                 time.sleep(0.25)
                 if self._input_value_matches(inp, ans):
                     return True
-            except Exception:
-                pass
+            except Exception as exc:
+                raise_if_unrecoverable(exc)
         else:
             print("\t输入框为受控组件，使用 JS 同步值")
             try:
@@ -1357,16 +1358,18 @@ class AnswerExecutor:
                 time.sleep(0.25)
                 if self._input_value_matches(inp, ans):
                     return True
-            except Exception:
-                pass
+            except Exception as exc:
+                raise_if_unrecoverable(exc)
 
         try:
             current = inp.get_attribute('value') or ''
-        except Exception:
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
             current = ''
         try:
             maxlength = inp.get_attribute('maxlength')
-        except Exception:
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
             maxlength = None
         focused = WebDriverHelper._is_element_focused(self.driver, inp)
         print(
@@ -1381,9 +1384,10 @@ class AnswerExecutor:
             current = (inp.get_attribute('value') or '').replace('\r\n', '\n')
             expected = (ans or '').replace('\r\n', '\n')
             return current.strip() == expected.strip()
-        except Exception:
+        except Exception as exc:
             if raise_on_read_error:
                 raise
+            raise_if_unrecoverable(exc)
             return False
 
     def _upload_my_voice_answer_file(self, q: Question, answer: str) -> bool:

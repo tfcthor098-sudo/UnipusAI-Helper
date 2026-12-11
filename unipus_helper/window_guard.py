@@ -7,6 +7,9 @@ Chrome 随之把最小化的窗口还原并抢到最前面，挡住用户正在�
 只在用户没有正在使用浏览器时，把这类会激活窗口的操作包起来——
 先把窗口的「还原位置」挪到屏幕外再执行，操作后立刻按原位置重新最小化，用户看不到窗口弹出，焦点也还给原来的程序。
 用户正在看浏览器（它是前台窗口）时什么都不做。只在 Windows 上生效，其他系统直接执行原操作。
+
+截图是反过来的情况：最小化窗口不出新帧，CDP Page.captureScreenshot 会一直等下去并卡死 chromedriver。
+allow_capture 在截图期间把最小化窗口全透明、鼠标穿透、压到最底层后静默还原，截完再最小化回去。
 """
 from __future__ import annotations
 
@@ -24,9 +27,15 @@ LAUNCH_POSITION_ARG = f'--window-position={OFFSCREEN},{OFFSCREEN}'
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
 LWA_ALPHA = 0x00000002
+SW_SHOWNOACTIVATE = 4
 SW_MINIMIZE = 6
 SW_SHOWMINNOACTIVE = 7
+HWND_BOTTOM = 1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
 SPI_GETWORKAREA = 0x0030
 TH32CS_SNAPPROCESS = 0x00000002
 
@@ -76,6 +85,9 @@ def _api():
     user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
     user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
     user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.SetWindowPos.restype = wintypes.BOOL
     kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
@@ -173,11 +185,15 @@ def _set_placement(hwnd, show_cmd, rect):
     return bool(api.user32.SetWindowPlacement(hwnd, api.ctypes.byref(placement)))
 
 
-def _make_transparent(hwnd):
-    """窗口完全透明，返回原扩展样式；Chrome 还原窗口时会把屏幕外的窗口拉回屏幕内，只挪位置会闪一下。"""
+def _make_transparent(hwnd, click_through=False):
+    """窗口完全透明，返回原扩展样式；Chrome 还原窗口时会把屏幕外的窗口拉回屏幕内，只挪位置会闪一下。
+
+    click_through=True 时再加 WS_EX_TRANSPARENT，透明窗口不拦截鼠标点击。
+    """
     user32 = _api().user32
     original = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-    user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, original | WS_EX_LAYERED)
+    extra = WS_EX_LAYERED | (WS_EX_TRANSPARENT if click_through else 0)
+    user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, original | extra)
     user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
     return original
 
@@ -187,6 +203,11 @@ def _restore_style(hwnd, original):
     if original & WS_EX_LAYERED:
         user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
     user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, original)
+
+
+def _send_to_bottom(hwnd):
+    user32 = _api().user32
+    return bool(user32.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
 
 
 def _work_area():
@@ -308,6 +329,81 @@ class keep_in_background:
                 api.user32.SetForegroundWindow(self.foreground)
         except Exception as exc:
             logger.debug(f"浏览器窗口后台保护恢复失败: {str(exc)[:120]}")
+        return False
+
+
+class allow_capture:
+    """包住截图操作：浏览器最小化时，截图期间让窗口脱离最小化（用户看不见、点不到、不抢焦点），结束后再最小化。
+
+    窗口没有最小化（用户正在看，或本来就在后台显示）时什么都不做。
+    """
+
+    SETTLE_WAIT = 0.1
+
+    def __init__(self, driver):
+        self.driver = driver
+        self.active = False
+        self.saved = {}
+        self.styles = {}
+        self.foreground = 0
+
+    def __enter__(self):
+        if _api() is None:
+            return self
+        try:
+            windows = _browser_windows(_browser_pid(self.driver))
+            if not windows:
+                return self
+            user32 = _api().user32
+            iconic = [hwnd for hwnd in windows if user32.IsIconic(hwnd)]
+            if not iconic:
+                return self
+            foreground = int(user32.GetForegroundWindow() or 0)
+            self.foreground = 0 if foreground in windows else foreground
+            for hwnd in iconic:
+                placement = _placement(hwnd)
+                if placement is None:
+                    continue
+                rect = _rect_tuple(placement.rcNormalPosition)
+                if _is_off_screen(rect):
+                    rect = _on_screen_rect((rect[2] - rect[0], rect[3] - rect[1]))
+                self.saved[hwnd] = rect
+                # 先全透明 + 鼠标穿透，再不激活地还原并压到最底层，桌面上看不到任何变化。
+                self.styles[hwnd] = _make_transparent(hwnd, click_through=True)
+                _set_placement(hwnd, SW_SHOWNOACTIVATE, rect)
+                _send_to_bottom(hwnd)
+            self.active = bool(self.saved)
+            if self.active:
+                time.sleep(self.SETTLE_WAIT)
+        except Exception as exc:
+            logger.debug(f"截图前还原最小化浏览器失败: {str(exc)[:120]}")
+            self.active = bool(self.saved)
+        return self
+
+    def __exit__(self, *exc_info):
+        if not self.active:
+            return False
+        try:
+            user32 = _api().user32
+            current = int(user32.GetForegroundWindow() or 0)
+            stolen = False
+            for hwnd, rect in self.saved.items():
+                if not user32.IsWindow(hwnd):
+                    continue
+                if hwnd == current:
+                    # SW_MINIMIZE 会把焦点交还给 Z 序里的下一个窗口。
+                    _set_placement(hwnd, SW_MINIMIZE, rect)
+                    stolen = True
+                else:
+                    _set_placement(hwnd, SW_SHOWMINNOACTIVE, rect)
+            for hwnd, style in self.styles.items():
+                if user32.IsWindow(hwnd):
+                    _restore_style(hwnd, style)
+            if stolen and self.foreground and user32.IsWindow(self.foreground) \
+                    and int(user32.GetForegroundWindow() or 0) != self.foreground:
+                user32.SetForegroundWindow(self.foreground)
+        except Exception as exc:
+            logger.debug(f"截图后重新最小化浏览器失败: {str(exc)[:120]}")
         return False
 
 

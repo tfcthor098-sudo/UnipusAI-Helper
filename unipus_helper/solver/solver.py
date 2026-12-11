@@ -14,6 +14,7 @@ from selenium.common.exceptions import (
 
 from unipus_helper.question_progress import QuestionProgress
 from unipus_helper import window_guard
+from unipus_helper.web_helper import is_driver_timeout_error
 from unipus_helper.answer_api import OfficialAnswerProvider
 from unipus_helper.record_skip import normalize_skip_record_mode
 from unipus_helper.study_pacing import estimate_reading_seconds
@@ -171,10 +172,7 @@ class AISolver(TaskFlowMixin, PageFlowMixin, ReadingContextMixin, AnswerApiMixin
 
     @staticmethod
     def _is_driver_timeout_error(exc: Exception) -> bool:
-        msg = str(exc).lower()
-        if isinstance(exc, TimeoutException):
-            return 'receiving message from renderer' in msg or 'script timeout' in msg
-        return type(exc).__name__ in ('ReadTimeoutError', 'TimeoutError') or 'read timed out' in msg
+        return is_driver_timeout_error(exc)
 
     def _ensure_active_window(self) -> bool:
         try:

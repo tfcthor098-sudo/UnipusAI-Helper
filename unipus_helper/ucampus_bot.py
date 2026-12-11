@@ -1,5 +1,6 @@
 """登录与课程浏览器：UCampusBot（启动、登录、会话保存与恢复、浏览器管理）和 PopupWatcher。"""
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -32,6 +33,7 @@ from unipus_helper.browser import driver_api, get_spec, quit_driver
 from unipus_helper.environment_checker import EnvironmentChecker
 from unipus_helper.page_scripts import BACKGROUND_GUARD_JS, RECORD_MIC_BOOTSTRAP_JS
 from unipus_helper.paths import app_data_dir
+from unipus_helper.web_helper import is_driver_timeout_error
 from unipus_helper.solver import AISolver
 
 
@@ -498,6 +500,11 @@ class UCampusBot:
                         pass
         self.driver = self._create_driver()
         self.popup_watcher = PopupWatcher(self.driver)
+        try:
+            # 截图等关键操作通过 web_helper.pause_popup_watcher(driver) 找到它并暂停轮询。
+            self.driver._unipus_popup_watcher = self.popup_watcher
+        except Exception:
+            pass
         threading.Thread(target=self.popup_watcher.run, daemon=True, name="popup-watcher").start()
         return self.driver
 
@@ -1296,13 +1303,35 @@ class UCampusBot:
 
 
 class PopupWatcher:
+    IS_UNIPUS_POPUP_WATCHER = True
+    POLL_INTERVAL = 1.5
+    PAUSE_POLL_INTERVAL = 0.3
+    TIMEOUT_BACKOFF = 15.0
+    MAX_CONSECUTIVE_TIMEOUTS = 2
 
     def __init__(self, driver):
         self.driver = driver
         self._stop_event = threading.Event()
+        self._pause_lock = threading.Lock()
+        self._pause_depth = 0
+        self.consecutive_timeouts = 0
 
     def stop(self):
         self._stop_event.set()
+
+    @contextlib.contextmanager
+    def paused(self):
+        """暂停轮询（可嵌套）；只是不再发起新的检查，不会等待正在进行的那一次。"""
+        with self._pause_lock:
+            self._pause_depth += 1
+        try:
+            yield self
+        finally:
+            with self._pause_lock:
+                self._pause_depth = max(0, self._pause_depth - 1)
+
+    def is_paused(self) -> bool:
+        return self._pause_depth > 0
 
     def _is_session_dead(self, exc: Exception) -> bool:
         if isinstance(exc, (InvalidSessionIdException, ConnectionRefusedError)):
@@ -1325,32 +1354,46 @@ class PopupWatcher:
                 return True
         return False
 
+    def _handle_timeout(self, exc: Exception) -> bool:
+        """浏览器命令超时：主线程会负责熔断和报错，这里只退避；连续超时就停止，返回 False 表示退出循环。"""
+        self.consecutive_timeouts += 1
+        detail = f"{type(exc).__name__}: {str(exc)[:120]}"
+        if self.consecutive_timeouts >= self.MAX_CONSECUTIVE_TIMEOUTS:
+            logger.warning(f"弹窗监控连续响应超时，已自动停止，请重启浏览器: {detail}")
+            return False
+        logger.warning(f"弹窗监控响应超时，暂停轮询等待浏览器恢复: {detail}")
+        self._stop_event.wait(self.TIMEOUT_BACKOFF)
+        return True
+
     def run(self):
         while not self._stop_event.is_set():
+            if self.is_paused():
+                self._stop_event.wait(self.PAUSE_POLL_INTERVAL)
+                continue
             try:
                 self._click_known_buttons()
-            except WebDriverException as e:
-                if self._is_session_dead(e):
-                    if not self._stop_event.is_set():
-                        logger.warning(f"弹窗监控已停止，浏览器会话不可用: {str(e)[:120]}")
-                    break
-                if self._stop_event.is_set():
-                    break
-                logger.warning(f"弹窗监控瞬态异常，稍后重试: {str(e)[:120]}")
-                self._stop_event.wait(3.0)
-                continue
+                self.consecutive_timeouts = 0
             except Exception as e:
                 if self._stop_event.is_set():
                     break
+                if is_driver_timeout_error(e):
+                    if not self._handle_timeout(e):
+                        break
+                    continue
+                self.consecutive_timeouts = 0
                 if self._is_session_dead(e):
                     logger.warning(f"弹窗监控已停止，浏览器会话不可用: {str(e)[:120]}")
                     break
-                error_msg = str(e)
-                print(f"操作失败: {error_msg[:50]}")
-                logger.warning(f"弹窗监控操作失败: {error_msg[:120]}")
+                if isinstance(e, WebDriverException):
+                    logger.warning(f"弹窗监控瞬态异常，稍后重试: {str(e)[:120]}")
+                    self._stop_event.wait(3.0)
+                    continue
+                error_msg = f"{type(e).__name__}: {str(e)}"
+                print(f"操作失败: {error_msg[:120]}")
+                logger.warning(f"弹窗监控操作失败: {error_msg[:200]}")
                 self._stop_event.wait(5.0)
                 continue
-            self._stop_event.wait(1.5)
+            self._stop_event.wait(self.POLL_INTERVAL)
 
     def _click_known_buttons(self):
         js = r"""
