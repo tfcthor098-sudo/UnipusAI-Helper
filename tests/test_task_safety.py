@@ -31,6 +31,18 @@ REAL_METHODS = (
     '_tab_failure_status',
     '_wait_completed_task_redo_entry',
     '_ensure_writing_length',
+    # _process_current_tab_content 拆出的阶段方法（整理方案 01），拆分前它们是内联代码，本来就执行真实逻辑。
+    '_enter_tab_content',
+    '_process_tab_page',
+    '_prepare_tab_page',
+    '_parse_tab_page',
+    '_run_special_handlers',
+    '_split_page_questions',
+    '_answer_record_questions',
+    '_answer_normal_questions',
+    '_submit_self_check_page',
+    '_go_to_next_page',
+    '_submit_or_finish_tab',
 )
 
 
