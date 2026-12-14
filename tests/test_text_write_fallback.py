@@ -41,7 +41,7 @@ class TypingModeFallbackTests(unittest.TestCase):
         capture.__enter__()
         self.addCleanup(capture.__exit__, None, None, None)
         for target in (
-            patch('unipus_helper.answer_executor.time.sleep'),
+            patch('unipus_helper.executor.text.time.sleep'),
             patch.object(WebDriverHelper, 'ensure_focused', return_value=True),
             patch.object(WebDriverHelper, 'clear_input_verified', return_value=True),
             patch.object(WebDriverHelper, '_is_element_focused', return_value=True),

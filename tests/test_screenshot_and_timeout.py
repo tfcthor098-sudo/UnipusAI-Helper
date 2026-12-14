@@ -194,7 +194,7 @@ class DriverHelperTimeoutTests(unittest.TestCase):
         inp = MagicMock()
         inp.get_attribute.side_effect = read_timeout()
         with patch.object(WebDriverHelper, 'simulate_typing'), \
-                patch('unipus_helper.answer_executor.time.sleep'):
+                patch('unipus_helper.executor.text.time.sleep'):
             with self.assertRaises(ReadTimeoutError):
                 executor._fill_text_input_verified(inp, "Kazakh, Russian")
         self.assertEqual(inp.get_attribute.call_count, 1)
