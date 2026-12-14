@@ -1,10 +1,13 @@
 """传统课程（一般播放器）答题执行器 AnswerExecutor，以及整段写入标记 mark_whole_text_answer。
 
-拆分第 3 步（3A）从 UnipusAI_Helper.py 原样搬入；类未拆分，以免改变方法解析顺序。
+拆分第 3 步（3A）从 UnipusAI_Helper.py 原样搬入。整理方案 01 的 4.3 把各题型的作答方法原样搬到
+unipus_helper/executor/ 的 mixin：choice（选择、排序、各类填空）、record（录音、朗读、角色扮演）、
+text（文本与 My voice）、matching（匹配）、dropdown（下拉选择填空）。本体留下 execute 分派、
+按题号截取答案与答案文本清理（其他模块按类名调用）、提交按钮判断与 submit、通用答案解析。
+测试要替换某个方法用到的全局名时，patch 要打在该方法所在的 mixin 模块上。
 """
 import re
 import threading
-import time
 from typing import List, Optional
 
 from selenium.webdriver.common.by import By
@@ -12,10 +15,12 @@ from selenium.webdriver.common.by import By
 from unipus_helper.question_models import QuestionType, Question
 from unipus_helper.text_rules import _is_redo_label
 from unipus_helper.web_helper import Selectors, WebDriverHelper
-from unipus_helper.executor.record import RecordMixin
-from unipus_helper.executor.dropdown import DropdownMixin
-from unipus_helper.executor.text import TextMixin
+from unipus_helper.tts import TTSEngine  # noqa: F401  只用于 __init__ 的类型注解
 from unipus_helper.executor.choice import ChoiceFillMixin
+from unipus_helper.executor.record import RecordMixin
+from unipus_helper.executor.text import TextMixin
+from unipus_helper.executor.matching import MatchingMixin
+from unipus_helper.executor.dropdown import DropdownMixin
 
 
 def mark_whole_text_answer(questions: List[Question]) -> bool:
@@ -31,7 +36,7 @@ def mark_whole_text_answer(questions: List[Question]) -> bool:
     return single
 
 
-class AnswerExecutor(RecordMixin, DropdownMixin, TextMixin, ChoiceFillMixin):
+class AnswerExecutor(ChoiceFillMixin, RecordMixin, TextMixin, MatchingMixin, DropdownMixin):
 
     ANSWER_LABEL_PATTERN = r'(?:My voice文字作答|写作题|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)'
     # 题号后的分隔符：点号后不能紧跟数字（排除 3.5），冒号后不能紧跟数字（排除 10:00、2:1）；
@@ -191,123 +196,6 @@ class AnswerExecutor(RecordMixin, DropdownMixin, TextMixin, ChoiceFillMixin):
         answer = re.sub(rf'^\d{{1,3}}(?!\d)\s*{AnswerExecutor.NUMBER_SEPARATOR_PATTERN}\s*', '',
                         answer).strip()
         return answer
-
-    def _fill_matching(self, q: Question, answer: str) -> bool:
-        total = len(q.inputs) or len(q.banked_blanks)
-        letters_pool = [opt.letter.upper() for opt in q.options] or list("ABCDEF")
-        letters = self._parse_matching_letters(answer, total, letters_pool)
-        if not letters:
-            print(f"\t匹配题没有解析出字母: {answer[:80]}")
-            return False
-
-        print(f"\t匹配答案: {letters}")
-        success = 0
-        for idx, inp in enumerate(q.inputs):
-            letter = letters[idx] if idx < len(letters) else ""
-            if not letter:
-                continue
-            try:
-                self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", inp)
-                time.sleep(0.1)
-            except Exception:
-                pass
-            if self._fill_text_input_verified(inp, letter):
-                success += 1
-            else:
-                print(f"\t空{idx + 1}: 写入 {letter} 失败")
-        return success == total or (success > 0 and success == len(q.inputs))
-
-    def _fill_paragraph_match(self, q: Question, answer: str) -> bool:
-        total = len(q.inputs) or len(q.banked_blanks)
-        pool = [str(x).upper() for x in (q.banked_options or [])] or list("ABCDEFGHIJKLMNO")
-        letters = self._parse_paragraph_letters(answer, total, pool)
-        if not any(letters):
-            print(f"\t段落匹配没有解析出字母: {answer[:80]}")
-            return False
-        print(f"\t段落匹配答案: {letters}")
-        success = 0
-        for idx, inp in enumerate(q.inputs):
-            letter = letters[idx] if idx < len(letters) else ""
-            if not letter:
-                continue
-            try:
-                self.driver.execute_script(
-                    "arguments[0].scrollIntoView({block: 'center'});", inp)
-                time.sleep(0.1)
-            except Exception:
-                pass
-            if self._fill_text_input_verified(inp, letter):
-                success += 1
-            else:
-                print(f"\t空{idx + 1}: 写入 {letter} 失败")
-        return success == total
-
-    @staticmethod
-    def _parse_paragraph_letters(answer: str, total: int, pool: List[str]) -> List[str]:
-        text = (answer or "").upper()
-        valid = set(pool)
-        found = {}
-        for num, letter in re.findall(
-                r'(?:^|[\s,;，；])(\d{1,2})\s*[.、:：)）=\-]?\s*([A-Z])(?![A-Z])', text):
-            idx = int(num) - 1
-            if 0 <= idx < total and letter in valid:
-                found.setdefault(idx, letter)
-        if found:
-            return [found.get(i, "") for i in range(total)]
-        seq = [c for c in re.findall(r'(?<![A-Z])([A-Z])(?![A-Z])', text)
-               if c in valid]
-        return (seq + [""] * total)[:total]
-
-    @staticmethod
-    def _parse_matching_letters(answer: str, total: int, pool: List[str]) -> List[str]:
-        raw = str(answer or "")
-        valid = {str(ch).upper() for ch in pool if str(ch).strip()} if pool else set("ABCDEFGH")
-
-        numbered = {}
-        # 要求编号后带显式分隔符且仅匹配单字母选项，兼容 "1. A：说明"、"1.A、2.B"，同时避免误抓英文正文冠词 "a"
-        for match in re.finditer(
-            r'(?:^|[\s,;，；、])(\d{1,2})\s*[.、:：)）=\-]\s*([A-Za-z])(?=$|[\s,.;:：，；、)）\]\n（(])',
-            raw,
-        ):
-            idx = int(match.group(1)) - 1
-            letter = match.group(2)
-            up = letter.upper()
-            if 0 <= idx < total and up in valid:
-                # 排除紧跟英文正文词的小写冠词（如 "1. a big house"），但保留纯字母答案 "1. a"
-                tail = raw[match.end():match.end() + 24]
-                if letter == 'a' and re.match(r'[ \t]+[a-z]{2,}', tail):
-                    continue
-                numbered.setdefault(idx, up)
-        if numbered:
-            return [numbered.get(i, "") for i in range(total)]
-
-        # 无编号兜底：先剥离 "Answer:" / "答案：" 前缀，兼容紧凑字母序列（如 "ABCD"）与分隔字母行，忽略英文正文行
-        seq = []
-        for line in raw.splitlines():
-            cleaned = re.sub(
-                r'^(?:答案|参考答案|Answer|Answers|Result)\s*[：:]\s*',
-                '',
-                line.strip(),
-                flags=re.I,
-            ).strip()
-            if not cleaned:
-                continue
-            if re.fullmatch(r'[A-Z]{2,}', cleaned) and all(ch in valid for ch in cleaned):
-                seq.extend(cleaned)
-                continue
-            if re.fullmatch(r'[a-z]{2,}', cleaned) and len(cleaned) == total \
-                    and all(ch.upper() in valid for ch in cleaned):
-                seq.extend(cleaned.upper())
-                continue
-            if re.search(r'[A-Za-z]{2,}', cleaned):
-                continue
-            for ch in re.findall(r'(?<![A-Za-z])([A-Za-z])(?![A-Za-z])', cleaned):
-                up = ch.upper()
-                if up in valid:
-                    seq.append(up)
-        if len(seq) >= total:
-            seq = seq[:total]
-        return seq or []
 
     def _fill_unknown(self, q: Question, answer: str) -> bool:
         return False
