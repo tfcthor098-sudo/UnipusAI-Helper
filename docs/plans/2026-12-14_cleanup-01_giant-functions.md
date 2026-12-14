@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-14
 - **基线**：`feat/fast-startup-and-study-features` @ `8e34084`
-- **状态**：4.1 已完成（`9cb1f34`、`ab9ffaf`、`06f5f66`、`08de563`，见文末「执行记录」与 [交接记录](../handoff/2026-12-14_06_split-process-current-tab-content.md)）。用户实测写作题 72 分，反馈目前无问题。4.3 已完成（`868c8a0`…`f5b0203`，见第 8 节与 [交接记录](../handoff/2026-12-14_07_split-answer-executor.md)），待真实账号实测；4.2 不排期；4.4 未开始
+- **状态**：4.1 已完成（`9cb1f34`、`ab9ffaf`、`06f5f66`、`08de563`，见文末「执行记录」与 [交接记录](../handoff/2026-12-14_06_split-process-current-tab-content.md)）。用户实测写作题 72 分，反馈目前无问题。4.3 已完成（`868c8a0`…`f5b0203`，见第 8 节与 [交接记录](../handoff/2026-12-14_07_split-answer-executor.md)），待真实账号实测。4.4 已完成（`b882abf`，见第 9 节与 [交接记录](../handoff/2026-12-14_08_split-parser-strategies.md)）；4.2 不排期
 - **系列**：本文（01）→ [02 AISolver mixin 的跳转与测试桩](2026-12-14_cleanup-02_solver-mixin-lookup.md) → [03 换行符不统一](2026-12-14_cleanup-03_line-endings.md)
 - **建议顺序**：03 → 02 → 01。03 最小且独立；02 决定了本文拆出来的方法怎么调用（见 4.1 的「测试桩陷阱」），所以要在本文之前做。
 
@@ -212,3 +212,34 @@ for f in [pathlib.Path('UnipusAI_Helper.py'), *pathlib.Path('unipus_helper').rgl
   - 去掉基类。
 
 **拆完后**：最大的是 `record.py`（713 行），其余都不到 500 行。改某个题型的填答时，只需要打开对应的一个文件。
+
+## 9. 执行记录（2026-12-14，4.4）
+
+一个提交 `b882abf`。`parser_strategies.py`（2055 行、23 个类）原样拆成包 `parser_strategies/`，`__init__.py` 重新导出全部类并写了 `__all__`：
+
+| 子模块 | 类 | 行数 |
+| --- | --- | ---: |
+| `choice.py` | 排序、词汇测试、标准选择（3 个） | 210 |
+| `fill.py` | 选词填空、听力填空、填空、下拉（4 个） | 477 |
+| `record.py` | 角色扮演、词汇跟读、朗读、录音、配音（5 个） | 292 |
+| `text.py` | My voice、文本输入、通用回复（3 个） | 485 |
+| `matching.py` | 段落匹配、匹配（2 个） | 416 |
+| `content.py` | 讨论区、自评、音频、视频、单词卡、自查清单（6 个） | 238 |
+
+**和方案不同的地方**
+
+- **多了一个 `content.py`**：方案只列了 5 个子模块，但有 6 个类解析的是非常规作答内容（讨论区、自评、音视频、单词卡、自查清单），放进哪个题型都不合适，所以单独成一个文件。
+- **下拉放进 `fill.py`**：没有像 4.3 那样单独成文件，因为解析策略只有一个类。
+- **一处机械改写**：
+  - 原代码里 `MatchingStrategy` 调用了 `GenericReplyStrategy._hint_before(inp)`，而 `GenericReplyStrategy` 又大量借用 `MatchingStrategy` 的静态方法，两者互相引用。
+  - `GenericReplyStrategy._hint_before` 只有一行 `return MatchingStrategy._hint_before(inp)`，所以把这处调用改成直接调 `MatchingStrategy._hint_before(inp)`，结果完全一样。
+  - 改完后 `matching` 不再依赖 `text`，避免循环导入。
+
+**怎么确认是纯搬家**
+
+- 逐类比对源码：23 个类一个不少，除上面一行外逐字一致。
+- 测试里没有 patch 打在 `parser_strategies` 的模块全局名上（已 grep 确认），所以不需要改 patch 目标。
+- 新增护栏 `tests/test_parser_strategies_package.py`，用两种改坏方式各验证了一次：
+  - 从 `__all__` 里去掉一个类；
+  - 子模块改成从包根导入。后者会直接触发包初始化到一半时的导入错误。
+- `QuestionParser(None).strategies` 仍是 23 个，分别来自 6 个子模块。主模块里的 `GenericReplyStrategy` 和子模块里的是同一个对象。

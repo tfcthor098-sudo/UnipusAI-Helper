@@ -8,7 +8,7 @@
 
 UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，以 Selenium 控制 Edge 或 Chrome 中的 U 校园页面，可调用 OpenAI 兼容模型，也可尝试获取平台官方答案。课程扫描、界面、配置、浏览器适配、公共运行时和登录/浏览器生命周期等职责已拆到 `unipus_helper/`；题目解析、答题执行、新版课程（Publish）适配和内容处理器也已拆出；批量求解 `AISolver` 按职责拆成 mixin，放在 `unipus_helper/solver/`。根目录的 `UnipusAI_Helper.py` 只剩入口 `start_application()`、转发导入和 `UCampusBot.app_globals = globals()`（按 `docs/plans/2026-12-10_split-0*.md` 分四步拆分，**已全部完成**）。搬走的名字在主模块里都有转发导入，`from UnipusAI_Helper import X` 仍可用。
 
-**先看哪个文件**：任务流程问题先看 `unipus_helper/solver/` 下对应的 mixin（见下方「AISolver 方法分布」）；题目解析看 `question_parser.py` / `parser_strategies.py`（新版课程看 `publish/parser.py`）；填答看 `answer_executor.py`（分派）和 `executor/` 下按题型分的 mixin（新版课程看 `publish/executor.py`）；登录与浏览器看 `ucampus_bot.py`；界面与任务调度看 `workbench_controller.py` 和 `qml/`。
+**先看哪个文件**：任务流程问题先看 `unipus_helper/solver/` 下对应的 mixin（见下方「AISolver 方法分布」）；题目解析看 `question_parser.py` / `parser_strategies/`（按题型分子模块）（新版课程看 `publish/parser.py`）；填答看 `answer_executor.py`（分派）和 `executor/` 下按题型分的 mixin（新版课程看 `publish/executor.py`）；登录与浏览器看 `ucampus_bot.py`；界面与任务调度看 `workbench_controller.py` 和 `qml/`。
 
 ## 从启动到提交
 
@@ -42,7 +42,7 @@ UnipusAI_Helper.py (__main__)
 | `unipus_helper/question_models.py` | 题目数据模型 `QuestionType`、`Option`、`Question` | 新增题型、题目字段 |
 | `unipus_helper/text_rules.py` | 纯文本规则：中文提示（`extract_cjk_hints`、`blank_cjk_hints`）、表达库题 `is_expression_bank_question`、半句翻译（`partial_translation_blanks`、`trim_partial_translation_answer`）、连线题序号清理 `link_label`、重做按钮文字（`REDO_LABELS`、`_is_redo_label`） | 提示/翻译题答案裁剪、重做按钮文字识别 |
 | `unipus_helper/question_parser.py` | 一般播放器解析入口 `QuestionParser`（`strategies` 顺序、`parse_all()` 容器筛选）；基类 `QuestionParserStrategy` 在 `parser_base.py` | 题目识别错类型、漏题、重复题 |
-| `unipus_helper/parser_strategies.py` | 各题型 `*Strategy`（`can_parse()`/`parse()`）：选择、选词填空、填空、听写、下拉、匹配、录音/跟读/配音、讨论、词汇卡等 | 某一题型解析错误 |
+| `unipus_helper/parser_strategies/` | 各题型 `*Strategy`（`can_parse()`/`parse()`），按题型分子模块，见下文「解析策略分布」；`from unipus_helper.parser_strategies import XxxStrategy` 照常可用 | 某一题型解析错误 |
 | `unipus_helper/prompt_builder.py` | `PromptBuilder`：按题型组织发给模型的提示词 | AI 答案格式或内容不对 |
 | `unipus_helper/writing_rules.py` | 写作题规则：`writing_requirement` / `question_writing_requirement`（是否写作题、要多少词）、`extract_word_range`、`count_english_words`、`strip_markdown`、`WORD_HINT_PATTERN` | 写作题字数不够、提交内容带 Markdown 星号 |
 | `unipus_helper/ai_client.py` | `OpenAICompatibleClient`：模型请求、材料上下文、重试 | 模型请求失败、上下文丢失 |
@@ -157,11 +157,31 @@ UnipusAI_Helper.py (__main__)
   - `executor/` 下有 mixin 没接到 `AnswerExecutor` 上；
   - mixin 模块里写了 `AnswerExecutor`。
 
+## 解析策略分布（`unipus_helper/parser_strategies/`）
+
+2026-12-14 整理方案 01 的 4.4 把原来的 `parser_strategies.py` 按题型原样拆成包。包的 `__init__.py` 重新导出全部 23 个类，并写了 `__all__`，所以 `question_parser.py`、`solver/media.py`、主模块的导入都没改。解析的优先顺序仍由 `QuestionParser.strategies` 决定，与类在哪个文件无关。
+
+| 文件 | 策略类 |
+| --- | --- |
+| `choice.py` | `SortingStrategy`、`VocabularyTestStrategy`、`StandardChoiceStrategy`（单选、多选、听力选择、视频选择） |
+| `fill.py` | `BankedClozeStrategy`、`ListeningFillInStrategy`、`FillInStrategy`、`DropdownSelectStrategy` |
+| `record.py` | `RolePlayStrategy`、`VocabularyReadAloudStrategy`、`OralAloudStrategy`、`RecordStrategy`、`VideoDubStrategy` |
+| `text.py` | `MyVoiceTextStrategy`、`TextInputStrategy`（简答、翻译、写作）、`GenericReplyStrategy`（写作题字数提示 `_input_hint` 在这里） |
+| `matching.py` | `ParagraphMatchingStrategy`、`MatchingStrategy` |
+| `content.py` | `DiscussionBoardStrategy`、`SelfCheckStrategy`、`AudioStrategy`、`VideoStrategy`、`VocabularyFlashcardStrategy`、`ChecklistStrategy` |
+
+规则：
+- **`MatchingStrategy` 的静态辅助方法被其他文件借用**，包括 `_hint_before`、`_statement_for`、`_sort_inputs`、`_container_segments` 等，使用方是 `fill.py` 的 `FillInStrategy` 和 `text.py` 的 `GenericReplyStrategy`。改这些方法要连带检查这两处。
+- **依赖方向**：`fill` 和 `text` 依赖 `matching`，`matching` 不依赖别的子模块。不要加反向引用，否则会循环导入。
+- **新增策略类**：放进所属题型的子模块，在 `__init__.py` 里导出并加进 `__all__`，再按优先顺序加到 `QuestionParser.strategies`。
+- **子模块之间直接导入兄弟模块**，例如 `from unipus_helper.parser_strategies.matching import MatchingStrategy`。不要从包根导入，因为那时包可能才初始化一半。
+- **`tests/test_parser_strategies_package.py` 是护栏**：类没导出、没进 `__all__`、重名，或者子模块从包根导入，都会让单测失败。
+
 ## 核心边界
 
 - 配置与浏览器生命周期（已移到 `unipus_helper/app_runtime.py`、`unipus_helper/ucampus_bot.py`）：`Config`、`UCampusBot._ensure_environment()`、`_create_driver()`、`_login()`、`start()`。`UCampusBot.solver_cls` 在 `ucampus_bot.py` 里直接 import `AISolver`；`UCampusBot.app_globals`（= 主模块 `globals()`）仍由主模块设置。子模块不得 `import UnipusAI_Helper`。
 - 题目数据结构：`QuestionType`、`Option`、`Question`。解析器产出 `Question`，执行器根据 `q_type` 分派；改题型时应同时检查解析、提示/答案来源、执行和提交。
-- 一般播放器：`QuestionParser.strategies`（`unipus_helper/question_parser.py`）定义解析策略的优先顺序；各策略在 `unipus_helper/parser_strategies.py` 实现 `can_parse()` / `parse()`。`PromptBuilder`（`unipus_helper/prompt_builder.py`）组织发给模型的内容，`OpenAICompatibleClient.ask()`（`unipus_helper/ai_client.py`）发起模型请求，`AnswerExecutor.execute()`（`unipus_helper/answer_executor.py`）分派到对应 `_fill_*()`（按题型在 `unipus_helper/executor/` 下）实际操作 DOM。
+- 一般播放器：`QuestionParser.strategies`（`unipus_helper/question_parser.py`）定义解析策略的优先顺序；各策略在 `unipus_helper/parser_strategies/` 的子模块里实现 `can_parse()` / `parse()`。`PromptBuilder`（`unipus_helper/prompt_builder.py`）组织发给模型的内容，`OpenAICompatibleClient.ask()`（`unipus_helper/ai_client.py`）发起模型请求，`AnswerExecutor.execute()`（`unipus_helper/answer_executor.py`）分派到对应 `_fill_*()`（按题型在 `unipus_helper/executor/` 下）实际操作 DOM。
 - 发布型播放器（`unipus_helper/publish/`）：`PublishPlayer` / `PublishFrameContext`（`frame.py`）管 iframe；`PublishQuestionParser` 解析题组；`PublishAnswerExecutor` 处理选择、填空、匹配、录音与提交。
 - 特殊内容（`unipus_helper/content_handlers.py`）：`ContentHandler` 及 `AudioHandler`、`VideoHandler`、`DiscussionBoardHandler`、`SelfCheckHandler`、`FlashcardHandler` 负责不适合一般问答流程的页面。
 - 总调度：`AISolver.process_selected_tabs()` 处理批量任务和低分重做；`_process_selected_tab()` 导航到单个任务（都在 `solver/task_flow.py`）；`_process_current_tab_content()`（`solver/page_flow.py`）处理一般播放器当前内容；`_process_publish_content()` / `_publish_process_quiz()` 处理发布型内容；`solve_current_page()` 是当前页快捷处理入口。
@@ -202,7 +222,7 @@ UnipusAI_Helper.py (__main__)
 - `tests/test_publish_quiz.py`：发布型播放器题组范围、答案准备、填答和提交流程。
 - `tests/test_pr84_parser_executor_fixes.py`、`tests/test_issue75_fixes.py`：解析器/执行器及已修复边界的回归测试。
 - `tests/test_page_flow_paths.py`：一般播放器当前页流程（`_process_current_tab_content` 各阶段）的提前返回、翻页与提交路径。
-- `tests/test_solver_wiring.py`、`tests/test_executor_mixins.py`：`AISolver` 与 `AnswerExecutor` 的 mixin 接线护栏。
+- `tests/test_solver_wiring.py`、`tests/test_executor_mixins.py`、`tests/test_parser_strategies_package.py`：`AISolver`、`AnswerExecutor` 的 mixin 接线护栏和解析策略包的导出护栏。
 - `tests/test_qml_smoke.py`：Python 编译与 QML 组件加载冒烟测试。
 
 测试文件名带有历史 PR 或 Issue 编号；新增测试可按职责归到现有文件，不必沿用历史编号命名。
