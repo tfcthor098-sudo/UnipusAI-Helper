@@ -657,6 +657,8 @@ class PageFlowMixin:
                             corrected = self._reorder_sorting_by_transcript(q, order)
                             if corrected and corrected != order:
                                 ans = ' '.join(corrected)
+                        if ans and q.q_type == QuestionType.TEXT and q.whole_text_answer:
+                            ans = AISolver._ensure_writing_length(self, q, ans, directions)
                         prepared_items.append((q, ans or ""))
 
                     for q, ans in prepared_items:

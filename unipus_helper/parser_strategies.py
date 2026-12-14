@@ -11,9 +11,10 @@ from selenium.webdriver.common.by import By
 
 from unipus_helper.app_runtime import logger
 from unipus_helper.question_models import Option, Question, QuestionType
-from unipus_helper.web_helper import Selectors, WebDriverHelper
+from unipus_helper.web_helper import Selectors, WebDriverHelper, raise_if_unrecoverable
 from unipus_helper.parser_base import QuestionParserStrategy
 from unipus_helper.text_rules import looks_like_given_prefix
+from unipus_helper.writing_rules import WORD_HINT_PATTERN
 from unipus_helper.page_scripts import (
     CLOZE_DROPDOWN_PLACEHOLDER, DROPDOWN_TRIGGER_SELECTOR, RECORD_BUTTON_SELECTOR, RECORD_ITEMS_JS,
     VOCAB_CARD_JS, VOCAB_READ_ALOUD_SELECTOR, _dismiss_open_dropdowns, _dropdown_option_label,
@@ -1927,6 +1928,9 @@ class GenericReplyStrategy(QuestionParserStrategy):
                 lines.append(f"【题目要求】{directions}")
             if material:
                 lines.append(f"【原文/材料】{material}")
+            input_hint = self._input_hint(container, textareas[0], "\n".join(lines))
+            if input_hint:
+                lines.append(f"【输入框提示】{input_hint}")
             if re.search(r'translat|翻译', directions or '', re.I):
                 lines.append("请把上面的原文完整翻译成中文，只输出译文。")
             elif re.search(r'summari|总结|概括|main idea|general idea', directions or '', re.I):
@@ -1975,6 +1979,34 @@ class GenericReplyStrategy(QuestionParserStrategy):
         except Exception:
             return []
         return found
+
+    @staticmethod
+    def _input_hint(container, textarea, known_text: str = "") -> str:
+        """输入框占位提示和题目区域里提到字数的行（如 Write at least 150 words、字数要求），补给模型看。
+
+        写作题的字数要求常写在占位提示或输入框下方，不在材料区里；已出现在题干/材料里的行不重复。
+        """
+        hints: List[str] = []
+        try:
+            placeholder = (textarea.get_attribute('placeholder') or '').strip()
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
+            placeholder = ''
+        if placeholder and placeholder not in known_text:
+            hints.append(placeholder[:200])
+        try:
+            raw = container.text or ''
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
+            raw = ''
+        for line in raw.splitlines():
+            item = line.strip()
+            if (item and WORD_HINT_PATTERN.search(item) and item not in known_text
+                    and item[:200] not in hints):
+                hints.append(item[:200])
+            if len(hints) >= 4:
+                break
+        return "；".join(hints)
 
     @staticmethod
     def _scoop_inputs(container) -> List[Any]:

@@ -8,6 +8,7 @@ from selenium.webdriver.common.by import By
 
 from unipus_helper import window_guard
 from unipus_helper.course_catalog import select_course_unit
+from unipus_helper.answer_executor import AnswerExecutor
 from unipus_helper.app_runtime import logger
 from unipus_helper.question_models import QuestionType, Question
 from unipus_helper.text_rules import blank_cjk_hints
@@ -16,6 +17,7 @@ from unipus_helper.web_helper import WebDriverHelper, is_driver_unrecoverable_er
 from unipus_helper.page_scripts import VOCAB_PAIRS_JS
 from unipus_helper.tts import TTSEngine
 from unipus_helper.page_waits import _wait_for_unit_container
+from unipus_helper.writing_rules import count_english_words, question_writing_requirement, strip_markdown
 
 
 class ReadingContextMixin:
@@ -598,3 +600,53 @@ class ReadingContextMixin:
             except Exception as exc:
                 print(f"    修正题目 {q.number} 失败: {str(exc)[:60]}")
         return repaired
+
+    WRITING_EXPAND_ATTEMPTS = 2
+
+    def _ensure_writing_length(self, question: Question, answer: str, directions: str = "") -> str:
+        """写作题写入前核对英文词数：不足题目要求时请 AI 在原稿上扩写，最多两次，取词数最多的一版。
+
+        逐字输入一篇作文要好几分钟，字数不够提交后又会被扣分，所以在写入前就补足。
+        只处理全页单题整段写入的写作题，其他题原样返回。
+        """
+        if not answer or not getattr(question, 'whole_text_answer', False):
+            return answer
+        requirement = question_writing_requirement(question, directions)
+        if requirement is None:
+            return answer
+        body = strip_markdown(AnswerExecutor._clean_direct_text_answer(answer))
+        words = count_english_words(body)
+        if words >= requirement.min_words:
+            print(f"    写作题字数 {words} 词（要求不少于 {requirement.min_words} 词）")
+            return answer
+        best = answer
+        attempts = getattr(self, 'WRITING_EXPAND_ATTEMPTS', 2)
+        if not isinstance(attempts, int) or attempts < 1:  # 测试里的 MagicMock 桩取到的不是整数
+            attempts = 2
+        for attempt in range(1, attempts + 1):
+            if self._should_stop():
+                return best
+            print(f"    写作题只有 {words} 词，少于要求的 {requirement.min_words} 词，"
+                  f"请 AI 扩写（第 {attempt}/{attempts} 次）")
+            prompt = (
+                f"{self.prompt_builder.build([question], directions)}\n\n"
+                f"【扩写要求】下面这版正文只有 {words} 个英文单词，少于要求的 {requirement.min_words} 词。"
+                f"请保留原有信息、语气和格式，扩写到 {requirement.min_words}-{requirement.max_words} 词："
+                "补充原因、影响、具体安排、联系方式或致谢等合理细节，不要编造材料里没有的人名和公司名；"
+                "只输出扩写后的完整正文纯文本，不要题号、说明、Markdown 或字数统计。\n"
+                f"【上一版正文】\n{body}"
+            )
+            response = self.ai_client.ask(prompt, stop_requested=self.stop_requested, remember=False)
+            if self._should_stop():
+                return best
+            if not response:
+                break
+            new_body = strip_markdown(AnswerExecutor._clean_direct_text_answer(response))
+            new_words = count_english_words(new_body)
+            if new_words > words:
+                best, body, words = response, new_body, new_words
+            if words >= requirement.min_words:
+                print(f"    扩写后 {words} 词，达到要求")
+                return best
+        print(f"    扩写后仍只有 {words} 词（要求不少于 {requirement.min_words} 词），按词数最多的一版写入")
+        return best

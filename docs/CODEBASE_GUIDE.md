@@ -44,6 +44,7 @@ UnipusAI_Helper.py (__main__)
 | `unipus_helper/question_parser.py` | 一般播放器解析入口 `QuestionParser`（`strategies` 顺序、`parse_all()` 容器筛选）；基类 `QuestionParserStrategy` 在 `parser_base.py` | 题目识别错类型、漏题、重复题 |
 | `unipus_helper/parser_strategies.py` | 各题型 `*Strategy`（`can_parse()`/`parse()`）：选择、选词填空、填空、听写、下拉、匹配、录音/跟读/配音、讨论、词汇卡等 | 某一题型解析错误 |
 | `unipus_helper/prompt_builder.py` | `PromptBuilder`：按题型组织发给模型的提示词 | AI 答案格式或内容不对 |
+| `unipus_helper/writing_rules.py` | 写作题规则：`writing_requirement` / `question_writing_requirement`（是否写作题、要多少词）、`extract_word_range`、`count_english_words`、`strip_markdown`、`WORD_HINT_PATTERN` | 写作题字数不够、提交内容带 Markdown 星号 |
 | `unipus_helper/ai_client.py` | `OpenAICompatibleClient`：模型请求、材料上下文、重试 | 模型请求失败、上下文丢失 |
 | `unipus_helper/tts.py` | `TTSEngine`、`SAPI_TTS_SCRIPT`：录音题用的文本转语音 | TTS 合成失败、声音选择 |
 | `unipus_helper/vocabulary.py` | `VocabularyStore`、`_similarity`：词汇题本地词表 | 词汇题匹配 |
@@ -80,7 +81,7 @@ UnipusAI_Helper.py (__main__)
 | --- | --- | --- |
 | `solver.py` | `AISolver` 本体 | `__init__`、停止（`request_stop`/`_should_stop`）、驱动错误判断（`_is_fatal_driver_error`/`_is_window_closed_error`/`_is_driver_timeout_error`）、`_ensure_active_window`、`_run_tracked_tab`、题目进度跟踪 `_track_*`、`_execute_publish_question` |
 | `task_flow.py` | `TaskFlowMixin` | `process_selected_tabs`（批量处理、低分重做）、读分（`_read_task_score`、`read_task_page_score`、`_read_publish_scope_score`）、重做入口（`REDO_ENTRY_JS`、`_prepare_completed_task_redo`、`_prepare_selected_low_score_redo`）、`_click_directory_task`、`_process_selected_tab` |
-| `reading_context.py` | `ReadingContextMixin` | `_answer_chunked_fill`、阅读材料（`_load_reading_context*`、`_ensure_reading_context_for_ai`、`_load_learning_inline`）、词汇（`_vocab`、`_harvest_vocabulary`）、口语稿 `_speaking_script_for`、`_repair_questions` |
+| `reading_context.py` | `ReadingContextMixin` | `_answer_chunked_fill`、阅读材料（`_load_reading_context*`、`_ensure_reading_context_for_ai`、`_load_learning_inline`）、词汇（`_vocab`、`_harvest_vocabulary`）、口语稿 `_speaking_script_for`、`_repair_questions`、写作题写入前字数核对与扩写 `_ensure_writing_length` |
 | `page_flow.py` | `PageFlowMixin` | `_process_tab_with_accumulation`、素材预取、排序题对齐、`_process_current_tab_content`（一般播放器当前页）、`solve_current_page`、内容哈希、一二级 Tab、`_handle_confirm_dialog`、`_page_needs_answer` |
 | `answer_api_mixin.py` | `AnswerApiMixin` | 官方答案接口 `_answer_api_*`：准备、转换、对齐、覆盖判断、报告 |
 | `publish_flow.py` | `PublishFlowMixin` | `_is_publish_page`、`_process_publish_content`、任务媒体播放、任务范围与题组遍历（`_publish_prepare_scope`、`_publish_process_next_group`、`_publish_answer_group`）、字幕/转写、AI 题目准备与提示、填空答案整理、翻页 |

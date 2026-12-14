@@ -1,0 +1,216 @@
+"""写作题：识别与字数要求、提示词不再要求「简洁」、写入前字数不足先扩写、清理 Markdown。"""
+from __future__ import annotations
+
+import contextlib
+import io
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import UnipusAI_Helper as app
+from unipus_helper.answer_executor import AnswerExecutor
+from unipus_helper.parser_strategies import GenericReplyStrategy
+from unipus_helper.prompt_builder import PromptBuilder
+from unipus_helper.writing_rules import (
+    count_english_words, extract_word_range, strip_markdown, writing_requirement,
+)
+from test_task_safety import QuietTests, solver_stub
+
+
+DIRECTIONS = "Write a business announcement based on the following information."
+TASK_TEXT = (f"【题目要求】{DIRECTIONS}\n\n【原文/材料】Raw material costs have risen. "
+             "New prices take effect at 9:00 a.m. Kazakhstan time (UTC+5) on July 1, 2024.")
+SHORT_ANSWER = """简答题: 1. **Notice of Price Increase**
+Dear Purchasing Team,
+Due to rising raw material costs, we will increase the prices of selected products. The new price list will take effect at 9:00 a.m. Kazakhstan time (UTC+5) on July 1, 2024. Orders received before that time will be fulfilled at current prices.
+Please see the attached price list for details. Thank you for your understanding and continued partnership.
+Best regards,
+Li Wei
+Sales Manager, Sunrise Foods China"""
+
+
+def essay(words: int) -> str:
+    return "Dear Purchasing Team,\n\n" + " ".join(["detail"] * (words - 3)) + "\n\nSales Manager"
+
+
+def writing_question(text: str = TASK_TEXT) -> app.Question:
+    question = app.Question(1, text, app.QuestionType.TEXT, None, inputs=[object()],
+                            directions=DIRECTIONS)
+    question.whole_text_answer = True
+    return question
+
+
+class WordRangeTests(unittest.TestCase):
+    def test_extracts_common_requirements(self):
+        cases = {
+            "Write 120-150 words.": (120, 150),
+            "between 100 and 130 words": (100, 130),
+            "Write at least 150 words.": (150, 200),
+            "no less than 120 words": (120, 170),
+            "Write more than 120 words": (120, 170),
+            "an email of about 120 words": (120, 150),
+            "a 200-word report": (200, 250),
+            "不少于100词": (100, 150),
+            "150词左右": (150, 188),
+            "no more than 200 words": (150, 200),
+            "not more than 80 words": (60, 80),
+            "100词以内": (75, 100),
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(extract_word_range(text), expected)
+
+    def test_ignores_unrelated_numbers(self):
+        self.assertIsNone(extract_word_range("Orders received before July 1, 2024 at 9:00 a.m."))
+        self.assertIsNone(extract_word_range("My voice: 500字符以内"))
+
+
+class WritingRequirementTests(unittest.TestCase):
+    def test_business_announcement_uses_default_length(self):
+        requirement = writing_requirement(TASK_TEXT, DIRECTIONS)
+        self.assertEqual((requirement.min_words, requirement.max_words, requirement.explicit),
+                         (150, 200, False))
+
+    def test_explicit_word_count_wins(self):
+        requirement = writing_requirement("Write an email of about 120 words to your client.")
+        self.assertEqual((requirement.min_words, requirement.explicit), (120, True))
+
+    def test_short_writing_uses_shorter_default(self):
+        requirement = writing_requirement("Write a short message to your colleague.")
+        self.assertEqual((requirement.min_words, requirement.max_words), (80, 120))
+
+    def test_summary_translation_and_plain_questions_stay_short(self):
+        self.assertIsNone(writing_requirement(
+            "Summarize the video.\n请根据视频/音频内容用英文写 3-4 句总结，直接输出正文。",
+            "Summarize the video."))
+        self.assertIsNone(writing_requirement("Write a summary in 3-4 sentences."))
+        self.assertIsNone(writing_requirement("Translate the letter into Chinese.",
+                                              "Translate the letter into Chinese."))
+        self.assertIsNone(writing_requirement("Answer the following questions.",
+                                              "Answer the following questions."))
+
+    def test_material_mentioning_translation_does_not_block_writing(self):
+        text = TASK_TEXT + " Our translation services remain unchanged."
+        self.assertIsNotNone(writing_requirement(text, DIRECTIONS))
+
+
+class WordCountAndMarkdownTests(unittest.TestCase):
+    def test_count_is_not_above_platform_count(self):
+        body = AnswerExecutor._clean_direct_text_answer(SHORT_ANSWER)
+        self.assertLessEqual(count_english_words(strip_markdown(body)), 77)
+        self.assertGreater(count_english_words(strip_markdown(body)), 60)
+
+    def test_strips_markdown_and_word_count_lines(self):
+        self.assertEqual(
+            strip_markdown("**Notice of Price Increase**\n\n## Details\nPlease use `code`.\n\nWord count: 152"),
+            "Notice of Price Increase\n\nDetails\nPlease use code.")
+        self.assertEqual(strip_markdown("Best regards,  \nSales Manager"), "Best regards,  \nSales Manager")
+
+
+class PromptTests(unittest.TestCase):
+    def builder(self):
+        return PromptBuilder(SimpleNamespace(accumulated_passages=set()))
+
+    def test_writing_prompt_requires_length_and_drops_concise(self):
+        prompt = self.builder().build([writing_question()], DIRECTIONS)
+        self.assertIn("1. 【写作题】", prompt)
+        self.assertIn("正文不少于 150 个英文单词", prompt)
+        self.assertIn("写作题: 1.完整正文", prompt)
+        self.assertIn("不要用 Markdown", prompt)
+        self.assertNotIn("简洁", prompt)
+        self.assertNotIn("简答题: 1.", prompt)
+
+    def test_plain_text_question_keeps_short_answer_prompt(self):
+        question = app.Question(1, "Why did prices rise?", app.QuestionType.TEXT, None, inputs=[object()])
+        prompt = self.builder().build([question], "Answer the following questions.")
+        self.assertIn("【简答题】", prompt)
+        self.assertIn("简洁准确", prompt)
+        self.assertIn("简答题: 1.答案内容", prompt)
+        self.assertNotIn("写作题", prompt)
+
+    def test_mixed_page_lists_both_formats(self):
+        writing = app.Question(1, "Write an email of about 120 words to the client.",
+                               app.QuestionType.TEXT, None, inputs=[object()])
+        short = app.Question(2, "Why did prices rise?", app.QuestionType.TEXT, None, inputs=[object()])
+        prompt = self.builder().build([writing, short], "")
+        self.assertIn("写作题: 1.完整正文", prompt)
+        self.assertIn("简答题: 1.答案内容", prompt)
+
+
+class InputHintTests(unittest.TestCase):
+    def test_collects_placeholder_and_word_lines_not_already_known(self):
+        textarea = MagicMock()
+        textarea.get_attribute.return_value = "Please write at least 150 words."
+        container = MagicMock()
+        container.text = ("Write a business announcement.\nPrice list\n"
+                          "Word count: 0\n字数要求：120-150词\nSubmit")
+        hint = GenericReplyStrategy._input_hint(container, textarea, "Write a business announcement.")
+        self.assertEqual(hint, "Please write at least 150 words.；Word count: 0；字数要求：120-150词")
+
+    def test_no_hint_when_nothing_matches(self):
+        textarea = MagicMock()
+        textarea.get_attribute.return_value = ""
+        container = MagicMock()
+        container.text = "Write a business announcement.\nSubmit"
+        self.assertEqual(GenericReplyStrategy._input_hint(container, textarea, ""), "")
+
+
+class FillTextMarkdownTests(unittest.TestCase):
+    def test_markdown_is_removed_before_writing(self):
+        executor = AnswerExecutor(MagicMock())
+        executor._fill_text_input_verified = MagicMock(return_value=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(executor._fill_text(writing_question(), "写作题: 1. **Notice**\n\nDear Team,"))
+        self.assertEqual(executor._fill_text_input_verified.call_args.args[1], "Notice\n\nDear Team,")
+
+
+class EnsureWritingLengthTests(QuietTests):
+    def setUp(self):
+        super().setUp()
+        self.solver = solver_stub()
+        self.solver.prompt_builder.build.return_value = "PROMPT"
+
+    def ensure(self, question, answer):
+        return app.AISolver._ensure_writing_length(self.solver, question, answer, DIRECTIONS)
+
+    def test_long_enough_answer_is_kept(self):
+        answer = "写作题: 1. " + essay(160)
+        self.assertEqual(self.ensure(writing_question(), answer), answer)
+        self.solver.ai_client.ask.assert_not_called()
+
+    def test_short_answer_is_expanded_before_writing(self):
+        longer = "写作题: 1. " + essay(170)
+        self.solver.ai_client.ask.return_value = longer
+        self.assertEqual(self.ensure(writing_question(), SHORT_ANSWER), longer)
+        call = self.solver.ai_client.ask.call_args
+        self.assertFalse(call.kwargs['remember'])
+        self.assertIn("【扩写要求】", call.args[0])
+        self.assertIn("少于要求的 150 词", call.args[0])
+        self.assertIn("Dear Purchasing Team,", call.args[0])
+        self.assertNotIn("**", call.args[0])
+
+    def test_keeps_longest_version_when_still_short(self):
+        self.solver.ai_client.ask.side_effect = [essay(110), essay(100)]
+        self.assertEqual(self.ensure(writing_question(), SHORT_ANSWER), essay(110))
+        self.assertEqual(self.solver.ai_client.ask.call_count, 2)
+
+    def test_non_writing_or_split_answers_are_untouched(self):
+        plain = app.Question(1, "Why did prices rise?", app.QuestionType.TEXT, None, inputs=[object()])
+        plain.whole_text_answer = True
+        self.assertEqual(app.AISolver._ensure_writing_length(self.solver, plain, "Costs rose.", ""),
+                         "Costs rose.")
+        split = writing_question()
+        split.whole_text_answer = False
+        self.assertEqual(self.ensure(split, SHORT_ANSWER), SHORT_ANSWER)
+        self.solver.ai_client.ask.assert_not_called()
+
+    def test_page_flow_writes_expanded_answer(self):
+        longer = essay(170)
+        self.solver.parser.parse_all.return_value = ([writing_question()], DIRECTIONS)
+        self.solver.ai_client.ask.side_effect = [SHORT_ANSWER, longer]
+        self.assertTrue(app.AISolver._process_current_tab_content(self.solver, 'chapter', 'task', 0, 0))
+        self.assertEqual(self.solver.executor.execute.call_args.args[1], longer)
+
+
+if __name__ == '__main__':
+    unittest.main()

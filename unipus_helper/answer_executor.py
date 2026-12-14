@@ -28,6 +28,7 @@ from unipus_helper.page_scripts import (
 )
 from unipus_helper.web_helper import Selectors, WebDriverHelper, raise_if_unrecoverable
 from unipus_helper.tts import TTSEngine
+from unipus_helper.writing_rules import strip_markdown
 
 
 def mark_whole_text_answer(questions: List[Question]) -> bool:
@@ -45,7 +46,7 @@ def mark_whole_text_answer(questions: List[Question]) -> bool:
 
 class AnswerExecutor:
 
-    ANSWER_LABEL_PATTERN = r'(?:My voice文字作答|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)'
+    ANSWER_LABEL_PATTERN = r'(?:My voice文字作答|写作题|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)'
     # 题号后的分隔符：点号后不能紧跟数字（排除 3.5），冒号后不能紧跟数字（排除 10:00、2:1）；
     # 「1.3.14」这种题号直接接小数的写法仍按题号处理。
     NUMBER_SEPARATOR_PATTERN = r'(?:\.(?!\d)|\.(?=\d+\.\d)|[、\)\]]|[:：](?!\d))'
@@ -1280,6 +1281,7 @@ class AnswerExecutor:
                     print(f"\t题{idx}: (空)")
                     continue
 
+                ans = strip_markdown(ans)
                 print(f"\t题{idx}: {ans[:60]}...")
                 self.driver.execute_script(
                     "arguments[0].scrollIntoView({block: 'center', inline: 'nearest', behavior: 'auto'});",
@@ -1293,6 +1295,9 @@ class AnswerExecutor:
 
             return len(answers) == expected_count and success_count == expected_count
 
+        if ans:
+            # 模型常把标题写成 **Notice**、# Title，原样提交会带着星号/井号；字数统计行也去掉。
+            ans = strip_markdown(ans)
         if ans and q.q_type == QuestionType.MY_VOICE_TEXT:
             ans = self._limit_text_answer(ans, 500)
         if ans and q.q_type == QuestionType.TEXT and not getattr(self, '_exact_official_mode', False):

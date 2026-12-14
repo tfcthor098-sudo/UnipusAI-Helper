@@ -14,6 +14,7 @@ from unipus_helper.text_rules import (
     PARTIAL_TRANSLATION_DIRECTION_PATTERN, link_label,
 )
 from unipus_helper.vocabulary import VocabularyStore
+from unipus_helper.writing_rules import WritingRequirement, question_writing_requirement
 
 
 class PromptBuilder:
@@ -50,11 +51,15 @@ class PromptBuilder:
             lines.extend(self._banked_cloze_hints())
 
         text_question_count = type_counts.get(QuestionType.TEXT, 0)
+        writing_count = 0
         for q in questions:
             if q.q_type == QuestionType.TEXT:
-                lines.extend(self._build_text(
+                text_lines = self._build_text(
                     q, effective_directions, multi_text=text_question_count > 1
-                ))
+                )
+                if text_lines and '【写作题】' in text_lines[0]:
+                    writing_count += 1
+                lines.extend(text_lines)
             else:
                 builder_method = self._get_builder_method(q.q_type)
                 lines.extend(builder_method(q))
@@ -71,7 +76,7 @@ class PromptBuilder:
                          "排序题按各选项在原文中首次出现的先后排列。")
             lines.append("")
 
-        lines.extend(self._format_instructions(type_counts))
+        lines.extend(self._format_instructions(type_counts, writing_count=writing_count))
 
         return '\n'.join(lines)
 
@@ -444,9 +449,25 @@ class PromptBuilder:
             suffix = "请按题号分别编号输出" if multi_item else "不要保留原文或题号"
             lines.append(f"   （翻译题：请按题目指示完成翻译，只输出译文，{suffix}）")
         else:
-            lines.append("   （请提供简洁准确的回答，如果不是翻译题，那么只用英文回答）")
+            requirement = question_writing_requirement(q, directions)
+            if requirement is not None:
+                lines[0] = f"{q.number}. 【写作题】{q.text}"
+                lines.extend(self._writing_instructions(requirement))
+            else:
+                lines.append("   （请提供简洁准确的回答，如果不是翻译题，那么只用英文回答）")
         lines.append("")
         return lines
+
+    @staticmethod
+    def _writing_instructions(requirement: WritingRequirement) -> List[str]:
+        source = "题目要求" if requirement.explicit else "题目没写明字数，按常规写作题"
+        return [
+            f"   （写作题：{source}，正文不少于 {requirement.min_words} 个英文单词，"
+            f"目标 {requirement.min_words}-{requirement.max_words} 词，宁多勿少；字数不足会被扣分）",
+            "   （逐条覆盖材料里的全部信息要点，并补充原因、影响、后续安排、致谢等合理细节，写成完整、得体的英文成稿）",
+            "   （直接输出可提交的正文纯文本：不要用 Markdown（不要 **、#、列表符号），不要写字数统计或解释；"
+            "材料没给出的人名、公司名不要编造，署名用材料里的身份或职务）",
+        ]
 
     def _build_my_voice_text(self, q: Question) -> List[str]:
         lines = [
@@ -487,7 +508,8 @@ class PromptBuilder:
         lines.append("")
         return lines
 
-    def _format_instructions(self, type_counts: Dict[QuestionType, int]) -> List[str]:
+    def _format_instructions(self, type_counts: Dict[QuestionType, int], *,
+                             writing_count: int = 0) -> List[str]:
         lines = ["-" * 50, "请按以下格式回答："]
 
         has_single = (
@@ -525,7 +547,9 @@ class PromptBuilder:
         if QuestionType.TRUE_FALSE in type_counts:
             lines.append("判断题: 每题回答 T 或 F，如：1.T 2.F")
 
-        if QuestionType.TEXT in type_counts:
+        if writing_count:
+            lines.append("写作题: 1.完整正文（达到上面的字数要求，纯文本）")
+        if type_counts.get(QuestionType.TEXT, 0) > writing_count:
             lines.append("简答题: 1.答案内容...")
 
         if QuestionType.MY_VOICE_TEXT in type_counts:
