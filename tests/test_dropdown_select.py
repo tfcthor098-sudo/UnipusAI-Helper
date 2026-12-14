@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import quote
 
 import UnipusAI_Helper as m
-import unipus_helper.answer_executor as answer_executor
+import unipus_helper.executor.dropdown as dropdown_executor
 import unipus_helper.page_scripts as page_scripts
 
 OPTIONS = ['Date and venue', 'Purpose of the meeting', 'Contact information']
@@ -82,7 +82,7 @@ class DropdownHelperTests(unittest.TestCase):
         question = m.Question(1, 'Select', m.QuestionType.DROPDOWN_SELECT, None,
                               banked_blanks=[{'element': MagicMock()}])
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), patch.object(answer_executor, '_dismiss_open_dropdowns', return_value=True):
+        with contextlib.redirect_stdout(out), patch.object(dropdown_executor, '_dismiss_open_dropdowns', return_value=True):
             self.assertTrue(executor._fill_dropdown_select(question, '1. alpha'))
         self.assertEqual(executor._select_dropdown_blank_once.call_count, 2)
         executor._force_select_by_js.assert_not_called()
@@ -96,7 +96,7 @@ class DropdownHelperTests(unittest.TestCase):
         question = m.Question(1, 'Select', m.QuestionType.DROPDOWN_SELECT, None,
                               banked_blanks=[{'element': MagicMock()}])
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), patch.object(answer_executor, '_dismiss_open_dropdowns', return_value=True):
+        with contextlib.redirect_stdout(out), patch.object(dropdown_executor, '_dismiss_open_dropdowns', return_value=True):
             self.assertFalse(executor._fill_dropdown_select(question, '1. alpha'))
         self.assertEqual(executor._select_dropdown_blank_once.call_count,
                          m.AnswerExecutor.DROPDOWN_BLANK_ATTEMPTS)
@@ -142,7 +142,7 @@ class DropdownHelperTests(unittest.TestCase):
                 wrapper.find_elements.return_value = [display]
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out), \
-                        patch.object(answer_executor, '_dismiss_open_dropdowns', return_value=True):
+                        patch.object(dropdown_executor, '_dismiss_open_dropdowns', return_value=True):
                     self.assertEqual(executor._fill_dropdown_select(
                         self.blank_question(wrapper), '1. Date and venue'), expected)
                 self.assertEqual('最终回读校验失败' in out.getvalue(), not expected)
@@ -152,12 +152,12 @@ class DropdownHelperTests(unittest.TestCase):
         executor._force_select_by_js = MagicMock(return_value=False)
         executor._select_dropdown_blank_once = MagicMock(return_value={
             'status': 'menu_missing', 'displayed': '', 'options': [], 'detectable': True})
-        with quiet(), patch.object(answer_executor, '_dismiss_open_dropdowns', return_value=True):
+        with quiet(), patch.object(dropdown_executor, '_dismiss_open_dropdowns', return_value=True):
             self.assertFalse(executor.execute(self.blank_question(), '1. alpha'))
         self.assertTrue(executor.last_dropdown_open_failed)
         executor._select_dropdown_blank_once.return_value = {
             'status': 'option_missing', 'displayed': '', 'options': []}
-        with quiet(), patch.object(answer_executor, '_dismiss_open_dropdowns', return_value=True):
+        with quiet(), patch.object(dropdown_executor, '_dismiss_open_dropdowns', return_value=True):
             self.assertFalse(executor.execute(self.blank_question(), '1. alpha'))
         self.assertFalse(executor.last_dropdown_open_failed)
 
@@ -166,8 +166,8 @@ class DropdownHelperTests(unittest.TestCase):
         executor = m.AnswerExecutor(driver)
         executor._select_dropdown_blank_once = MagicMock(return_value={
             'status': 'selected', 'displayed': 'alpha', 'options': []})
-        with quiet(), patch.object(answer_executor, '_dismiss_open_dropdowns', return_value=True), \
-                patch.object(answer_executor.window_guard, 'allow_interaction') as guard:
+        with quiet(), patch.object(dropdown_executor, '_dismiss_open_dropdowns', return_value=True), \
+                patch.object(dropdown_executor.window_guard, 'allow_interaction') as guard:
             self.assertTrue(executor._fill_dropdown_select(self.blank_question(), '1. alpha'))
         guard.assert_called_once_with(driver)
         guard.return_value.__enter__.assert_called_once()
