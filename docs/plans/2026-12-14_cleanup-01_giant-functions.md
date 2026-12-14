@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-14
 - **基线**：`feat/fast-startup-and-study-features` @ `8e34084`
-- **状态**：4.1 已完成（`9cb1f34`、`ab9ffaf`、`06f5f66`、`08de563`，见文末「执行记录」与 [交接记录](../handoff/2026-12-14_06_split-process-current-tab-content.md)），待真实账号实测；4.2 不排期；4.3、4.4 未开始
+- **状态**：4.1 已完成（`9cb1f34`、`ab9ffaf`、`06f5f66`、`08de563`，见文末「执行记录」与 [交接记录](../handoff/2026-12-14_06_split-process-current-tab-content.md)）。用户实测写作题 72 分，反馈目前无问题；4.2 不排期；4.3、4.4 未开始
 - **系列**：本文（01）→ [02 AISolver mixin 的跳转与测试桩](2026-12-14_cleanup-02_solver-mixin-lookup.md) → [03 换行符不统一](2026-12-14_cleanup-03_line-endings.md)
 - **建议顺序**：03 → 02 → 01。03 最小且独立；02 决定了本文拆出来的方法怎么调用（见 4.1 的「测试桩陷阱」），所以要在本文之前做。
 
