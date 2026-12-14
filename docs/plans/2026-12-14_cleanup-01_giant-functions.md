@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-14
 - **基线**：`feat/fast-startup-and-study-features` @ `8e34084`
-- **状态**：4.1 已完成（`9cb1f34`、`ab9ffaf`、`06f5f66`、`08de563`，见文末「执行记录」与 [交接记录](../handoff/2026-12-14_06_split-process-current-tab-content.md)）。用户实测写作题 72 分，反馈目前无问题；4.2 不排期；4.3、4.4 未开始
+- **状态**：4.1 已完成（`9cb1f34`、`ab9ffaf`、`06f5f66`、`08de563`，见文末「执行记录」与 [交接记录](../handoff/2026-12-14_06_split-process-current-tab-content.md)）。用户实测写作题 72 分，反馈目前无问题。4.3 已完成（`868c8a0`…`f5b0203`，见第 8 节与 [交接记录](../handoff/2026-12-14_07_split-answer-executor.md)），待真实账号实测；4.2 不排期；4.4 未开始
 - **系列**：本文（01）→ [02 AISolver mixin 的跳转与测试桩](2026-12-14_cleanup-02_solver-mixin-lookup.md) → [03 换行符不统一](2026-12-14_cleanup-03_line-endings.md)
 - **建议顺序**：03 → 02 → 01。03 最小且独立；02 决定了本文拆出来的方法怎么调用（见 4.1 的「测试桩陷阱」），所以要在本文之前做。
 
@@ -171,3 +171,44 @@ for f in [pathlib.Path('UnipusAI_Helper.py'), *pathlib.Path('unipus_helper').rgl
   - 第 4 步：去掉每页清空 `run.ai_response`、去掉 `_prepare_ai_context` 的提前返回、去掉录音题的提前返回、`_prepare_answer` 不登记进 `REAL_METHODS`，都有测试失败。
 
 **拆完后**：最长的方法是 `_answer_record_questions`，69 行。改普通题写入逻辑时，只需要读 `_write_answers` 和 `_prepare_answer`（约 85 行）。
+
+## 8. 执行记录（2026-12-14，4.3）
+
+按块一个提交，每步后全量单测通过：
+
+| 提交 | 搬出的块 | `answer_executor.py` 行数 | 测试改动 |
+| --- | --- | --- | --- |
+| `868c8a0` | 录音 → `executor/record.py` `RecordMixin`（33 个成员） | 2345 → 1653 | 新增 `test_executor_mixins.py`（3 项）；两个下拉测试去掉不起作用的 `WebDriverWait` patch |
+| `1ca2c49` | 下拉 → `executor/dropdown.py` `DropdownMixin`（15 个） | → 1329 | `_dismiss_open_dropdowns`、`window_guard`、`ActionChains` 的 patch 改打到 `executor.dropdown` |
+| `c6eaf39` | 文本与 My voice → `executor/text.py` `TextMixin`（13 个） | → 961 | 两处 `time.sleep` patch 改到 `executor.text` |
+| `92ce1d8` | 选择、排序、各类填空 → `executor/choice.py` `ChoiceFillMixin`（16 个） | → 495 | 无 |
+| `f5b0203` | 匹配 → `executor/matching.py` `MatchingMixin`（4 个）；整理模块说明与基类顺序 | → 382 | 无 |
+
+**和方案不同的地方**
+
+- **听力填空并入 `choice.py`**：方案的表里它单独一块，只有 90 行，和填空放在一起。
+- **几个方法留在本体**：
+  - 「答案解析工具」和按题号截取答案没有拆出去；
+  - `_strip_given_prefix`、`_clean_direct_text_answer` 也留在本体。
+
+  原因是这些方法要么被其他模块按类名调用，要么被多个题型共用，留在本体就不用改调用方。
+- **一处机械改写**：mixin 模块不能导入 `AnswerExecutor`（会循环导入），所以 `_dropdown_display_text` 里的 `AnswerExecutor._dropdown_display_state` 改成了 `DropdownMixin._dropdown_display_state`。
+- **方案说「13 处 patch」，实际需要改的是 11 处**：
+  - 6 处 `_dismiss_open_dropdowns`；
+  - 1 处 `window_guard`；
+  - 2 处 `ActionChains`；
+  - 2 处 `time.sleep`。
+
+  另外 2 处 `WebDriverWait` patch 原来就打在下拉代码用不到的名字上，不起作用：在基线代码上去掉它们，测试照样通过，所以直接删掉了。
+
+**怎么确认是纯搬家**
+
+- 用脚本按 AST 搬移，再逐成员比对源码：拆分前 `AnswerExecutor` 有 104 个成员，拆分后本体和 5 个 mixin 加起来正好 104 个，除上面那一行外逐字一致。
+- 本体删掉了不再用到的导入，打在旧模块上的 patch 会直接报错，不会悄悄失效。
+- 下拉模块里的 `_dismiss_open_dropdowns` 和 `ActionChains` 临时换成一调用就报错的版本，打了 patch 的测试仍全部通过，确认 patch 打到了下拉代码。
+- 护栏测试用 3 种改坏方式各验证了一次：
+  - mixin 里重复定义本体的方法；
+  - mixin 里写 `AnswerExecutor.xxx`；
+  - 去掉基类。
+
+**拆完后**：最大的是 `record.py`（713 行），其余都不到 500 行。改某个题型的填答时，只需要打开对应的一个文件。
