@@ -1,3 +1,10 @@
+# 仓库统一 LF：提交里本来就全是 LF，这里让工作区也一致（见 docs/plans/2026-12-14_cleanup-03_line-endings.md）。
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.png binary
+*.ico binary
+
 # 启动脚本必须是 LF，否则 macOS 上会报 bad interpreter: /bin/bash^M
 *.sh text eol=lf
 *.command text eol=lf

@@ -1,0 +1,8 @@
+root = true
+
+# 只管换行符，不加 charset / trim_trailing_whitespace 这类会顺手改内容的规则。
+[*]
+end_of_line = lf
+
+[*.{bat,cmd}]
+end_of_line = crlf

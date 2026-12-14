@@ -5,6 +5,7 @@
 - 改完先跑与改动直接相关的测试，再检查 `git diff`，确认没有夹带无关改动，也没有覆盖用户已有的修改。
 - 交付时说清改了什么、实际跑了哪些测试、结果如何。没跑的就写「未运行」和原因；测试失败就写明失败项，不把未验证说成已通过。
 - 涉及数据迁移、批量改文件等难恢复的操作，动手前先说明影响范围和恢复办法；普通小改动不强制写回滚方案。
+- 仓库统一用 LF 换行（`.gitattributes`、`.editorconfig`）。用脚本写文件时用 `Path.write_text(..., encoding='utf-8', newline='\n')` 或 `write_bytes`，不要用不带 `newline` 的 `write_text`（Windows 下会写出 CRLF）。旧工作副本可以运行 `python scripts/normalize_eol.py` 转换。
 
 ## 交接与工作记录
 

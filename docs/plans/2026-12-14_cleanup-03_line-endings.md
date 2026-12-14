@@ -2,7 +2,9 @@
 
 - **日期**：2026-12-14
 - **基线**：`feat/fast-startup-and-study-features` @ `8e34084`
-- **状态**：只有方案，未改代码
+- **状态**：**已完成**（2026-12-14），执行记录见 [交接 2026-12-14_04](../handoff/2026-12-14_04_line-endings-lf.md)。执行时对方案做了两处修正：
+  1. `git add --renormalize .` 会把**所有**已跟踪文件的工作区内容加进暂存区，包括别人未提交的 `GEMINI.md`。实际执行时排除了它：`git add --renormalize -- . ':(exclude)GEMINI.md'`。
+  2. 文件转成 LF 后变短，索引里缓存的大小对不上，`git status` 会把 112 个文件误报为「已修改」（`git diff` 为空）。因此 `scripts/normalize_eol.py` 转换后会对这些文件重新 `git add` 一次：只刷新缓存，索引内容不变。
 - **系列**：[01 巨型函数与超大文件](2026-12-14_cleanup-01_giant-functions.md) → [02 AISolver mixin 的跳转与测试桩](2026-12-14_cleanup-02_solver-mixin-lookup.md) → 本文（03）
 - **建议顺序**：03 → 02 → 01。本文最小，而且和另外两份互不依赖，可以先做。
 - **和拆分的关系**：没有关系。这个问题拆分前就存在，只是这两次修复时顺带遇到。
