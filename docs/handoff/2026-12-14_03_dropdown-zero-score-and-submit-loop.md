@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-14
 - **分支 / 基线提交**：`feat/fast-startup-and-study-features` @ `450ca6a`
-- **工作区状态**：见文末「提交与打包」
+- **工作区状态**：代码已提交并推送 `93faef4`；已重打 exe 并通过 `--smoke-test`
 - **记录人**：Claude
 - **方案来源**：用户提供的 `docs/plans/2026-12-14_dropdown-zero-score-and-submit-loop-fix.md`（未纳入提交）
 
@@ -51,6 +51,7 @@
 - 设置 `UNIPUS_TEST_CHROMEDRIVER` 后 `PYTHONPATH=tests .venv\Scripts\python.exe -m unittest tests.test_dropdown_select tests.test_task_safety tests.test_text_write_fallback`：105 项通过。
 - 全量 `.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"`（已设 `UNIPUS_TEST_CHROMEDRIVER`）：580 项通过（原 559 + 新增 21），无跳过。
 - 无头 Chrome 探针：`opacity: 0` 的已展开菜单 `is_displayed()` 为 `False`、经新逻辑找回后能读出 3 个选项，原生点击透明选项可选中。
+- 重打 exe：先把发布目录 `logs\` 与 `config.json` 备份到 `logs\dist-backup\FastStartup-logs-20261214-dropdown\`，运行 `build_windows.ps1 -DistributionName UnipusAI-Helper-Redo-FastStartup`（构建日志 `logs\build-20261214-dropdown.log`，脚本内 EXE 自检通过）；`config.json` 与备份逐字节一致，`logs\` 已恢复；`QT_QPA_PLATFORM=offscreen` 下 `--smoke-test` 退出码 0、stderr 为空；读 `build\UnipusAI-Helper\PYZ-00.pyz` 确认 `page_scripts`、`answer_executor`、`parser_strategies`、`solver.submit_wait`、`solver.page_flow`、`window_guard` 均含本次新增符号。
 - **未运行**：真实账号实测（见第 5 节）；真实最小化窗口下的下拉交互（`allow_interaction` 沿用 `allow_capture` 已在 12-11 真机探针验证过的还原方式，但没有专门对下拉做真机验证）。
 
 ## 5. 后续注意事项与待办
