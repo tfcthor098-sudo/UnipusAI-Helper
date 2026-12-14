@@ -666,6 +666,11 @@ class PageFlowMixin:
                             if self.executor.execute(q, ans):
                                 success_count += 1
                                 note(q, 'filled', '已填写，等待提交确认。')
+                            elif getattr(self.executor, 'last_text_write_failed', False) is True:
+                                # 答案本身已有，只是写进输入框后回读不一致（执行器已打诊断并试过兜底），
+                                # 重新请求 AI 换一份答案也写不进去，反而白等一轮逐字输入。
+                                note(q, 'unknown', '答案写入输入框后校验不一致。')
+                                print(f"    题目 {q.number} 答案写入后校验不一致，不再重新请求 AI")
                             else:
                                 note(q, 'unknown', '未确认写入成功。')
                                 failed_questions.append(q)

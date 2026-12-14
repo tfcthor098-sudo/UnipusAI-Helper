@@ -61,6 +61,8 @@ class AnswerExecutor:
         self.driver = driver
         self.tts = tts
         self.stop_requested = stop_requested if stop_requested is not None else threading.Event()
+        # 最近一次 execute 是否属于「答案已有，但写进输入框后回读不一致」；上层据此不再重新请求 AI。
+        self.last_text_write_failed = False
         self.apply_config(config)
 
     def apply_config(self, config) -> None:
@@ -93,6 +95,7 @@ class AnswerExecutor:
         }
 
         executor = executors.get(question.q_type, self._fill_unknown)
+        self.last_text_write_failed = False
         return executor(question, answer)
 
     def _fill_single_choice(self, q: Question, answer: str) -> bool:
@@ -1308,6 +1311,7 @@ class AnswerExecutor:
             )
             time.sleep(0.05)
             if not self._fill_text_input_verified(inp, ans):
+                self.last_text_write_failed = True
                 return False
             if q.q_type == QuestionType.MY_VOICE_TEXT:
                 if not self._upload_my_voice_answer_file(q, ans):
@@ -1330,7 +1334,12 @@ class AnswerExecutor:
             return True
 
         if self.typing_interval > 0:
-            return False
+            # 逐字输入已经按学习节奏花完了时间；回读不一致时先留下诊断，再走下面的兜底同步完整答案，
+            # 不能直接判失败——否则只会让上层重新请求 AI、再逐字打一遍，结果照旧。
+            stop = getattr(self, 'stop_requested', None)
+            if stop is not None and stop.is_set():
+                return False
+            print(f"\t逐字输入后回读不一致: {self._describe_text_mismatch(inp, ans)}")
 
         if len(ans) > WebDriverHelper.LONG_TEXT_JS_THRESHOLD:
             try:
@@ -1365,8 +1374,13 @@ class AnswerExecutor:
             except Exception as exc:
                 raise_if_unrecoverable(exc)
 
+        print(f"\t文本写入校验失败: {self._describe_text_mismatch(inp, ans)}")
+        return False
+
+    def _describe_text_mismatch(self, inp, ans: str) -> str:
+        """回读输入框，说明它和期望答案哪里不一样，便于从日志判断是截断、被改写还是没写进去。"""
         try:
-            current = inp.get_attribute('value') or ''
+            current = (inp.get_attribute('value') or '').replace('\r\n', '\n')
         except Exception as exc:
             raise_if_unrecoverable(exc)
             current = ''
@@ -1376,11 +1390,26 @@ class AnswerExecutor:
             raise_if_unrecoverable(exc)
             maxlength = None
         focused = WebDriverHelper._is_element_focused(self.driver, inp)
-        print(
-            f"\t文本写入校验失败: 当前长度={len(current)}, 期望长度={len(ans)}, "
-            f"maxlength={maxlength or '无'}, 已聚焦={focused}"
-        )
-        return False
+        expected = (ans or '').replace('\r\n', '\n')
+        summary = (f"当前长度={len(current)}, 期望长度={len(expected)}, "
+                   f"maxlength={maxlength or '无'}, 已聚焦={focused}")
+        return f"{summary}; {self._text_difference(current.strip(), expected.strip())}"
+
+    @staticmethod
+    def _text_difference(current: str, expected: str, context: int = 20) -> str:
+        if current == expected:
+            return "内容一致"
+        if not current:
+            return "输入框为空"
+        if re.sub(r'\s+', ' ', current) == re.sub(r'\s+', ' ', expected):
+            return "只有空格/换行不同（页面改写了空白）"
+        if expected.startswith(current):
+            return f"页面只保留了前 {len(current)} 字（疑似被截断）"
+        index = next((i for i, (a, b) in enumerate(zip(current, expected)) if a != b),
+                     min(len(current), len(expected)))
+        start = max(0, index - context)
+        return (f"第 {index + 1} 字起不同: 页面{current[start:index + context]!r} "
+                f"/ 答案{expected[start:index + context]!r}")
 
     @staticmethod
     def _input_value_matches(inp, ans: str, *, raise_on_read_error: bool = False) -> bool:
