@@ -1,10 +1,14 @@
 import contextlib
 import io
+import os
 import queue
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from urllib.parse import quote
 
 from selenium.common.exceptions import InvalidSessionIdException, NoSuchElementException, TimeoutException
 
@@ -86,6 +90,19 @@ class TaskCompletionTests(QuietTests):
         self.assertTrue(self.process(solver))
         self.assertTrue(solver.processed_hashes)
 
+    def test_unopenable_dropdown_is_not_sent_back_to_ai_or_submitted(self):
+        solver = solver_stub()
+        solver.parser.parse_all.return_value = ([m.Question(
+            1, 'Select', m.QuestionType.DROPDOWN_SELECT, None, banked_blanks=[{'element': object()}])], '')
+        def menu_never_opens(question, answer):
+            solver.executor.last_dropdown_open_failed = True
+            return False
+        solver.executor.execute.side_effect = menu_never_opens
+        self.assertFalse(self.process(solver))
+        solver._repair_questions.assert_not_called()
+        solver.executor.submit.assert_not_called()
+        self.assertFalse(solver.processed_hashes)
+
     def test_unconfirmed_submit_is_not_complete(self):
         solver = solver_stub()
         solver._wait_for_submit_complete.return_value = False
@@ -162,6 +179,51 @@ class TaskCompletionTests(QuietTests):
             return None
         solver._find_visible_submit_button.side_effect = confirm
         self.assertTrue(m.AISolver._wait_for_submit_complete(solver))
+
+    def test_stuck_confirm_dialog_does_not_hide_finished_submission(self):
+        # 2026-12-14 13:09:47 现场：「确定提交吗？」关不掉，每秒被再点一次，提交按钮其实早已变成「继续学习」。
+        solver = solver_stub()
+        def stuck_dialog():
+            solver._last_dialog_kind = 'confirm'
+            solver._last_dialog_text = '! 本单元仅记录第一次作答的得分，确定提交吗？ 取 消确 定'
+            return True
+        solver._handle_confirm_dialog.side_effect = stuck_dialog
+        solver._find_visible_submit_button.return_value = None
+        self.assertTrue(m.AISolver._wait_for_submit_complete(solver))
+        self.assertEqual(solver._handle_confirm_dialog.call_count, 2)
+
+    def test_confirm_pending_goes_straight_to_completion_check(self):
+        solver = solver_stub()
+        def pending():
+            solver._last_dialog_kind = 'confirm_pending'
+            solver._last_dialog_text = '确定提交吗？'
+            return True
+        solver._handle_confirm_dialog.side_effect = pending
+        solver._find_visible_submit_button.return_value = object()
+        solver.driver.find_element.return_value.text = '提交成功'
+        self.assertTrue(m.AISolver._wait_for_submit_complete(solver))
+        self.assertEqual(solver._handle_confirm_dialog.call_count, 1)
+
+    def test_success_dialog_confirms_submission(self):
+        solver = solver_stub()
+        def success():
+            solver._last_dialog_kind = 'success_dialog'
+            solver._last_dialog_text = '提交成功'
+            return True
+        solver._handle_confirm_dialog.side_effect = success
+        self.assertTrue(m.AISolver._wait_for_submit_complete(solver))
+        solver._find_visible_submit_button.assert_not_called()
+
+    def test_network_success_needs_result_page_as_well(self):
+        net = {'reqCount': 1, 'inFlight': 0, 'gradingPending': False, 'submitSucceeded': True, 'lastError': ''}
+        for body, expected in (('继续学习 作答详情', True), ('Please wait', False)):
+            with self.subTest(body=body):
+                solver = solver_stub()
+                solver._find_visible_submit_button.return_value = object()
+                solver.driver.find_element.return_value.text = body
+                solver.driver.execute_script.side_effect = lambda *args: net if 'Monitor' in args[0] else ''
+                with patch.object(m.time, 'time', side_effect=[0, 0, 19, 19, 19]):
+                    self.assertEqual(m.AISolver._wait_for_submit_complete(solver), expected)
 
     def test_failure_messages_do_not_confirm_submission(self):
         for message in ('Unsuccessful. Not submitted.', '未提交成功', '未保存成功'):
@@ -1230,6 +1292,87 @@ class Issue73ReliabilityTests(QuietTests):
         self.assertIn('确认提交', js_code)
         self.assertIn('提交', js_code)
         self.assertIn('取消', js_code)
+
+    def test_confirm_pending_is_reported_without_waiting(self):
+        solver = solver_stub()
+        solver.driver.execute_script.return_value = {'kind': 'confirm_pending', 'text': '确定提交吗？'}
+        self.assertTrue(m.AISolver._handle_confirm_dialog(solver))
+        self.assertEqual(solver._last_dialog_kind, 'confirm_pending')
+        solver.stop_requested.wait.assert_not_called()
+
+
+CONFIRM_FIXTURE = '''<!doctype html><meta charset="utf-8">
+<div class="ant-modal-wrap"><div class="ant-modal" role="dialog"><div class="ant-modal-content">
+  <div class="ant-modal-body">! 本单元仅记录第一次作答的得分，确定提交吗？</div>
+  <div class="ant-modal-footer"><button class="cancel">取 消</button><button class="ok">确 定</button></div>
+</div></div></div>
+<script>window.clicks = []; document.querySelectorAll('button').forEach((b) =>
+  b.addEventListener('click', () => window.clicks.push(b.className)));</script>'''
+
+
+@unittest.skipUnless(os.environ.get('UNIPUS_TEST_CHROMEDRIVER'),
+                     'Set UNIPUS_TEST_CHROMEDRIVER to run local Chrome fixtures')
+class ConfirmDialogBrowserTests(unittest.TestCase):
+    """在真实 Chrome 里跑 _handle_confirm_dialog 的脚本：脚本语法错误会被静默吞掉，只能这样验。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from selenium import webdriver
+        from selenium.webdriver.chrome.service import Service
+
+        profile = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='unipus-confirm-test-')))
+        options = webdriver.ChromeOptions()
+        for arg in ('--headless=new', f'--user-data-dir={profile}', '--window-size=1000,700',
+                    '--disable-background-networking', '--no-first-run', '--no-default-browser-check'):
+            options.add_argument(arg)
+        if os.environ.get('UNIPUS_TEST_CHROME'):
+            options.binary_location = os.environ['UNIPUS_TEST_CHROME']
+        cls.driver = webdriver.Chrome(
+            service=Service(os.environ['UNIPUS_TEST_CHROMEDRIVER']), options=options)
+        cls.addClassCleanup(cls.driver.quit)
+
+    def setUp(self):
+        html = CONFIRM_FIXTURE
+        for word in ('本单元仅记录第一次作答的得分，确定提交吗？', '取 消', '确 定'):
+            html = html.replace(word, ''.join(f'&#{ord(ch)};' for ch in word))
+        self.driver.get('data:text/html;charset=utf-8,' + quote(html))
+        self.solver = SimpleNamespace(driver=self.driver, _should_stop=lambda: False,
+                                      stop_requested=MagicMock())
+        self.solver.stop_requested.wait.return_value = False
+
+    def handle(self):
+        found = m.AISolver._handle_confirm_dialog(self.solver)
+        return found, self.solver._last_dialog_kind
+
+    def clicks(self):
+        return self.driver.execute_script('return window.clicks;')
+
+    def test_confirm_button_is_not_clicked_again_within_cooldown(self):
+        self.assertEqual(self.handle(), (True, 'confirm'))
+        self.assertEqual(self.handle(), (True, 'confirm_pending'))
+        self.assertEqual(self.clicks(), ['ok'])
+        self.driver.execute_script(
+            "document.querySelector('.ok').__unipusConfirmClickedAt = Date.now() - 5000;")
+        self.assertEqual(self.handle(), (True, 'confirm'))
+        self.assertEqual(self.clicks(), ['ok', 'ok'])
+
+    def test_leaving_or_transparent_dialog_is_ignored(self):
+        for script in ("document.querySelector('.ant-modal').classList.add('ant-zoom-leave', 'ant-zoom-leave-active');",
+                       "document.querySelector('.ant-modal-wrap').style.opacity = '0';"):
+            with self.subTest(script=script):
+                self.setUp()
+                self.driver.execute_script(script)
+                self.assertEqual(self.handle(), (False, None))
+                self.assertEqual(self.clicks(), [])
+
+    def test_success_dialog_is_acknowledged(self):
+        self.driver.execute_script("""
+            document.querySelector('.ant-modal-body').textContent = '提交成功';
+            document.querySelector('.cancel').remove();
+            document.querySelector('.ok').textContent = '我知道了';
+        """)
+        self.assertEqual(self.handle(), (True, 'success_dialog'))
+        self.assertEqual(self.clicks(), ['ok'])
 
 
 if __name__ == '__main__':

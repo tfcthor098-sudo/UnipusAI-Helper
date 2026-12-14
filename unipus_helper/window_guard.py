@@ -407,6 +407,14 @@ class allow_capture:
         return False
 
 
+class allow_interaction(allow_capture):
+    """包住需要页面真正出帧的交互（如下拉菜单）：做法与 allow_capture 相同，静默还原、结束再最小化。
+
+    最小化的 Chrome 不出新帧：原生点击一次要等好几秒，AntD 菜单进场动画停在首帧 opacity: 0，
+    退场动画也走不完。窗口没有最小化时什么都不做。
+    """
+
+
 def switch_to_window(driver, handle):
     with keep_in_background(driver):
         driver.switch_to.window(handle)

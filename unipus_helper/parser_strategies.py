@@ -18,8 +18,8 @@ from unipus_helper.writing_rules import WORD_HINT_PATTERN
 from unipus_helper.page_scripts import (
     CLOZE_DROPDOWN_PLACEHOLDER, DROPDOWN_TRIGGER_SELECTOR, RECORD_BUTTON_SELECTOR, RECORD_ITEMS_JS,
     VOCAB_CARD_JS, VOCAB_READ_ALOUD_SELECTOR, _dismiss_open_dropdowns, _dropdown_option_label,
-    _is_element_visible, _is_selected_css_classes, _open_dropdown_for_trigger, _visible_dropdown_options,
-    find_dropdown_triggers, find_record_buttons, has_visible_dropdown,
+    _is_element_visible, _is_selected_css_classes, _open_dropdown_for_trigger, _resolve_dropdown_trigger,
+    _visible_dropdown_options, find_dropdown_triggers, find_record_buttons, has_visible_dropdown,
 )
 
 
@@ -1362,12 +1362,13 @@ class DropdownSelectStrategy(QuestionParserStrategy):
         return re.sub(r'\s+', ' ', raw).strip()
 
     @staticmethod
-    def _peek_dropdown_options(driver, trigger) -> List[str]:
+    def _peek_dropdown_options(driver, wrapper) -> List[str]:
         options = []
         try:
-            menu = _open_dropdown_for_trigger(driver, trigger)
+            menu = _open_dropdown_for_trigger(
+                driver, _resolve_dropdown_trigger(wrapper), scroll_target=wrapper)
             if menu is not None:
-                for item in _visible_dropdown_options(menu):
+                for item in _visible_dropdown_options(menu, driver):
                     label = _dropdown_option_label(item)
                     if label and label != CLOZE_DROPDOWN_PLACEHOLDER and label not in options:
                         options.append(label)
@@ -1418,8 +1419,12 @@ class DropdownSelectStrategy(QuestionParserStrategy):
                 hidden_div = elem.find_element(By.CSS_SELECTOR, 'div[style*="visibility: hidden"]')
                 option_elems = hidden_div.find_elements(By.TAG_NAME, 'i')
                 for opt in option_elems:
-                    text = opt.text.strip()
-                    if text and text not in options:
+                    # visibility: hidden 里元素的 .text 恒为空串，要读 textContent，否则还得白点开菜单偷看选项。
+                    raw = opt.get_attribute('textContent')
+                    if not isinstance(raw, str) or not raw.strip():
+                        raw = opt.text
+                    text = re.sub(r'\s+', ' ', raw).strip() if isinstance(raw, str) else ''
+                    if text and text != CLOZE_DROPDOWN_PLACEHOLDER and text not in options:
                         options.append(text)
             except:
                 try:

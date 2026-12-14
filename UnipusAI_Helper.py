@@ -84,9 +84,9 @@ from unipus_helper.page_scripts import (  # noqa: F401
     find_dropdown_triggers, has_visible_dropdown, VISIBLE_DROPDOWN_MENU_SELECTOR,
     DROPDOWN_OPTION_SELECTOR, DROPDOWN_OPEN_WAIT_SECONDS, DROPDOWN_POLL_SECONDS,
     VISIBLE_DROPDOWN_MENUS_JS, NEAREST_DROPDOWN_MENU_JS, DISMISS_DROPDOWN_JS, DISPATCH_CLICK_JS,
-    _find_visible_dropdown_menus, _dismiss_open_dropdowns, _wait_new_dropdown_menu,
+    DISPATCH_HOVER_JS, _find_visible_dropdown_menus, _dismiss_open_dropdowns, _wait_new_dropdown_menu,
     _open_dropdown_for_trigger, _normalize_option_text, _visible_dropdown_options,
-    _dropdown_option_label,
+    _dropdown_option_label, _resolve_dropdown_trigger,
 )
 
 

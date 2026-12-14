@@ -22,6 +22,10 @@ class SubmitWaitMixin:
         last_click_elapsed = 0.0
         grading_notified = False
         grace_used = False
+        # 同一弹窗连续命中的次数：确认弹窗关不掉（最小化窗口里退场动画走不完、onOk 还在转圈）时，
+        # 不能一直 continue 跳过下面的完成检查——提交可能早就成功了。
+        last_dialog_text = None
+        same_dialog_hits = 0
 
         while not self._should_stop():
             elapsed = time.time() - start
@@ -34,6 +38,9 @@ class SubmitWaitMixin:
                                 dialog_text = str(getattr(self, '_last_dialog_text', '') or '')[:80]
                                 print(f"   提交被页面拦截（{dialog_text}），保留任务为未完成")
                                 return False
+                            if dialog_kind == 'success_dialog':
+                                print("   检测到提交成功弹窗，提交完成")
+                                return True
                             grace_used = True
                             effective_timeout = elapsed + 8
                             if dialog_kind == 'info_overlay':
@@ -55,10 +62,13 @@ class SubmitWaitMixin:
                 self._last_dialog_text = ''
                 if self._handle_confirm_dialog():
                     dialog_kind = getattr(self, '_last_dialog_kind', None)
+                    dialog_text = str(getattr(self, '_last_dialog_text', '') or '')
                     if dialog_kind == 'validation_error':
-                        dialog_text = str(getattr(self, '_last_dialog_text', '') or '')[:80]
-                        print(f"   提交被页面拦截（{dialog_text}），保留任务为未完成")
+                        print(f"   提交被页面拦截（{dialog_text[:80]}），保留任务为未完成")
                         return False
+                    if dialog_kind == 'success_dialog':
+                        print("   检测到提交成功弹窗，提交完成")
+                        return True
                     if dialog_kind == 'info_overlay':
                         net_state = _read_submit_network_state(self.driver)
                         no_req = net_state is None or (
@@ -69,7 +79,19 @@ class SubmitWaitMixin:
                             if self.executor.submit():
                                 resubmit_count += 1
                                 last_click_elapsed = elapsed
-                    continue
+                    if dialog_kind != 'confirm_pending':
+                        # 冷却中的确认弹窗这次没点，直接往下查；其余弹窗第一次命中先处理弹窗，
+                        # 同一弹窗再次命中就不再跳过完成检查。
+                        if dialog_text == last_dialog_text:
+                            same_dialog_hits += 1
+                        else:
+                            last_dialog_text, same_dialog_hits = dialog_text, 1
+                        if same_dialog_hits < 2:
+                            continue
+                        if same_dialog_hits == 2:
+                            print(f"   同一弹窗反复出现（{dialog_text[:40]}），检查提交是否其实已完成")
+                else:
+                    last_dialog_text, same_dialog_hits = None, 0
                 submit_btn = self._find_visible_submit_button()
                 if submit_btn is None:
                     print(f"   提交按钮已消失，提交完成")
@@ -83,6 +105,12 @@ class SubmitWaitMixin:
                     return True
 
                 net_state = _read_submit_network_state(self.driver)
+                # 提交接口已返回成功、没有在途请求，且页面已切到作答结果：只凭接口不算，必须页面也变了。
+                if (isinstance(net_state, dict) and net_state.get('submitSucceeded') is True
+                        and net_state.get('inFlight', 0) == 0 and not net_state.get('gradingPending')
+                        and re.search(r'继续学习|作答详情', body_text)):
+                    print("   提交接口已返回成功，页面已显示作答结果，提交完成")
+                    return True
                 toast_text = _read_submit_progress_toast(self.driver)
                 grading_active = (
                     (isinstance(net_state, dict)

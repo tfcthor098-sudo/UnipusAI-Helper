@@ -294,33 +294,83 @@ def has_visible_dropdown(driver, root) -> bool:
 
 
 # 只认「当前真正可见」的下拉菜单容器；不再用 [class*="dropdown"] li 这种会命中隐藏残留节点的宽选择器。
+# 旧版播放器的菜单可能不套 .ant-dropdown（自定义 Portal）或放在 Popover 里，也要认得出来；
+# 宽容器（.ant-dropdown 本身、Popover 内容、[role="menu"]）里必须有选项才算菜单。
 VISIBLE_DROPDOWN_MENU_SELECTOR = (
     '.ant-dropdown:not(.ant-dropdown-hidden) .ant-dropdown-menu, '
-    '.ant-select-dropdown:not(.ant-select-dropdown-hidden), [role="listbox"]'
+    '.ant-dropdown:not(.ant-dropdown-hidden), '
+    '.ant-dropdown-menu, '
+    '.ant-select-dropdown:not(.ant-select-dropdown-hidden), '
+    '.ant-popover:not(.ant-popover-hidden) .ant-popover-inner-content, '
+    '[role="listbox"], [role="menu"]'
 )
 DROPDOWN_OPTION_SELECTOR = (
     '.ant-dropdown-menu-item, .ant-select-item-option, [role="option"], li[class*="option"]'
 )
+# 反向回溯只认明确的下拉选项类名；不认 li[class*="option"]，选择题的选项也常这样命名。
+DROPDOWN_STRICT_OPTION_SELECTOR = '.ant-dropdown-menu-item, .ant-select-item-option, [role="option"]'
+DROPDOWN_INNER_TRIGGER_SELECTOR = '.ant-dropdown-trigger, .ant-select-selector, [role="combobox"]'
 DROPDOWN_OPEN_WAIT_SECONDS = 1.5
 DROPDOWN_POLL_SECONDS = 0.15
 
+# arguments: [0] 菜单选择器，[1] 选项选择器，[2] 反向回溯用的明确选项选择器。
+# 不看 opacity：浏览器最小化时进场动画会停在首帧 opacity: 0，菜单其实已经展开；
+# 正在播放退场动画（*-leave / *-leave-active）的菜单视为已关闭。
 VISIBLE_DROPDOWN_MENUS_JS = r"""
-const HIDDEN = /(^|\s)(ant-dropdown-hidden|ant-select-dropdown-hidden)(\s|$)/;
+const MENU_SEL = arguments[0], OPT_SEL = arguments[1], STRICT_OPT_SEL = arguments[2];
+const HIDDEN = /(^|\s)(ant-dropdown-hidden|ant-select-dropdown-hidden|ant-popover-hidden)(\s|$)/;
+const LEAVING = /(^|\s)[\w-]+-leave(-start|-active)?(\s|$)/;
 const cls = (n) => (typeof n.className === 'string' ? n.className : (n.getAttribute('class') || ''));
 const visible = (el) => {
     for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
-        if (HIDDEN.test(cls(n))) return false;
+        const c = cls(n);
+        if (HIDDEN.test(c) || LEAVING.test(c)) return false;
         const cs = getComputedStyle(n);
-        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
     }
     const r = el.getBoundingClientRect();
     return el.getClientRects().length > 0 && r.width > 0 && r.height > 0;
 };
+const STRICT_MENU = '.ant-dropdown-menu, .ant-select-dropdown, [role="listbox"]';
+const LI_MENU = '.ant-dropdown, .ant-popover-inner-content';
+const hasOptions = (el) => Array.from(el.querySelectorAll(OPT_SEL)).some(visible)
+    || (el.matches(LI_MENU) && Array.from(el.querySelectorAll('li')).some(visible));
 const found = [];
-document.querySelectorAll(arguments[0]).forEach((el) => {
-    if (!found.includes(el) && visible(el)) found.push(el);
+document.querySelectorAll(MENU_SEL).forEach((el) => {
+    if (found.includes(el) || !visible(el)) return;
+    if (!el.matches(STRICT_MENU) && !hasOptions(el)) return;
+    found.push(el);
 });
-return found.filter((el) => !found.some((other) => other !== el && other.contains(el)));
+if (!found.length) {
+    // 反向回溯：页面上有可见的下拉选项，但外层容器不是上面任何一种。
+    const BOX = 'ul, ol, [role="menu"], [role="listbox"], [class*="dropdown"], [class*="menu"], '
+        + '[class*="popover"], [class*="select"]';
+    document.querySelectorAll(STRICT_OPT_SEL).forEach((opt) => {
+        const parent = opt.parentElement;
+        if (!parent || !visible(opt)) return;
+        const box = parent.closest(BOX) || parent;
+        if (!found.includes(box)) found.push(box);
+    });
+}
+// 互相嵌套时只留最内层：.ant-dropdown 里有 .ant-dropdown-menu 时取后者，选项都在它里面。
+return found.filter((el) => !found.some((other) => other !== el && el.contains(other)));
+"""
+
+# Selenium 的 is_displayed() 把 opacity: 0 的元素判为不可见。只返回「仅因透明」而被判不可见的元素下标，
+# 用于最小化窗口里进场动画停在首帧时把菜单/选项找回来。
+OPACITY_ONLY_HIDDEN_JS = r"""
+const out = [];
+Array.from(arguments[0] || []).forEach((el, i) => {
+    let transparent = false;
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+        const cs = getComputedStyle(n);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return;
+        if (parseFloat(cs.opacity) < 0.01) transparent = true;
+    }
+    const r = el.getBoundingClientRect();
+    if (transparent && el.getClientRects().length > 0 && r.width > 0 && r.height > 0) out.push(i);
+});
+return out;
 """
 
 # 与触发器距离最近的菜单排在前面（多个新菜单并存时用于绑定当前空）。
@@ -354,34 +404,128 @@ const opts = {bubbles: true, cancelable: true, view: window, clientX: 2, clientY
 return true;
 """
 
-# 后台窗口里原生点击失灵时的兜底：对触发器（优先内部的 .user-answer-text）派发一次完整鼠标点击。
+# 后台窗口里原生点击失灵时的兜底：对触发器（优先内部的 .user-answer-text）派发一次完整的指针 + 鼠标点击。
 DISPATCH_CLICK_JS = r"""
 const trigger = arguments[0];
 const target = trigger.querySelector('.user-answer-text') || trigger;
 const r = target.getBoundingClientRect();
-const opts = {bubbles: true, cancelable: true, view: window, button: 0,
+const base = {bubbles: true, cancelable: true, view: window, button: 0,
               clientX: r.left + r.width / 2, clientY: r.top + r.height / 2};
-['mousedown', 'mouseup', 'click'].forEach((type) => target.dispatchEvent(new MouseEvent(type, opts)));
+const P = window.PointerEvent || MouseEvent;
+const pointer = {pointerId: 1, pointerType: 'mouse', isPrimary: true};
+const fire = (Ctor, type, extra) => {
+    const opts = Object.assign({}, base, extra);
+    try { target.dispatchEvent(new Ctor(type, opts)); }
+    catch (_) { target.dispatchEvent(new MouseEvent(type, opts)); }
+};
+fire(P, 'pointerdown', Object.assign({buttons: 1}, pointer));
+fire(MouseEvent, 'mousedown', {buttons: 1});
+fire(P, 'pointerup', Object.assign({buttons: 0}, pointer));
+fire(MouseEvent, 'mouseup', {buttons: 0});
+fire(MouseEvent, 'click', {buttons: 0});
 return true;
 """
+
+# 悬停触发型菜单（AntD <Dropdown trigger={['hover']}>）：模拟鼠标从窗口外移到触发器上。
+# over 冒泡一次（React 的 onMouseEnter 由它合成），enter 从外到内逐层派发（原生 enter 不冒泡）。
+DISPATCH_HOVER_JS = r"""
+const trigger = arguments[0];
+const target = trigger.querySelector('.user-answer-text') || trigger;
+const r = target.getBoundingClientRect();
+const base = {cancelable: true, view: window, relatedTarget: null,
+              clientX: r.left + r.width / 2, clientY: r.top + r.height / 2};
+const P = window.PointerEvent || MouseEvent;
+const pointer = {pointerId: 1, pointerType: 'mouse', isPrimary: true};
+const chain = [];
+for (let n = target; n && n.nodeType === 1 && n !== document.body && chain.length < 4; n = n.parentElement) {
+    chain.unshift(n);
+}
+const fire = (el, Ctor, type, extra) => {
+    const opts = Object.assign({}, base, extra);
+    try { el.dispatchEvent(new Ctor(type, opts)); }
+    catch (_) { el.dispatchEvent(new MouseEvent(type, opts)); }
+};
+fire(target, P, 'pointerover', Object.assign({bubbles: true}, pointer));
+chain.forEach((n) => fire(n, P, 'pointerenter', Object.assign({bubbles: false}, pointer)));
+fire(target, MouseEvent, 'mouseover', {bubbles: true});
+chain.forEach((n) => fire(n, MouseEvent, 'mouseenter', {bubbles: false}));
+fire(target, MouseEvent, 'mousemove', {bubbles: true});
+return true;
+"""
+
+
+# 打不开/选不中时的现场快照：wrapper、trigger 的类名与尺寸，页面上下拉相关节点的数量与前几个样本，
+# 用来区分「根本没展开」和「展开了但选择器/透明度没对上」。
+DROPDOWN_DIAGNOSE_JS = r"""
+const wrapper = arguments[0], trigger = arguments[1];
+const cls = (n) => String((typeof n.className === 'string' ? n.className : n.getAttribute('class')) || '').trim();
+const brief = (n) => {
+    if (!n || n.nodeType !== 1) return '无';
+    const c = cls(n).split(/\s+/).filter(Boolean).slice(0, 3).join('.');
+    const r = n.getBoundingClientRect();
+    return n.tagName.toLowerCase() + (c ? '.' + c : '') + '(' + Math.round(r.width) + 'x' + Math.round(r.height) + ')';
+};
+const HIDDEN = /(^|\s)[\w-]*-hidden(\s|$)/;
+const nodes = Array.from(document.querySelectorAll(
+    '.ant-dropdown, .ant-dropdown-menu, .ant-select-dropdown, .ant-popover, [class*="dropdown"], .ant-dropdown-menu-item'
+)).filter((n) => !n.matches('.ant-dropdown-trigger') && !n.closest('.scoop-select-wrapper'));
+const shown = nodes.filter((n) => !HIDDEN.test(cls(n)) && !n.closest('[class*="-hidden"]'));
+const sample = (n) => {
+    const cs = getComputedStyle(n);
+    const text = (n.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 20);
+    return brief(n) + ' d=' + cs.display + ' v=' + cs.visibility + ' o=' + cs.opacity + " '" + text + "'";
+};
+const picked = (shown.length ? shown : nodes).slice(0, 3).map(sample);
+return 'wrapper=' + brief(wrapper) + ' trigger=' + brief(trigger) + '；下拉相关节点 ' + nodes.length
+    + ' 个（非 hidden ' + shown.length + ' 个）' + (picked.length ? '；样本: ' + picked.join(' | ') : '');
+"""
+
+
+def _rescue_transparent(driver, elements: List[Any]) -> List[Any]:
+    """从 is_displayed() 为 False 的元素里找回「只是 opacity: 0」的那些；查不了时返回空列表。"""
+    if driver is None or not elements:
+        return []
+    try:
+        indices = driver.execute_script(OPACITY_ONLY_HIDDEN_JS, elements)
+    except Exception:
+        return []
+    if not isinstance(indices, list):
+        return []
+    return [elements[i] for i in indices
+            if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(elements)]
 
 
 def _find_visible_dropdown_menus(driver) -> Optional[List[Any]]:
     """返回当前真正可见的下拉菜单；浏览器无法执行检测脚本时返回 None（与「没有菜单」区分）。"""
     try:
-        menus = driver.execute_script(VISIBLE_DROPDOWN_MENUS_JS, VISIBLE_DROPDOWN_MENU_SELECTOR)
+        menus = driver.execute_script(VISIBLE_DROPDOWN_MENUS_JS, VISIBLE_DROPDOWN_MENU_SELECTOR,
+                                      DROPDOWN_OPTION_SELECTOR, DROPDOWN_STRICT_OPTION_SELECTOR)
     except Exception:
         return None
     if not isinstance(menus, list):
         return None
-    visible = []
+    visible, hidden = [], []
     for menu in menus:
         try:
-            if menu.is_displayed():
-                visible.append(menu)
+            (visible if menu.is_displayed() else hidden).append(menu)
         except Exception:
             continue
+    if not visible and hidden:
+        # 检测脚本已排除隐藏/退场/零尺寸；Selenium 仍说不可见，多半是进场动画停在 opacity: 0。
+        visible = _rescue_transparent(driver, hidden)
     return visible
+
+
+def _resolve_dropdown_trigger(wrapper):
+    """下拉空真正响应点击的元素：优先内部触发器，其次显示文字，最后才是外层容器本身。"""
+    for selector in (DROPDOWN_INNER_TRIGGER_SELECTOR, '.user-answer-text'):
+        try:
+            found = wrapper.find_elements(By.CSS_SELECTOR, selector)
+        except Exception:
+            continue
+        if isinstance(found, list) and found:
+            return found[0]
+    return wrapper
 
 
 def _dismiss_open_dropdowns(driver, timeout: float = 0.6) -> bool:
@@ -412,8 +556,10 @@ def _dismiss_open_dropdowns(driver, timeout: float = 0.6) -> bool:
 
 
 def _wait_new_dropdown_menu(driver, trigger, before: List[Any],
-                            timeout: float = DROPDOWN_OPEN_WAIT_SECONDS):
-    """等待点击后新出现的可见菜单；有多个时取离触发器最近的。超时返回 None。"""
+                            timeout: Optional[float] = None):
+    """等待点击后新出现的可见菜单；有多个时取离触发器最近的。超时返回 None；timeout=0 只查一次。"""
+    if timeout is None:
+        timeout = DROPDOWN_OPEN_WAIT_SECONDS
     deadline = time.monotonic() + timeout
     while True:
         menus = _find_visible_dropdown_menus(driver)
@@ -436,7 +582,8 @@ def _wait_new_dropdown_menu(driver, trigger, before: List[Any],
 def _open_dropdown_for_trigger(driver, trigger, scroll_target=None):
     """打开 trigger 对应的下拉菜单并返回该菜单；打不开或无法检测时返回 None。
 
-    依次尝试 trigger.click()、ActionChains 点击、JS 鼠标事件，任一策略弹出新菜单即停。
+    依次尝试 trigger.click()、ActionChains 点击、JS 指针/鼠标点击、JS 悬停（hover 触发型菜单），
+    任一策略弹出新菜单即停。换下一种方式前先确认菜单仍未出现，免得把动画慢、刚展开的菜单再点一次关掉。
     """
     try:
         driver.execute_script(
@@ -453,11 +600,17 @@ def _open_dropdown_for_trigger(driver, trigger, scroll_target=None):
         lambda: trigger.click(),
         lambda: ActionChains(driver).move_to_element(trigger).click().perform(),
         lambda: driver.execute_script(DISPATCH_CLICK_JS, trigger),
+        lambda: driver.execute_script(DISPATCH_HOVER_JS, trigger),
     )
-    for opener in openers:
+    for index, opener in enumerate(openers):
+        if index:
+            menu = _wait_new_dropdown_menu(driver, trigger, before, timeout=0)
+            if menu is not None:
+                return menu
         try:
             opener()
         except Exception:
+            # 这种方式本身报错（如元素不可交互），不空等，直接换下一种。
             continue
         menu = _wait_new_dropdown_menu(driver, trigger, before)
         if menu is not None:
@@ -471,18 +624,22 @@ def _normalize_option_text(text: str) -> str:
     return re.sub(r'\s+', ' ', (text or '').replace('\u00a0', ' ')).strip().casefold()
 
 
-def _visible_dropdown_options(menu) -> List[Any]:
+def _visible_dropdown_options(menu, driver=None) -> List[Any]:
+    """菜单里的可见选项；传入 driver 时，进场动画停在 opacity: 0 的选项也算可见。"""
     try:
         options = menu.find_elements(By.CSS_SELECTOR, DROPDOWN_OPTION_SELECTOR)
     except Exception:
         return []
-    visible = []
+    visible, hidden = [], []
     for option in options if isinstance(options, list) else []:
         try:
-            if option.is_displayed() and option not in visible:
-                visible.append(option)
+            if option in visible or option in hidden:
+                continue
+            (visible if option.is_displayed() else hidden).append(option)
         except Exception:
             continue
+    if not visible and hidden:
+        visible = _rescue_transparent(driver, hidden)
     return visible
 
 

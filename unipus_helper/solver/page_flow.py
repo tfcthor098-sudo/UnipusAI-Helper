@@ -673,6 +673,10 @@ class PageFlowMixin:
                                 # 重新请求 AI 换一份答案也写不进去，反而白等一轮逐字输入。
                                 note(q, 'unknown', '答案写入输入框后校验不一致。')
                                 print(f"    题目 {q.number} 答案写入后校验不一致，不再重新请求 AI")
+                            elif getattr(self.executor, 'last_dropdown_open_failed', False) is True:
+                                # 下拉菜单打不开是页面交互问题，换一份答案也选不上；本页不提交、任务保留未完成。
+                                note(q, 'unknown', '下拉菜单打不开，未能选上答案。')
+                                print(f"    题目 {q.number} 下拉菜单打不开，不再重新请求 AI")
                             else:
                                 note(q, 'unknown', '未确认写入成功。')
                                 failed_questions.append(q)
@@ -1069,19 +1073,35 @@ class PageFlowMixin:
                 const styleVisible = el => {
                     if (!el) return false;
                     const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-                    return !style || (style.display !== 'none' && style.visibility !== 'hidden');
+                    return !style || (style.display !== 'none' && style.visibility !== 'hidden'
+                        && style.opacity !== '0');
                 };
+                // 正在播放退场动画的弹窗（浏览器最小化时动画走不完，会一直留在页面上）视为已关闭。
+                const LEAVING = /(^|\\s)[\\w-]*(?:zoom|fade|move-up|slide-up)-leave(?:-start|-active)?(\\s|$)/;
+                const leaving = el => {
+                    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+                        const c = typeof n.className === 'string' ? n.className : (n.getAttribute('class') || '');
+                        if (LEAVING.test(c)) return true;
+                        if (n.classList && n.classList.contains('ant-modal-wrap')) break;
+                    }
+                    return false;
+                };
+                const wrapOf = el => typeof el.closest === 'function' ? el.closest('.ant-modal-wrap') : null;
                 const vis = el => {
-                    if (!el) return false;
-                    if (el.getClientRects && el.getClientRects().length) return true;
-                    const wrap = typeof el.closest === 'function' ? el.closest('.ant-modal-wrap') : null;
-                    return !!(wrap && styleVisible(wrap) && styleVisible(el));
+                    if (!el || leaving(el)) return false;
+                    const wrap = wrapOf(el);
+                    if (wrap && (!styleVisible(wrap) || leaving(wrap))) return false;
+                    if (el.getClientRects && el.getClientRects().length) return styleVisible(el);
+                    return !!(wrap && styleVisible(el));
                 };
                 const containers = [...document.querySelectorAll(
                     '[role="dialog"], .ant-modal, .ant-modal-confirm, [class*="modal"], [class*="dialog"]'
                 )].filter(el => vis(el) && !el.classList.contains('ant-modal-mask'));
                 if (!containers.length) return null;
 
+                // 同一个「确定提交吗？」按钮 3 秒内不再连点：弹窗只是关得慢时，连点会重复发提交请求。
+                const COOLDOWN_MS = 3000;
+                const now = Date.now();
                 for (let i = containers.length - 1; i >= 0; i--) {
                     const modal = containers[i];
                     const modalText = clean(modal.innerText);
@@ -1090,9 +1110,20 @@ class PageFlowMixin:
                     const isValidationError = /还有.*没有作答|请完成后提交|请先作答|字数不足|不能少于|请先上传/.test(modalText);
                     const isInfoOverlay = /本单元学习时间|学习截止时间已过|是否必修/.test(modalText) ||
                         !!modal.querySelector('.system-info-cloud-ok-button');
+                    // 成功提示按整个弹窗的文字判断（内层页脚只有「我知道了」，单看它认不出来）。
+                    const root = modal.closest('.ant-modal, [role="dialog"]') || modal;
+                    const rootText = clean(root.innerText);
+                    const isSuccess = !isValidationError && !/确定提交吗|取消|取 消/.test(rootText) &&
+                        (/(?<!未)(?:提交成功|保存成功|已提交)/.test(rootText) || /^成功$/.test(rootText));
 
                     const btns = [...modal.querySelectorAll('button, a.btn, .btn, a')].filter(vis);
                     let target = null;
+                    if (isSuccess) {
+                        const okBtns = [...root.querySelectorAll('button, a.btn, .btn')].filter(vis);
+                        target = okBtns.find(b => /我知道了|确定|确认|ok/i.test(clean(b.innerText))) || okBtns[0];
+                        if (target) target.click();
+                        return {kind: 'success_dialog', text: rootText.slice(0, 120)};
+                    }
                     if (isValidationError || isInfoOverlay) {
                         target = btns.find(b => b.classList && b.classList.contains('system-info-cloud-ok-button')) ||
                             btns.find(b => /我知道了|确定|确认|ok/i.test(clean(b.innerText))) ||
@@ -1114,6 +1145,11 @@ class PageFlowMixin:
                             }
                         }
                         if (target) {
+                            const clickedAt = Number(target.__unipusConfirmClickedAt || 0);
+                            if (clickedAt && now - clickedAt < COOLDOWN_MS) {
+                                return {kind: 'confirm_pending', text: modalText.slice(0, 120)};
+                            }
+                            target.__unipusConfirmClickedAt = now;
                             target.click();
                             return {kind: 'confirm', text: modalText.slice(0, 120)};
                         }
@@ -1124,7 +1160,8 @@ class PageFlowMixin:
             if isinstance(res, dict) and res.get('kind'):
                 self._last_dialog_kind = res['kind']
                 self._last_dialog_text = res.get('text', '')
-                if self.stop_requested.wait(1):
+                # 冷却中的确认弹窗这次没有点击，不必等它关闭，交给调用方继续检查提交是否已完成。
+                if res['kind'] != 'confirm_pending' and self.stop_requested.wait(1):
                     return False
                 return True
         except Exception:

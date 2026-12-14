@@ -20,11 +20,12 @@ from unipus_helper.question_models import QuestionType, Question
 from unipus_helper.text_rules import (
     CJK_CHAR_PATTERN, is_expression_bank_question, trim_partial_translation_answer, _is_redo_label,
 )
+from unipus_helper import window_guard
 from unipus_helper.page_scripts import (
-    CLOZE_DROPDOWN_PLACEHOLDER, DROPDOWN_POLL_SECONDS, _find_visible_dropdown_menus,
+    CLOZE_DROPDOWN_PLACEHOLDER, DROPDOWN_POLL_SECONDS, DROPDOWN_DIAGNOSE_JS, _find_visible_dropdown_menus,
     _dismiss_open_dropdowns, _open_dropdown_for_trigger, _normalize_option_text, _visible_dropdown_options,
-    _dropdown_option_label, VOCAB_CARD_JS, VOCAB_NEXT_JS, record_button_selectors, find_record_buttons,
-    RECORD_MIC_JS, RECORD_ROW_STATE_JS, ORAL_ALOUD_STATE_JS,
+    _dropdown_option_label, _resolve_dropdown_trigger, VOCAB_CARD_JS, VOCAB_NEXT_JS, record_button_selectors,
+    find_record_buttons, RECORD_MIC_JS, RECORD_ROW_STATE_JS, ORAL_ALOUD_STATE_JS,
 )
 from unipus_helper.web_helper import Selectors, WebDriverHelper, raise_if_unrecoverable
 from unipus_helper.tts import TTSEngine
@@ -64,6 +65,8 @@ class AnswerExecutor:
         self.stop_requested = stop_requested if stop_requested is not None else threading.Event()
         # 最近一次 execute 是否属于「答案已有，但写进输入框后回读不一致」；上层据此不再重新请求 AI。
         self.last_text_write_failed = False
+        # 最近一次 execute 是否属于「下拉菜单打不开」（AI 答案没问题，是页面交互失败）；上层据此不再重新请求 AI。
+        self.last_dropdown_open_failed = False
         self.apply_config(config)
 
     def apply_config(self, config) -> None:
@@ -97,6 +100,7 @@ class AnswerExecutor:
 
         executor = executors.get(question.q_type, self._fill_unknown)
         self.last_text_write_failed = False
+        self.last_dropdown_open_failed = False
         return executor(question, answer)
 
     def _fill_single_choice(self, q: Question, answer: str) -> bool:
@@ -1972,20 +1976,27 @@ class AnswerExecutor:
         return _open_dropdown_for_trigger(self.driver, trigger, scroll_target=select_wrapper)
 
     @staticmethod
-    def _dropdown_display_text(select_wrapper) -> str:
+    def _dropdown_display_state(select_wrapper) -> Tuple[bool, str]:
+        """(是否读得到展示节点, 当前显示文本)。读不到节点（如 MagicMock）时第一项为 False。"""
         try:
             elems = select_wrapper.find_elements(
                 By.CSS_SELECTOR, '.user-answer-text, .ant-select-selection-item')
         except Exception:
-            return ''
-        for elem in elems if isinstance(elems, list) else []:
+            return False, ''
+        if not isinstance(elems, list) or not elems:
+            return False, ''
+        for elem in elems:
             try:
                 text = elem.text
             except Exception:
                 continue
             if isinstance(text, str) and text.strip():
-                return re.sub(r'\s+', ' ', text).strip()
-        return ''
+                return True, re.sub(r'\s+', ' ', text).strip()
+        return True, ''
+
+    @staticmethod
+    def _dropdown_display_text(select_wrapper) -> str:
+        return AnswerExecutor._dropdown_display_state(select_wrapper)[1]
 
     @staticmethod
     def _pick_dropdown_option(options, target_text: str, option_index: int):
@@ -2042,7 +2053,7 @@ class AnswerExecutor:
             result['detectable'] = _find_visible_dropdown_menus(self.driver) is not None
             return result
         result['menu'] = menu
-        options = _visible_dropdown_options(menu)
+        options = _visible_dropdown_options(menu, self.driver)
         result['options'] = options
         option, label = self._pick_dropdown_option(options, target_text, option_index)
         if option is None or not self._click_dropdown_option(option):
@@ -2050,6 +2061,7 @@ class AnswerExecutor:
             return result
         print(f"         点击选项: {label[:20]}")
         verify_text = target_text or label
+        result['verify_text'] = verify_text
         ok, displayed = self._wait_dropdown_display(
             select_wrapper, verify_text, self.DROPDOWN_VERIFY_SECONDS)
         if not ok:
@@ -2065,7 +2077,7 @@ class AnswerExecutor:
         result['status'] = 'selected' if ok else 'not_reflected'
         return result
 
-    def _log_dropdown_failure(self, select_wrapper, last: Dict[str, Any]) -> None:
+    def _log_dropdown_failure(self, select_wrapper, last: Dict[str, Any], trigger=None) -> None:
         menus = _find_visible_dropdown_menus(self.driver)
         labels = []
         for option in (last.get('options') or [])[:10]:
@@ -2075,16 +2087,49 @@ class AnswerExecutor:
         print(f"         诊断: 可见菜单 {len(menus) if menus is not None else '未知'} 个；"
               f"本空菜单选项 {labels or '无'}；"
               f"当前显示 '{self._dropdown_display_text(select_wrapper)[:40]}'")
+        try:
+            snapshot = self.driver.execute_script(
+                DROPDOWN_DIAGNOSE_JS, select_wrapper,
+                trigger if trigger is not None else select_wrapper)
+        except Exception:
+            snapshot = None
+        if isinstance(snapshot, str) and snapshot:
+            print(f"         诊断 DOM: {snapshot[:400]}")
+
+    def _verify_dropdown_blanks(self, checks: List[Tuple[int, Any, str]]) -> bool:
+        """整题最终回读：每空此刻都要真的显示目标选项，否则拒绝提交。
+
+        读不到展示节点（MagicMock、页面结构不同）时不拦截，逐空校验已经确认过。
+        """
+        for index, wrapper, verify_text in checks:
+            readable, displayed = self._dropdown_display_state(wrapper)
+            if not readable:
+                continue
+            shown = _normalize_option_text(displayed)
+            target = _normalize_option_text(verify_text)
+            if (not shown or shown == CLOZE_DROPDOWN_PLACEHOLDER
+                    or (target and target not in shown)):
+                print(f"      空{index + 1} 最终回读校验失败，当前显示 '{displayed[:30]}'，拒绝提交")
+                return False
+        return True
 
     def _fill_dropdown_select(self, q: Question, answer: str) -> bool:
+        self.last_dropdown_open_failed = False
         answers = self._parse_banked_answer(answer, len(q.banked_blanks))
         if (not q.banked_blanks or len(answers) != len(q.banked_blanks)
                 or not all(answer.strip() for answer in answers)):
             return False
         print(f"      解析答案: {answers}")
         print(f"      填空数量: {len(q.banked_blanks)}")
+        # 浏览器最小化时原生点击极慢、菜单进场动画停在首帧；作答期间静默还原窗口
+        # （全透明、鼠标穿透、置底、不抢焦点），结束后再最小化回去。窗口没最小化时什么都不做。
+        with window_guard.allow_interaction(self.driver):
+            return self._fill_dropdown_blanks(q, answers)
 
+    def _fill_dropdown_blanks(self, q: Question, answers: List[str]) -> bool:
         success_count = 0
+        open_failed = False
+        checks: List[Tuple[int, Any, str]] = []
 
         for i, (blank, ans) in enumerate(zip(q.banked_blanks, answers)):
             if not ans:
@@ -2098,16 +2143,7 @@ class AnswerExecutor:
                     print(f"      空{i + 1}: '{ans}'")
                 select_wrapper = blank['element']
                 target_text = expected or (ans if option_index < 0 else "")
-
-                trigger = select_wrapper
-                try:
-                    found = select_wrapper.find_elements(
-                        By.CSS_SELECTOR,
-                        '.ant-dropdown-trigger, .ant-select-selector, [role="combobox"]')
-                    if isinstance(found, list) and found:
-                        trigger = found[0]
-                except Exception:
-                    pass
+                trigger = _resolve_dropdown_trigger(select_wrapper)
 
                 selected = False
                 last: Dict[str, Any] = {}
@@ -2136,16 +2172,19 @@ class AnswerExecutor:
 
                 if not selected:
                     if last.get('detectable', True):
-                        self._log_dropdown_failure(select_wrapper, last)
+                        self._log_dropdown_failure(select_wrapper, last, trigger)
                     if last.get('status') == 'not_reflected':
                         print(f"         视觉反馈异常，文本: {last['displayed'][:20]}")
                     display_value = target_text
                     if display_value:
                         print("         尝试备选方案")
                         selected = self._force_select_by_js(select_wrapper, display_value)
+                    if not selected and last.get('status') == 'menu_missing':
+                        open_failed = True
 
                 if selected:
                     success_count += 1
+                    checks.append((i, select_wrapper, last.get('verify_text') or target_text))
 
             except Exception as e:
                 print(f"        处理空{i + 1}失败: {str(e)[:50]}")
@@ -2156,7 +2195,12 @@ class AnswerExecutor:
                 except Exception:
                     pass
 
-        return success_count == len(q.banked_blanks)
+        if success_count != len(q.banked_blanks):
+            if open_failed:
+                self.last_dropdown_open_failed = True
+                print("      下拉菜单打不开，本题未选上，不会提交")
+            return False
+        return self._verify_dropdown_blanks(checks)
 
     def _fill_listening_fill_in(self, q: Question, answer: str) -> bool:
         answers = self._parse_banked_answer(answer, len(q.inputs))
@@ -2248,6 +2292,11 @@ class AnswerExecutor:
         return answer
 
     def _force_select_by_js(self, select_wrapper, value: str) -> bool:
+        """兜底：沿 React Fiber 找到 onChange 直接调用；只有 React 自己把显示文本更新成目标选项才算选上。
+
+        绝不手工改写 .user-answer-text 或选中样式：那样回读必然「成功」，页面实际却没选上，
+        提交后整题 0 分（2026-12-14 Skill sharpening 下拉题事故）。
+        """
         try:
             js = """
             var wrapper = arguments[0];
@@ -2260,36 +2309,35 @@ class AnswerExecutor:
                 trigger.dispatchEvent(new Event(eventType, { bubbles: true, cancelable: true }));
             });
 
-            var textElem = wrapper.querySelector('.user-answer-text');
-            if (textElem) {
-                textElem.innerHTML = '<p>' + value + '</p>';
-                textElem.textContent = value;
-            }
-
-            trigger.classList.remove('empty');
-            trigger.classList.add('selected');
-
+            // 不碰显示文本和选中样式：是否真的选上，只看 React 有没有自己重新渲染。
             var reactKey = Object.keys(trigger).find(k => k.startsWith('__react'));
             if (reactKey) {
                 var fiber = trigger[reactKey];
                 while (fiber) {
-                   if (fiber.memoizedProps && fiber.memoizedProps.onChange) {
-                    fiber.memoizedProps.onChange(value);
-                    return 'react_onChange_triggered';
+                    if (fiber.memoizedProps && fiber.memoizedProps.onChange) {
+                        fiber.memoizedProps.onChange(value);
+                        return 'react_onChange_triggered';
+                    }
+                    fiber = fiber.return || fiber._debugOwner;
                 }
-                fiber = fiber.return || fiber._debugOwner;
             }
-        }
-
-        return false;
-        """
+            return false;
+            """
 
             result = self.driver.execute_script(js, select_wrapper, value)
             print(f"        JS强制设置结果: {result}")
+            if result != 'react_onChange_triggered':
+                return False
 
             time.sleep(0.3)
             text_elem = select_wrapper.find_element(By.CSS_SELECTOR, '.user-answer-text')
-            return result == 'react_onChange_triggered' and value.lower() in text_elem.text.lower()
+            raw = text_elem.text if isinstance(text_elem.text, str) else ''
+            shown = _normalize_option_text(raw)
+            target = _normalize_option_text(value)
+            if shown and shown != CLOZE_DROPDOWN_PLACEHOLDER and target and target in shown:
+                return True
+            print(f"        JS兜底后页面仍显示 '{raw.strip()[:20]}'，未真正选上")
+            return False
 
         except Exception as e:
             print(f"        JS强制设置失败: {str(e)[:50]}")
