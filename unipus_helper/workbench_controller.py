@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 from dataclasses import replace as dataclass_replace
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 from . import app_runtime
@@ -23,6 +24,7 @@ from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
 from .homework import (answer_homework, is_homework_task, is_submitted_homework, read_homework_scores,
                        scan_homework)
+from .paths import PROJECT_ROOT
 from .log_sections import (build_incident_report, classify_section, environment_lines,
                            resolve_section, scrub_paths, section_title)
 from .task_grading import (confirm_task_score, keeps_confirmed_score, refresh_score_display, selectable_task,
@@ -331,25 +333,50 @@ class WorkbenchController(CourseCatalogMixin):
         except Exception:  # noqa: BLE001
             pass  # 生成诊断报告失败不能影响主流程
 
-    def _render_incident(self, incident):
+    def _progress_text(self):
+        return (f"已处理 {getattr(self, '_completed', 0)}/{getattr(self, '_total', 0)}，"
+                f"新完成 {getattr(self, '_newly_completed', 0)}，跳过 {getattr(self, '_skipped', 0)}；"
+                f"已扫描任务 {len(getattr(self, '_tasks', ()))} 项，"
+                f"当前勾选 {len(getattr(self, '_selected', ()))} 项")
+
+    def _environment_lines(self):
         config = getattr(self.bot, "config", None) or getattr(getattr(self, "solver", None), "config", None)
-        progress = (f"已处理 {getattr(self, '_completed', 0)}/{getattr(self, '_total', 0)}，"
-                    f"新完成 {getattr(self, '_newly_completed', 0)}，跳过 {getattr(self, '_skipped', 0)}；"
-                    f"已扫描任务 {len(getattr(self, '_tasks', ()))} 项，"
-                    f"当前勾选 {len(getattr(self, '_selected', ()))} 项")
+        return environment_lines(config, getattr(self, "driver", None), getattr(self, "_globals", {}))
+
+    def log_file_path(self):
+        """当前写入的详细日志文件（ucampus_*.log）；没有文件日志时返回空字符串。"""
+        log_file = ""
+        for handler in getattr(getattr(self, "logger", None), "handlers", ()):
+            name = str(getattr(handler, "baseFilename", ""))
+            if "ucampus_" in name:
+                log_file = name
+        return log_file
+
+    def logs_directory(self):
+        log_file = self.log_file_path()
+        return Path(log_file).parent if log_file else Path(PROJECT_ROOT) / "logs"
+
+    def diagnostic_context(self):
+        """AI 排查包用的环境、进度、状态与日志文件位置（已脱敏）。"""
+        with self._lock:
+            clean = lambda text: scrub_paths(self._redact(text))  # noqa: E731
+            return {
+                "environment": [clean(line) for line in self._environment_lines()],
+                "progress": clean(self._progress_text()),
+                "status": clean(getattr(self, "_status", "") or ""),
+                "operation": getattr(self, "_operation", None),
+                "version": self._globals.get("APP_VERSION", ""),
+                "log_file": clean(self.log_file_path()),
+            }
+
+    def _render_incident(self, incident):
         entry_id = incident["_entry"]["id"]
         plain = [row for row in getattr(self, "_logs", []) if not row.get("incidentId")]
         recent = [row for row in plain if row["id"] < entry_id][-30:] + \
                  [row for row in plain if row["id"] > entry_id][:10]
-        log_file = ""
-        for handler in getattr(self.logger, "handlers", ()):
-            name = str(getattr(handler, "baseFilename", ""))
-            if "ucampus_" in name:
-                log_file = name
         report = build_incident_report(
-            incident, environment=environment_lines(config, getattr(self, "driver", None),
-                                                    getattr(self, "_globals", {})),
-            progress=progress, recent=recent, log_file=log_file)
+            incident, environment=self._environment_lines(),
+            progress=self._progress_text(), recent=recent, log_file=self.log_file_path())
         return scrub_paths(self._redact(report))
 
     def _drain_captured_exceptions(self):

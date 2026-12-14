@@ -59,6 +59,8 @@ UnipusAI_Helper.py (__main__)
 | `unipus_helper/accounts.py` | 「账号管理」保存的账号（账号、密码、备注）读写、校验与旧版 `config.json` 账号一次性导入 | 账号保存、去重、导入问题 |
 | `unipus_helper/native_ui.py` | 配置读写与校验、Qt 模型、Python/QML 桥接、原生窗口启动 | 配置保存、界面状态与后端不同步、Qt 启动问题 |
 | `unipus_helper/workbench_controller.py` | 工作台状态、任务选择、异步扫描/执行、停止/重启、日志与脱敏 | 任务调度、停止后续跑、状态/日志不一致、浏览器重启 |
+| `unipus_helper/log_sections.py` | 日志五个分区与归类、按区/所选/单行/上下文/时间线复制格式、文本模式纯文本、AI 排查包（`format_ai_diagnostic_bundle`，超长时按「最新 → 错误窗口 → 开头 → 提醒窗口」裁剪）、异常诊断报告 | 日志进错分区、复制内容或排查包格式不对 |
+| `unipus_helper/qml/LogView.qml` 等日志组件 | `LogView`（列表：框选、行尾悬停复制、右键菜单）、`LogTextPane`（文本模式：有选区或不在底部时不覆写，只提示刷新）、`LogMenu`/`LogMenuItem`/`LogMenuSeparator`（暗色菜单）、`IconButton`；工具栏的列表/文本切换与分裂复制按钮在 `Main.qml`，按宽度分档（`logToolsTier`） | 日志复制交互、工具栏溢出 |
 | `unipus_helper/homework.py` | 「我的作业」：待作答/批阅中/已批阅三个列表扫描、通过平台列表接口读取状态与分数（接口不可用时退回读卡片）、打开作答页（新标签页）、按平台弹窗确认提交；答题复用 `AISolver._process_current_tab_content()`，经 `_page_submit_override` 换成作业专用提交 | 作业扫不到、打不开、提交弹窗没处理 |
 | `unipus_helper/course_catalog.py` | 扫描课程目录、单元切换、任务状态和目录 DOM 读取 | 扫描不到课/任务、单元切换错误、课程目录结构变化 |
 | `unipus_helper/task_grading.py` | 将学习记录匹配到扫描任务，汇总计分、得分、进度及筛选条件 | 计分/得分/进度显示不正确，计分任务筛选异常 |
@@ -202,7 +204,7 @@ UnipusAI_Helper.py (__main__)
 | 已填答但提交失败/未确认完成 | 对应播放器执行器的提交方法 -> `AISolver._wait_for_submit_complete()`（`solver/submit_wait.py`）、页面变化/提交确认逻辑；结合日志确认是按钮、异步评分还是网络状态问题 |
 | 录音、跟读、口语、TTS 或音视频异常 | `AnswerExecutor` 的录音方法（`unipus_helper/executor/record.py`）、`unipus_helper/tts.py` 的 `TTSEngine`、`unipus_helper/page_scripts.py` 的录音 JS 与 `unipus_helper/content_handlers.py` 的 `VideoHandler` -> `unipus_helper/audio_recognizer.py` -> `unipus_helper/record_skip.py` |
 | 任务被错误标记完成、未完成或反复重做 | `AISolver.process_selected_tabs()` 的返回状态与回调 -> `AISolver._score_is_abnormal()` / `_read_task_score()` -> `WorkbenchController._task_done()` / `_task_skipped()` |
-| 界面按钮、列表、筛选或日志异常 | `unipus_helper/qml/Main.qml` 和相关 QML 组件 -> `NativeBridge` -> `WorkbenchController`；确认界面桥接传入的 action、ID、状态字段一致 |
+| 界面按钮、列表、筛选或日志异常 | `unipus_helper/qml/Main.qml` 和相关 QML 组件 -> `NativeBridge` -> `WorkbenchController`；确认界面桥接传入的 action、ID、状态字段一致；日志复制看 `NativeBridge.copy*` / `exportLogs` / `openLogsFolder` -> `log_sections.format_*`，排查包的环境与进度来自 `WorkbenchController.diagnostic_context()` |
 | 官方答案接口异常 | `unipus_helper/answer_api.py` 的 `OfficialAnswerProvider.prepare()`、答案结构转换/缓存 -> `AISolver._answer_api_*()`（`solver/answer_api_mixin.py`）的页面对齐和回退 |
 
 ## 调试与验证建议

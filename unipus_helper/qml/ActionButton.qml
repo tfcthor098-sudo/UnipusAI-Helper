@@ -8,6 +8,7 @@ Button {
     property bool quiet: false
     property bool destructive: false
     property bool accented: false
+    property bool positive: false
     property string iconName: ""
     property string hint: ""
     implicitHeight: 36
@@ -39,7 +40,8 @@ Button {
     HoverHandler { enabled: control.enabled; cursorShape: Qt.PointingHandCursor }
     contentItem: RowLayout {
         spacing: 8
-        Icon { name: control.iconName || "list"; visible: control.iconName !== ""; white: control.primary; Layout.preferredWidth: 16; Layout.preferredHeight: 16 }
-        UiText { text: control.text; font.pixelSize: 13; font.weight: Font.Medium; color: control.primary ? "white" : control.destructive ? Theme.error : control.accented ? Theme.accent : Theme.ink; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
+        // 没有文字时图标占满并居中（Icon 内部按比例居中显示）
+        Icon { name: control.iconName || "list"; visible: control.iconName !== ""; white: control.primary; Layout.preferredWidth: 16; Layout.preferredHeight: 16; Layout.fillWidth: control.text === "" }
+        UiText { visible: control.text !== ""; text: control.text; font.pixelSize: 13; font.weight: Font.Medium; color: control.primary ? "white" : control.destructive ? Theme.error : control.positive ? Theme.success : control.accented ? Theme.accent : Theme.ink; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
     }
 }

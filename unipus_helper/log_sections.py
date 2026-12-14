@@ -163,11 +163,19 @@ def format_section_copy(section_id, entries, incidents=(), *, version="", now=No
     return "\n".join(lines).rstrip() + "\n"
 
 
-def format_selected_entries(section_id, entries, selected_ids):
+def _entry_text(row, *, section_id, message_only=False):
+    """单条日志的复制文本：message_only 时只要正文，否则带时间与类型（异常区的非报告行带来源）。"""
+    if message_only:
+        return str(row.get("message", ""))
+    return format_entry_line(row, with_source=section_id == "issue" and not row.get("incidentId"))
+
+
+def format_selected_entries(section_id, entries, selected_ids, *, message_only=False):
     """把当前分区中被选中的日志按原始时间顺序拼成文本，返回 (文本, 实际条数)。
 
     选区按日志全局唯一 id 记录；已被上限裁剪掉的 id 会被自然忽略。
     异常区的非报告行附带来源阶段；诊断报告提示行只输出摘要，完整报告由行尾「复制报告」按钮复制。
+    message_only=True 时每行只输出内容正文，不带时间、类型与来源。
     """
     wanted = set()
     for value in selected_ids or ():
@@ -176,9 +184,179 @@ def format_selected_entries(section_id, entries, selected_ids):
         except (TypeError, ValueError):
             continue
     rows = [row for row in section_entries(entries, section_id) if row.get("id") in wanted]
-    lines = [format_entry_line(row, with_source=section_id == "issue" and not row.get("incidentId"))
-             for row in rows]
+    lines = [_entry_text(row, section_id=section_id, message_only=message_only) for row in rows]
     return ("\n".join(lines) + "\n" if lines else ""), len(rows)
+
+
+def format_single_entry(section_id, entries, log_id, *, message_only=False):
+    """复制当前分区里的某一条日志，返回 (文本, 是否找到)。"""
+    try:
+        log_id = int(log_id)
+    except (TypeError, ValueError):
+        return "", False
+    row = next((row for row in section_entries(entries, section_id) if row.get("id") == log_id), None)
+    if row is None:
+        return "", False
+    return _entry_text(row, section_id=section_id, message_only=message_only) + "\n", True
+
+
+def _timeline_rows(entries):
+    """全部分区按全局 id 合并成一条时间线；诊断报告提示行（incidentId）只是摘要占位，不重复输出。"""
+    return sorted((row for row in entries if not row.get("incidentId")), key=lambda row: row.get("id", 0))
+
+
+def format_entry_context(entries, target_id, *, before=10, after=10):
+    """跨全部分区取目标行前后各若干条日志，目标行以 >>> 标出，返回 (文本, 条数)。"""
+    try:
+        target_id = int(target_id)
+    except (TypeError, ValueError):
+        return "", 0
+    target = next((row for row in entries if row.get("id") == target_id), None)
+    if target is None:
+        return "", 0
+    rows = _timeline_rows(entries)
+    if target.get("incidentId"):
+        # 诊断报告提示行不在时间线里：按 id 找到它应在的位置，把它插回窗口中间
+        position = sum(row.get("id", 0) < target_id for row in rows)
+        rows = rows[:position] + [target] + rows[position:]
+    index = next(i for i, row in enumerate(rows) if row.get("id") == target_id)
+    window = rows[max(0, index - before):index + after + 1]
+    lines = [
+        f"【UnipusAI-Helper 日志上下文（目标行前后各 {before} 条 · 跨分区时间线）】",
+        "格式：时间 [类型] [分区] 内容；>>> 为目标行",
+        "",
+    ]
+    lines.extend((">>> " if row is target or row.get("id") == target_id else "    ")
+                 + format_entry_line(row, with_source=True) for row in window)
+    return scrub_paths("\n".join(lines) + "\n"), len(window)
+
+
+def format_timeline_copy(entries, incidents=(), *, version="", now=None, limit=None):
+    """全部分区按时间线合并复制，每行标出所属分区；limit 为正数时只取最近 limit 条。返回 (文本, 条数)。"""
+    now = now or datetime.now()
+    rows = _timeline_rows(entries)
+    limited = isinstance(limit, int) and limit > 0
+    if limited:
+        rows = rows[-limit:]
+    title = f"最近 {limit} 条日志（时间线）" if limited else "全部日志（时间线）"
+    errors = sum(row.get("level") == "error" for row in rows)
+    warnings = sum(row.get("level") == "warning" for row in rows)
+    lines = [
+        f"【UnipusAI-Helper 运行日志 · {title}】",
+        f"版本 {version or '未知'} | 复制时间 {now:%Y-%m-%d %H:%M:%S} | 共 {len(rows)} 条（错误 {errors} 条，提醒 {warnings} 条）",
+        "格式：时间 [类型] [分区] 内容",
+        "",
+    ]
+    lines.extend(format_entry_line(row, with_source=True) for row in rows)
+    if not limited and incidents:
+        lines.append("")
+        lines.append(f"===== 以下为自动生成的 {len(incidents)} 份异常诊断报告 =====")
+        for incident in incidents:
+            lines.append("")
+            lines.append(incident.get("report", ""))
+    return scrub_paths("\n".join(lines).rstrip() + "\n"), len(rows)
+
+
+def format_plain_section_text(section_id, entries):
+    """文本模式显示用：当前分区逐行纯文本，不带复制头，方便自由划选。"""
+    return "\n".join(_entry_text(row, section_id=section_id) for row in section_entries(entries, section_id))
+
+
+AI_BUNDLE_HEAD_LINES = 10
+AI_BUNDLE_TAIL_LINES = 40
+AI_BUNDLE_CONTEXT_LINES = 3
+AI_BUNDLE_MAX_INCIDENTS = 3
+
+
+def _trim_timeline(rows, max_lines):
+    """超过 max_lines 时保留：最近若干条、错误及其前后上下文、开头基线、提醒及其上下文（按此优先级）。
+
+    返回 (保留下标的有序列表, 是否裁剪)。
+    """
+    total = len(rows)
+    if total <= max_lines:
+        return list(range(total)), False
+    # 从最新往前取，预算不够时先丢更早的
+    tail = list(reversed(range(max(0, total - AI_BUNDLE_TAIL_LINES), total)))
+
+    def windows(level):
+        picked = []
+        for i in reversed(range(total)):
+            if rows[i].get("level") == level:
+                picked.extend(range(max(0, i - AI_BUNDLE_CONTEXT_LINES),
+                                    min(total, i + AI_BUNDLE_CONTEXT_LINES + 1)))
+        return picked
+
+    head = list(range(min(AI_BUNDLE_HEAD_LINES, total)))
+    kept = []
+    seen = set()
+    for index in tail + windows("error") + head + windows("warning"):
+        if len(kept) >= max_lines:
+            break
+        if index not in seen:
+            seen.add(index)
+            kept.append(index)
+    return sorted(kept), True
+
+
+def format_ai_diagnostic_bundle(entries, incidents=(), *, environment=(), progress="", status="",
+                                operation=None, version="", log_file="", now=None, max_lines=120):
+    """生成直接粘贴给 AI 排查的 Markdown 排查包：环境、进度、关键时间线日志、诊断报告与日志文件位置。"""
+    now = now or datetime.now()
+    rows = _timeline_rows(entries)
+    errors = sum(row.get("level") == "error" for row in rows)
+    warnings = sum(row.get("level") == "warning" for row in rows)
+    lines = [
+        "# UnipusAI-Helper AI 排查包",
+        "",
+        f"- 程序版本：{version or '未知'}",
+        f"- 生成时间：{now:%Y-%m-%d %H:%M:%S}",
+        f"- 当前状态：{status or '未知'}",
+        f"- 当前操作：{OPERATION_NAMES.get(operation, operation)}",
+        f"- 日志：共 {len(rows)} 条（错误 {errors} 条，提醒 {warnings} 条）；异常诊断报告 {len(incidents)} 份",
+    ]
+    if environment:
+        lines += ["", "## 运行环境", ""]
+        lines.extend(f"- {line}" for line in environment)
+    if progress:
+        lines += ["", "## 任务进度", "", progress]
+    kept, trimmed = _trim_timeline(rows, max(1, int(max_lines or 1)))
+    lines += ["", "## 关键日志（跨分区时间线）", ""]
+    if trimmed:
+        lines.append(f"日志较多，保留开头、全部错误/提醒前后各 {AI_BUNDLE_CONTEXT_LINES} 条与最近 "
+                     f"{AI_BUNDLE_TAIL_LINES} 条，共 {len(kept)}/{len(rows)} 条；完整日志见「详细日志文件」。")
+        lines.append("")
+    lines.append("```text")
+    if not rows:
+        lines.append("（暂无日志）")
+    previous = -1
+    for index in kept:
+        if index - previous > 1:
+            skipped = rows[previous + 1:index]
+            notable = sum(row.get("level") in ("error", "warning") for row in skipped)
+            lines.append(f"...（已省略 {len(skipped)} 条常规信息日志）..." if not notable else
+                         f"...（已省略 {len(skipped)} 条日志，其中错误/提醒 {notable} 条）...")
+        lines.append(format_entry_line(rows[index], with_source=True))
+        previous = index
+    if kept and previous < len(rows) - 1:
+        lines.append(f"...（已省略 {len(rows) - 1 - previous} 条日志）...")
+    lines.append("```")
+    if incidents:
+        shown = list(incidents)[-AI_BUNDLE_MAX_INCIDENTS:]
+        lines += ["", "## 异常诊断报告", ""]
+        if len(incidents) > len(shown):
+            lines.append(f"共 {len(incidents)} 份，以下为最近 {len(shown)} 份。")
+            lines.append("")
+        for incident in shown:
+            lines += ["```text", str(incident.get("report", "")).rstrip(), "```", ""]
+        lines.pop()
+    if log_file:
+        lines += ["", "## 详细日志文件", "", f"`{log_file}`"]
+    lines += ["", "## 给 AI 的排查提示", "",
+              "这是 U 校园学习助手（Python + Selenium + PySide6/QML）的运行日志排查包。"
+              "请先看错误和提醒附近的日志与诊断报告中的异常堆栈，判断最可能的原因"
+              "（页面结构变化、网络/接口、浏览器会话、配置或代码缺陷），指出相关代码位置，并给出修复或规避建议。"]
+    return scrub_paths("\n".join(lines).rstrip() + "\n")
 
 
 def environment_lines(config=None, driver=None, globals_=None):

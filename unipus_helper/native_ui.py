@@ -5,18 +5,21 @@ import json
 import os
 import signal
 import sys
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractListModel, QModelIndex, QObject, Property,
                             QTimer, Qt, QUrl, Signal, Slot, QtMsgType, qInstallMessageHandler)
-from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication, QIcon
+from PySide6.QtGui import QDesktopServices, QFont, QFontDatabase, QGuiApplication, QIcon
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from shiboken6 import delete as delete_qt_object
 
-from .log_sections import (SECTION_IDS, format_section_copy, format_selected_entries, section_entries,
+from .log_sections import (SECTION_IDS, format_ai_diagnostic_bundle, format_entry_context,
+                           format_plain_section_text, format_section_copy, format_selected_entries,
+                           format_single_entry, format_timeline_copy, scrub_paths, section_entries,
                            section_summaries, section_title)
 from .paths import PROJECT_ROOT, QML_DIR
 from .record_skip import normalize_skip_record_mode
@@ -652,6 +655,135 @@ class NativeBridge(QObject):
             self._notice = "所选日志已过期或不在当前分区，请重新选择"
         self.noticeChanged.emit()
         return count
+
+    # ---- 运行日志：更多复制方式、导出与打开日志目录 ----
+    def _logs_and_incidents(self):
+        raw = self._raw_state or {}
+        return raw.get("logs", []), raw.get("incidents", []), raw.get("version", "")
+
+    def _set_notice(self, text):
+        self._notice = text
+        self.noticeChanged.emit()
+
+    @staticmethod
+    def _set_clipboard(text):
+        QGuiApplication.clipboard().setText(text)
+
+    @Slot(result=str)
+    def getSectionPlainText(self):
+        """文本模式按需拉取当前分区纯文本（不在 250ms 轮询里拼接）。"""
+        logs, _incidents, _version = self._logs_and_incidents()
+        return format_plain_section_text(self._log_section, logs)
+
+    @Slot(int, bool, result=bool)
+    def copySingleLog(self, log_id, message_only=False):
+        logs, _incidents, _version = self._logs_and_incidents()
+        text, found = format_single_entry(self._log_section, logs, log_id, message_only=message_only)
+        if found:
+            self._set_clipboard(text)
+            self._set_notice("已复制该条日志正文" if message_only else "已复制该条日志")
+        else:
+            self._set_notice("该条日志已过期或不在当前分区")
+        return found
+
+    @Slot("QVariantList", result=int)
+    def copySelectedMessages(self, log_ids):
+        logs, _incidents, _version = self._logs_and_incidents()
+        text, count = format_selected_entries(self._log_section, logs, log_ids, message_only=True)
+        if count:
+            self._set_clipboard(text)
+            self._set_notice(f"已复制选中的 {count} 条日志正文")
+        else:
+            self._set_notice("所选日志已过期或不在当前分区，请重新选择")
+        return count
+
+    @Slot(int, int, result=int)
+    def copyLogContext(self, log_id, radius=10):
+        logs, _incidents, _version = self._logs_and_incidents()
+        radius = max(1, int(radius or 10))
+        text, count = format_entry_context(logs, log_id, before=radius, after=radius)
+        if count:
+            self._set_clipboard(text)
+            self._set_notice(f"已复制目标行前后共 {count} 条上下文日志（跨分区）")
+        else:
+            self._set_notice("该条日志已过期，无法复制上下文")
+        return count
+
+    @Slot(int, result=int)
+    def copyAllTimeline(self, limit=0):
+        logs, incidents, version = self._logs_and_incidents()
+        limit = int(limit or 0)
+        text, count = format_timeline_copy(logs, incidents, version=version,
+                                           limit=limit if limit > 0 else None)
+        if not count:
+            self._set_notice("当前暂无可复制的日志")
+            return 0
+        self._set_clipboard(text)
+        self._set_notice(f"已复制最近 {count} 条日志（全部分区，按时间）" if limit > 0
+                         else f"已复制全部分区日志（{count} 条，按时间）")
+        return count
+
+    def _ai_bundle_text(self):
+        logs, incidents, _version = self._logs_and_incidents()
+        context = self.controller.diagnostic_context()
+        return format_ai_diagnostic_bundle(
+            logs, incidents, environment=context.get("environment", ()),
+            progress=context.get("progress", ""), status=context.get("status", ""),
+            operation=context.get("operation"), version=context.get("version", ""),
+            log_file=context.get("log_file", ""))
+
+    @Slot(result=bool)
+    def copyAiBundle(self):
+        self._set_clipboard(self._ai_bundle_text())
+        self._set_notice("已复制 AI 排查包（含环境、时间线日志与诊断报告），可直接粘贴给 AI")
+        return True
+
+    def _choose_export_path(self, default_path, file_filter):
+        """弹出保存对话框；单独成方法，测试里替换掉，避免阻塞在原生对话框。"""
+        path, _selected = QFileDialog.getSaveFileName(None, "导出运行日志", str(default_path), file_filter)
+        return path
+
+    @staticmethod
+    def _open_local_path(path):
+        return QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    @Slot(str, result=bool)
+    def exportLogs(self, scope="timeline"):
+        logs, incidents, version = self._logs_and_incidents()
+        if scope == "ai":
+            text, suffix, file_filter = self._ai_bundle_text(), "md", "Markdown (*.md);;所有文件 (*)"
+        elif scope == "section":
+            text = self._section_copy_text(self._log_section)
+            suffix, file_filter = "log", "日志文件 (*.log *.txt);;所有文件 (*)"
+        else:
+            text, _count = format_timeline_copy(logs, incidents, version=version)
+            suffix, file_filter = "log", "日志文件 (*.log *.txt);;所有文件 (*)"
+        folder = Path(self.controller.logs_directory())
+        default = folder / f"UnipusAI-Helper-logs-{datetime.now():%Y%m%d-%H%M%S}.{suffix}"
+        path = self._choose_export_path(default, file_filter)
+        if not path:
+            return False
+        try:
+            Path(path).write_bytes(text.encode("utf-8"))
+        except OSError as exc:
+            self._set_notice(f"导出日志失败：{exc}")
+            return False
+        self._set_notice(f"已导出日志到 {scrub_paths(path)}")
+        return True
+
+    @Slot(result=bool)
+    def openLogsFolder(self):
+        folder = Path(self.controller.logs_directory())
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._set_notice(f"无法创建日志目录：{exc}")
+            return False
+        if not self._open_local_path(folder):
+            self._set_notice(f"无法打开日志目录：{scrub_paths(folder)}")
+            return False
+        self._set_notice(f"已打开日志目录：{scrub_paths(folder)}")
+        return True
 
     def _section_view(self, state):
         logs = state.get("logs", [])

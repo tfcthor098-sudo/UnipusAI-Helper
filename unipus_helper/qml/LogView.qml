@@ -17,6 +17,35 @@ ListView {
     readonly property bool dragSelecting: selectArea.dragging
     signal copyIncidentRequested(int incidentId)
     signal copySelectionRequested(var logIds)
+    signal copyLineRequested(int logId, bool messageOnly)
+    signal copyContextRequested(int logId)
+    signal copySectionRequested()
+    signal copyAiBundleRequested()
+    signal copyAllTimelineRequested()
+    signal copySelectedMessagesRequested(var logIds)
+    signal switchToTextModeRequested()
+    signal openLogsFolderRequested()
+    // 行尾「复制本行」按钮复制后短暂显示 ✓
+    property int lastCopiedLogId: -1
+    // 右键菜单针对的行
+    property int menuRowId: -1
+    property int menuIncidentId: 0
+    property bool menuInSelection: false
+
+    function copyLine(logId) {
+        copyLineRequested(logId, false)
+        lastCopiedLogId = logId
+        copiedFeedbackTimer.restart()
+    }
+    // x/y 为 ListView 坐标。右键点在已选行上保留多选；点在未选行上只针对该行，不改动选区
+    function openContextMenu(x, y) {
+        var row = rowAt(y, false)
+        menuRowId = row >= 0 && logModel ? logModel.idAt(row) : -1
+        var item = row >= 0 ? itemAtIndex(row) : null
+        menuIncidentId = item && item.incidentId ? item.incidentId : 0
+        menuInSelection = menuRowId >= 0 && isSelected(menuRowId) && selectedCount > 0
+        contextMenu.popup(view, x, y)
+    }
 
     function followLatest() { if (followTail && count > 0) Qt.callLater(function() { view.positionViewAtEnd() }) }
     function isSelected(logId) { return selectedIds[logId] === true }
@@ -131,6 +160,9 @@ ListView {
         Rectangle { anchors.fill: parent; color: "transparent"; border.width: 1; border.color: Theme.selectionLine; visible: logRow.selected }
         Rectangle { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 2; color: logRow.tone; visible: logRow.level === "error" || logRow.level === "warning" }
         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.subtleLine; visible: !logRow.selected }
+        // 悬停底纹（HoverHandler 不截留按下与拖动，框选照常）
+        Rectangle { anchors.fill: parent; color: Theme.hover; opacity: 0.22; visible: rowHover.hovered && !logRow.selected }
+        HoverHandler { id: rowHover }
         RowLayout {
             anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; anchors.topMargin: 12; anchors.bottomMargin: 12; spacing: 16
             UiText { text: logRow.time; color: Theme.muted; font.features: { "tnum": 1 }; font.pixelSize: 13; Layout.alignment: Qt.AlignTop; Layout.preferredWidth: 72; Layout.topMargin: 2 }
@@ -154,6 +186,20 @@ ListView {
                     Accessible.name: logRow.levelName + "，" + logRow.message
                 }
             }
+            // 固定占位，按钮显隐不改变正文宽度；占位本身不接鼠标，未悬停时这里仍可点选/拖选
+            Item {
+                Layout.preferredWidth: 28; Layout.preferredHeight: 28; Layout.alignment: Qt.AlignTop
+                IconButton {
+                    id: lineCopy
+                    objectName: "copyLine_" + logRow.logId
+                    readonly property bool copied: view.lastCopiedLogId === logRow.logId
+                    anchors.fill: parent
+                    visible: rowHover.hovered || hovered || copied
+                    positive: copied; iconName: copied ? "check" : "copy"
+                    hint: copied ? "已复制" : "复制本行日志"
+                    onClicked: view.copyLine(logRow.logId)
+                }
+            }
             ActionButton {
                 objectName: "copyIncident_" + logRow.incidentId
                 visible: logRow.isIncident; text: "复制报告"; iconName: "copy"; implicitHeight: 32
@@ -174,7 +220,7 @@ ListView {
         parent: view
         anchors.fill: parent
         z: 0
-        acceptedButtons: Qt.LeftButton
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
         preventStealing: true
         property bool dragging: false
         property real pressX: 0
@@ -207,6 +253,11 @@ ListView {
 
         onPressed: (mouse) => {
             view.forceActiveFocus()
+            if (mouse.button === Qt.RightButton) {
+                dragging = false
+                view.openContextMenu(mouse.x, mouse.y)
+                return
+            }
             dragging = false
             pressX = mouse.x; lastX = mouse.x; lastY = mouse.y
             pressContentY = mouse.y + view.contentY
@@ -240,6 +291,7 @@ ListView {
             }
         }
         onPositionChanged: (mouse) => {
+            if (!(mouse.buttons & Qt.LeftButton)) return
             lastX = mouse.x; lastY = mouse.y
             if (!dragging) {
                 if (Math.abs(mouse.y - (pressContentY - view.contentY)) < 4) return
@@ -248,7 +300,8 @@ ListView {
                 updateDrag()
             }
         }
-        onReleased: {
+        onReleased: (mouse) => {
+            if (mouse.button === Qt.RightButton) return
             // 单击空白处清空选择
             if (!dragging && pressRow < 0 && !additive) view.clearSelection()
             dragging = false
@@ -289,6 +342,57 @@ ListView {
         radius: 2
         color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.12)
         border.width: 1; border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.6)
+    }
+
+    Timer { id: copiedFeedbackTimer; interval: 1500; onTriggered: view.lastCopiedLogId = -1 }
+
+    LogMenu {
+        id: contextMenu
+        objectName: "logContextMenu"
+        // 针对选区
+        LogMenuItem {
+            objectName: "ctxCopySelection"; visible: view.menuInSelection
+            text: "复制所选（" + view.selectedCount + " 条）"; shortcutText: "Ctrl+C"
+            onTriggered: view.copySelection()
+        }
+        LogMenuItem {
+            objectName: "ctxCopySelectedMessages"; visible: view.menuInSelection
+            text: "仅复制所选正文（" + view.selectedCount + " 条）"
+            onTriggered: view.copySelectedMessagesRequested(view.selectedIdList())
+        }
+        LogMenuItem {
+            objectName: "ctxClearSelection"; visible: view.menuInSelection
+            text: "取消选择"; shortcutText: "Esc"
+            onTriggered: view.clearSelection()
+        }
+        // 针对单行
+        LogMenuItem {
+            objectName: "ctxCopyIncident"; visible: !view.menuInSelection && view.menuIncidentId > 0
+            text: "复制完整异常诊断报告"
+            onTriggered: view.copyIncidentRequested(view.menuIncidentId)
+        }
+        LogMenuItem {
+            objectName: "ctxCopyLine"; visible: !view.menuInSelection && view.menuRowId >= 0
+            text: "复制本行"
+            onTriggered: view.copyLine(view.menuRowId)
+        }
+        LogMenuItem {
+            objectName: "ctxCopyLineMessage"; visible: !view.menuInSelection && view.menuRowId >= 0
+            text: "仅复制本行正文"
+            onTriggered: view.copyLineRequested(view.menuRowId, true)
+        }
+        LogMenuItem {
+            objectName: "ctxCopyContext"; visible: !view.menuInSelection && view.menuRowId >= 0
+            text: "复制前后上下文（±10 条 · 跨分区）"
+            onTriggered: view.copyContextRequested(view.menuRowId)
+        }
+        LogMenuSeparator { visible: view.menuRowId >= 0 }
+        // 通用
+        LogMenuItem { objectName: "ctxCopySection"; text: "复制本区日志"; onTriggered: view.copySectionRequested() }
+        LogMenuItem { objectName: "ctxCopyAiBundle"; text: "一键复制 AI 排查包"; onTriggered: view.copyAiBundleRequested() }
+        LogMenuItem { objectName: "ctxCopyAllTimeline"; text: "复制全部分区（时间线）"; onTriggered: view.copyAllTimelineRequested() }
+        LogMenuItem { objectName: "ctxSwitchToText"; text: "切换到文本模式（自由划词）"; onTriggered: view.switchToTextModeRequested() }
+        LogMenuItem { objectName: "ctxOpenLogsFolder"; text: "打开本地日志目录"; onTriggered: view.openLogsFolderRequested() }
     }
 
     UiText { visible: view.count === 0; anchors.centerIn: parent; text: view.emptyText; font.pixelSize: 14; color: Theme.muted }

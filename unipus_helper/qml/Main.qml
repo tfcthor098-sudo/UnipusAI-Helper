@@ -30,8 +30,35 @@ ApplicationWindow {
     // 日志选区操作按钮：顶部操作栏放得下时放在「复制本区日志」旁，否则浮在日志列表左下角。
     // 按窗口宽度估算可用空间（不读工具栏自身宽度），避免显示按钮撑宽布局后形成循环。
     readonly property real toolbarAvailableWidth: width - (width < 1100 ? 224 : 244) - 2 * pageMargin
-    readonly property bool logSelectionInToolbar: toolbarAvailableWidth >= logSectionsRow.implicitWidth + copyLogsButton.implicitWidth
-        + clearLogSelectionButton.implicitWidth + copySelectedLogsButton.implicitWidth + 12 * 4
+    // 运行日志工具（列表/文本切换、分裂复制按钮）按剩余宽度分四档，宽度都用固定参照计算，不读自身尺寸，避免布局循环：
+    // 0 文字切换 + 完整复制 · 1 图标切换 + 完整复制 · 2 图标切换 + 图标复制 · 3 只留图标复制（切换放进 ▾ 菜单）
+    readonly property real logToolbarBudget: toolbarAvailableWidth - logSectionsRow.implicitWidth - 12
+    readonly property real logToggleFullWidth: 2 * (Math.ceil(modeLabelMetrics.advanceWidth) + 20) + 2 + 8
+    readonly property real logToggleIconWidth: 2 * 30 + 2 + 8
+    readonly property real copyGroupFullWidth: copyLogsSizer.implicitWidth + 1 + 32
+    readonly property real copyGroupCompactWidth: 40 + 1 + 28
+    readonly property int logToolsTier: logToolbarBudget >= logToggleFullWidth + copyGroupFullWidth + 24 ? 0
+        : logToolbarBudget >= logToggleIconWidth + copyGroupFullWidth + 24 ? 1
+        : logToolbarBudget >= logToggleIconWidth + copyGroupCompactWidth + 24 ? 2 : 3
+    readonly property real logToolsWidth: (logToolsTier === 0 ? logToggleFullWidth + 12 : logToolsTier < 3 ? logToggleIconWidth + 12 : 0)
+        + (logToolsTier < 2 ? copyGroupFullWidth : copyGroupCompactWidth) + 12
+    // 选区按钮放得下才进顶部操作栏，否则浮在日志列表左下角
+    readonly property bool logSelectionInToolbar: logToolbarBudget >= logToolsWidth
+        + clearLogSelectionButton.implicitWidth + copySelectedLogsButton.implicitWidth + 24
+    TextMetrics { id: modeLabelMetrics; text: "列表"; font.pixelSize: 13; font.family: Theme.fontFamily; font.weight: Font.DemiBold }
+    // 运行日志显示方式："list" 结构化列表 · "text" 纯文本（自由划选）
+    property string logViewMode: "list"
+    function setLogViewMode(mode) {
+        if (mode === logViewMode) return
+        if (mode === "text") activity.clearSelection()
+        logViewMode = mode
+        if (mode === "list") { activity.followTail = true; activity.followLatest(); activity.forceActiveFocus() }
+    }
+    // 任意复制成功后，主复制按钮 1.5 秒内显示「已复制」
+    property bool logCopyFeedback: false
+    function flashLogCopied(ok) { if (ok) { logCopyFeedback = true; logCopyFeedbackTimer.restart() } }
+    Timer { id: logCopyFeedbackTimer; interval: 1500; onTriggered: window.logCopyFeedback = false }
+    ActionButton { id: copyLogsSizer; visible: false; text: "复制本区日志"; iconName: "copy" }
     ConfigEditor { id: settingsWindow; visible: false }
 
     // 系统托盘：Python 端创建托盘后把 trayEnabled 置真，关闭窗口改为隐藏到托盘；
@@ -277,26 +304,94 @@ ApplicationWindow {
                 }
                 ActionButton {
                     id: clearLogSelectionButton; objectName: "clearLogSelection"
-                    visible: window.currentPage === 1 && activity.selectedCount > 0 && window.logSelectionInToolbar
+                    visible: window.currentPage === 1 && window.logViewMode === "list" && activity.selectedCount > 0 && window.logSelectionInToolbar
                     text: "取消选择"; quiet: true; implicitHeight: 40; hint: "清空当前选中的日志行（Esc）"
                     onClicked: { activity.clearSelection(); activity.forceActiveFocus() }
                 }
                 ActionButton {
                     id: copySelectedLogsButton; objectName: "copySelectedLogs"
-                    visible: window.currentPage === 1 && activity.selectedCount > 0 && window.logSelectionInToolbar
+                    visible: window.currentPage === 1 && window.logViewMode === "list" && activity.selectedCount > 0 && window.logSelectionInToolbar
                     text: "复制所选（" + activity.selectedCount + " 条）"; iconName: "copy"; implicitHeight: 40
                     hint: "复制选中的日志行（Ctrl+C）；在列表中拖动框选，Shift/Ctrl 单击可连选或增减"
                     onClicked: { activity.copySelection(); activity.forceActiveFocus() }
                 }
-                ActionButton {
-                    id: copyLogsButton; objectName: "copyLogs"; visible: window.currentPage === 1
-                    enabled: (window.appState.logs || []).length > 0; text: "复制本区日志"; iconName: "copy"; implicitHeight: 40
-                    hint: workbench.activeLogSection === "issue"
-                          ? "复制异常区的日志与全部诊断报告，可直接粘贴给 AI 排查"
-                          : workbench.activeLogSection === "task_result"
-                          ? "复制全部提醒与成功记录（含跳过提示），可直接粘贴给 AI 对应处理"
-                          : "复制当前分区的日志，可直接粘贴给 AI"
-                    onClicked: workbench.copyLogs()
+                Rectangle {
+                    id: logViewModeToggle; objectName: "logViewModeToggle"; visible: window.currentPage === 1 && window.logToolsTier < 3
+                    implicitWidth: modeRow.implicitWidth + 8; implicitHeight: 40
+                    radius: 8; color: Theme.raised; border.color: Theme.line
+                    Row {
+                        id: modeRow; anchors.centerIn: parent; spacing: 2
+                        Repeater {
+                            model: [{ "mode": "list", "label": "列表", "icon": "list", "name": "logModeList", "tip": "列表模式：点选、框选、右键菜单" },
+                                    { "mode": "text", "label": "文本", "icon": "page", "name": "logModeText", "tip": "文本模式：像记事本一样自由划选任意片段" }]
+                            Button {
+                                id: modeButton
+                                required property var modelData
+                                readonly property bool selected: window.logViewMode === modelData.mode
+                                objectName: modelData.name
+                                readonly property bool iconOnly: window.logToolsTier > 0
+                                implicitWidth: iconOnly ? 30 : Math.ceil(modeLabelMetrics.advanceWidth) + 20; implicitHeight: 32; hoverEnabled: true
+                                onClicked: window.setLogViewMode(modelData.mode)
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                ToolTip.visible: hovered; ToolTip.delay: 650; ToolTip.text: modelData.tip
+                                Accessible.name: modelData.label + "模式"
+                                background: Rectangle { radius: 6; color: modeButton.selected ? Theme.navigation : modeButton.hovered ? Theme.hover : "transparent" }
+                                contentItem: Item {
+                                    UiText { visible: !modeButton.iconOnly; anchors.fill: parent; text: modeButton.modelData.label; font.pixelSize: 13; font.weight: modeButton.selected ? Font.DemiBold : Font.Medium; color: modeButton.selected ? Theme.ink : Theme.secondary; horizontalAlignment: Text.AlignHCenter }
+                                    Icon { visible: modeButton.iconOnly; anchors.centerIn: parent; width: 16; height: 16; name: modeButton.modelData.icon }
+                                }
+                            }
+                        }
+                    }
+                }
+                // 分裂复制按钮：左侧复制本区，右侧 ▾ 展开更多复制与导出
+                Rectangle {
+                    id: copyLogsGroup; objectName: "copyLogsGroup"; visible: window.currentPage === 1
+                    implicitWidth: copyLogsRow.implicitWidth; implicitHeight: 40
+                    radius: 8; color: Theme.surface; border.color: Theme.line
+                    Row {
+                        id: copyLogsRow; anchors.fill: parent
+                        ActionButton {
+                            id: copyLogsButton; objectName: "copyLogs"; quiet: true; positive: window.logCopyFeedback
+                            readonly property bool compact: window.logToolsTier >= 2
+                            enabled: (window.appState.logs || []).length > 0
+                            text: compact ? "" : window.logCopyFeedback ? "已复制" : "复制本区日志"; iconName: window.logCopyFeedback ? "check" : "copy"
+                            Accessible.name: window.logCopyFeedback ? "已复制" : "复制本区日志"
+                            implicitHeight: 40; implicitWidth: compact ? 40 : copyLogsSizer.implicitWidth
+                            leftPadding: compact ? 0 : 14; rightPadding: compact ? 0 : 14
+                            hint: workbench.activeLogSection === "issue"
+                                  ? "复制异常区的日志与全部诊断报告，可直接粘贴给 AI 排查"
+                                  : workbench.activeLogSection === "task_result"
+                                  ? "复制全部提醒与成功记录（含跳过提示），可直接粘贴给 AI 对应处理"
+                                  : "复制当前分区的日志，可直接粘贴给 AI"
+                            onClicked: { workbench.copyLogs(); window.flashLogCopied(true) }
+                        }
+                        Rectangle { width: 1; height: parent.height; color: Theme.line }
+                        ActionButton {
+                            id: copyLogsMenuTrigger; objectName: "copyLogsMenuTrigger"; quiet: true
+                            text: "▾"; implicitWidth: copyLogsButton.compact ? 28 : 32; implicitHeight: 40; leftPadding: 0; rightPadding: 0
+                            hint: "更多复制与导出选项"; Accessible.name: "更多复制与导出选项"
+                            onClicked: copyLogsMenu.popup(copyLogsMenuTrigger, copyLogsMenuTrigger.width - copyLogsMenu.width, copyLogsMenuTrigger.height + 4)
+                        }
+                    }
+                    LogMenu {
+                        id: copyLogsMenu; objectName: "copyLogsMenu"; implicitWidth: 284
+                        LogMenuItem { objectName: "menuCopyAiBundle"; text: "一键复制 AI 排查包"; onTriggered: window.flashLogCopied(workbench.copyAiBundle()) }
+                        LogMenuItem { objectName: "menuCopySection"; text: "复制本区日志"; enabled: (window.appState.logs || []).length > 0; onTriggered: { workbench.copyLogs(); window.flashLogCopied(true) } }
+                        LogMenuItem { objectName: "menuCopyAllTimeline"; text: "复制全部分区（时间线）"; onTriggered: window.flashLogCopied(workbench.copyAllTimeline(0) > 0) }
+                        LogMenuItem { objectName: "menuCopyRecent50"; text: "复制最近 50 条（时间线）"; onTriggered: window.flashLogCopied(workbench.copyAllTimeline(50) > 0) }
+                        LogMenuItem { objectName: "menuCopyRecent200"; text: "复制最近 200 条（时间线）"; onTriggered: window.flashLogCopied(workbench.copyAllTimeline(200) > 0) }
+                        LogMenuSeparator {}
+                        LogMenuItem { objectName: "menuExportLogs"; text: "导出全部日志到文件…"; onTriggered: workbench.exportLogs("timeline") }
+                        LogMenuItem { objectName: "menuExportAiBundle"; text: "导出 AI 排查包到文件…"; onTriggered: workbench.exportLogs("ai") }
+                        LogMenuItem { objectName: "menuOpenLogsFolder"; text: "打开本地日志目录"; onTriggered: workbench.openLogsFolder() }
+                        LogMenuSeparator {}
+                        LogMenuItem {
+                            objectName: "menuToggleViewMode"
+                            text: window.logViewMode === "list" ? "切换到文本模式（自由划词）" : "切换到列表模式"
+                            onTriggered: window.setLogViewMode(window.logViewMode === "list" ? "text" : "list")
+                        }
+                    }
                 }
             }
             Rectangle {
@@ -432,15 +527,34 @@ ApplicationWindow {
                 color: Theme.surface; radius: 12; border.color: Theme.line
                 LogView {
                     id: activity; objectName: "allActivity"; anchors.fill: parent; anchors.margins: 12
+                    visible: window.logViewMode === "list"
                     logModel: workbench.logModel; sectionKey: workbench.activeLogSection
                     emptyText: workbench.activeLogSection === "issue" ? "暂无异常"
                                : workbench.activeLogSection === "task_result" ? "暂无提醒或成功记录"
                                : "本区暂无日志"
                     onCopyIncidentRequested: function(incidentId) { workbench.copyIncident(incidentId) }
                     onCopySelectionRequested: function(logIds) { workbench.copySelectedLogs(logIds) }
+                    onCopyLineRequested: function(logId, messageOnly) { workbench.copySingleLog(logId, messageOnly) }
+                    onCopyContextRequested: function(logId) { workbench.copyLogContext(logId, 10) }
+                    onCopySectionRequested: { workbench.copyLogs(); window.flashLogCopied(true) }
+                    onCopyAiBundleRequested: window.flashLogCopied(workbench.copyAiBundle())
+                    onCopyAllTimelineRequested: window.flashLogCopied(workbench.copyAllTimeline(0) > 0)
+                    onCopySelectedMessagesRequested: function(logIds) { workbench.copySelectedMessages(logIds) }
+                    onSwitchToTextModeRequested: window.setLogViewMode("text")
+                    onOpenLogsFolderRequested: workbench.openLogsFolder()
+                }
+                LogTextPane {
+                    id: logTextPane; anchors.fill: parent; anchors.margins: 12
+                    visible: window.logViewMode === "text"
+                    logModel: workbench.logModel; sectionKey: workbench.activeLogSection
+                    fetchText: function() { return workbench.getSectionPlainText() }
+                    emptyText: activity.emptyText
+                    onCopySectionRequested: { workbench.copyLogs(); window.flashLogCopied(true) }
+                    onCopyAiBundleRequested: window.flashLogCopied(workbench.copyAiBundle())
+                    onSwitchToListRequested: window.setLogViewMode("list")
                 }
                 Row {
-                    objectName: "logSelectionFloating"; visible: activity.selectedCount > 0 && !window.logSelectionInToolbar
+                    objectName: "logSelectionFloating"; visible: window.logViewMode === "list" && activity.selectedCount > 0 && !window.logSelectionInToolbar
                     anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 24; spacing: 8
                     ActionButton {
                         objectName: "copySelectedLogsFloating"; primary: true; iconName: "copy"
@@ -454,7 +568,7 @@ ApplicationWindow {
                     }
                 }
                 ActionButton {
-                    objectName: "latestLogs"; visible: !activity.followTail && !activity.atYEnd && activity.count > 0
+                    objectName: "latestLogs"; visible: window.logViewMode === "list" && !activity.followTail && !activity.atYEnd && activity.count > 0
                     anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 24
                     text: "回到最新"; onClicked: { activity.followTail = true; activity.followLatest() }
                 }
