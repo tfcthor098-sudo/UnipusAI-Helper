@@ -10,7 +10,7 @@ from unipus_helper.course_catalog import select_course_unit
 from unipus_helper.task_grading import confirm_task_score
 from unipus_helper.app_runtime import logger
 from unipus_helper.question_models import QuestionType
-from unipus_helper.web_helper import WebDriverHelper
+from unipus_helper.web_helper import WebDriverHelper, raise_if_unrecoverable
 from unipus_helper.text_rules import _COMPACT_REDO_LABELS, REDO_RESTRICTION_PHRASES
 from unipus_helper.publish.frame import PublishFrameContext
 from unipus_helper.page_scripts import PAGE_SCORE_JS
@@ -458,6 +458,86 @@ class TaskFlowMixin:
             re.search(r'not available|cannot retry', restriction_text, re.IGNORECASE))
         return False if explicitly_restricted else None
 
+    # 旧版播放器（_explorationpc_default / course-v2）重新打开已提交的任务时，常常直接是可作答状态：
+    # 顶部「作答详情」、作答控件可用、底部「提 交」按钮可用，页面上根本没有「重做」按钮。
+    # 这段脚本只读，绝不点击任何东西（「提交」绝不能当重做按钮点，否则会在填答前交卷）。
+    # 注意：原始字符串里正则的反斜杠只写一个（\s 而不是 \\s）。
+    DIRECT_REDO_READY_JS = r"""
+        const compact = text => (text || '').replace(/\s+/g, '').toLowerCase();
+        const labelOf = node => node.innerText || node.value || node.getAttribute('aria-label') || node.title || '';
+        const visible = node => {
+            if (!node || !(node.offsetParent !== null || node.getClientRects().length)) return false;
+            const style = getComputedStyle(node);
+            return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+        };
+        const disabledClass = /(^|\s)(disabled|is-disabled|btn-disabled)(\s|$)/i;
+        const isDisabled = node => {
+            if (node.disabled || node.getAttribute('aria-disabled') === 'true') return true;
+            if (node.closest('fieldset[disabled], [disabled], [aria-disabled="true"], '
+                + '.disabled, .is-disabled, .btn-disabled')) return true;
+            const cls = node.className && node.className.baseVal !== undefined
+                ? node.className.baseVal : (node.className || '').toString();
+            if (disabledClass.test(cls)) return true;
+            return getComputedStyle(node).pointerEvents === 'none';
+        };
+        const inPopup = node => !!node.closest('[role="dialog"], .ant-modal');
+        const submitLabels = new Set(['提交', '确认提交', '交卷', 'submit']);
+        const submitSelector = [
+            '.course-page-buttons a.btn', '.course-page-buttons .btn', '.course-page-buttons button',
+            '.question-common-course-page a.btn', '.question-common-course-page .btn',
+            '.question-common-course-page button',
+            '.submit-bar-pc--btn-1_Xvo', 'button.submit-btn', 'button[type="submit"]'
+        ].join(',');
+        const submitBtn = Array.from(document.querySelectorAll(submitSelector)).find(node =>
+            !inPopup(node) && visible(node) && !isDisabled(node) && submitLabels.has(compact(labelOf(node))));
+        const editableSelector = [
+            '.scoop-select-wrapper', '.question-common-abs-dropdown', '.ant-select',
+            '.question-inputbox textarea', '.question-inputbox input',
+            '.comp-abs-input input', '.fe-scoop input', '.question-common-abs-scoop input',
+            'textarea', 'input[type="text"]', 'input:not([type])', 'select', '[contenteditable="true"]',
+            '.question-common-abs-choice .option', '.option-wrapper .option', '.option-wrap',
+            'input[type="radio"]', 'input[type="checkbox"]',
+            '.banked-options .option', '.question-common-abs-textmatch .input-wrapper',
+            '.sequence-view', '.sortable-list-wrapper',
+            '.record-icon.button-record', '.button-record', '.oral-record-btn'
+        ].join(',');
+        const editableCount = Array.from(document.querySelectorAll(editableSelector)).filter(node => {
+            if (!visible(node) || node.closest('[role="dialog"], .ant-modal, nav, header')) return false;
+            if (isDisabled(node)) return false;
+            if (node.readOnly || node.getAttribute('readonly') !== null) return false;
+            if (node.matches('input[type="hidden"], [contenteditable="false"]')) return false;
+            return true;
+        }).length;
+        const hasCourseButtons = !!(submitBtn && submitBtn.closest('.course-page-buttons'));
+        const hasTipDetail = Array.from(document.querySelectorAll('.course-page-tip-detail')).some(visible);
+        const hasQuestionShell = !!document.querySelector(
+            '.question-common-course-page, .layoutBody-container, .layout-container, '
+            + '.question-common-abs-question-container, .question-common-abs-reply');
+        return {
+            ready: !!(submitBtn && editableCount > 0 && (hasCourseButtons || hasTipDetail || hasQuestionShell)),
+            submitFound: !!submitBtn,
+            submitText: submitBtn ? compact(labelOf(submitBtn)) : '',
+            editableCount,
+            hasCourseButtons,
+            hasTipDetail,
+            hasQuestionShell,
+        };
+    """
+
+    def _check_direct_editable_redo_page(self) -> Optional[Dict]:
+        """旧版播放器页面已直接处于可重新作答状态时返回 ready=True 的诊断字典；脚本失败或结果异常返回 None。"""
+        driver = getattr(self, 'driver', None)
+        if driver is None:
+            return None
+        try:
+            result = driver.execute_script(self.DIRECT_REDO_READY_JS)
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
+            return None
+        if isinstance(result, dict) and isinstance(result.get('ready'), bool):
+            return result
+        return None
+
     def _report_redo_entry_unconfirmed(self) -> None:
         """未找到重做入口时，把最后一次扫描到的页面控件写进日志，便于判断是哪种页面。"""
         diag = getattr(self, '_last_redo_entry_diag', None)
@@ -472,8 +552,16 @@ class TaskFlowMixin:
         matched = diag.get('matched') or 0
         reason = (f'找到 {matched} 个重做按钮，无法确定点哪个' if matched > 1
                   else '页面上没有可点击的重做按钮')
-        logger.warning("重做入口未确认（%s）：url=%s iframe=%s 可见控件=%s",
-                       reason, diag.get('url', ''), diag.get('iframes', 0), ' | '.join(controls))
+        direct = diag.get('direct')
+        direct_text = ''
+        if isinstance(direct, dict):
+            # 旧版播放器「直接可作答」检测为什么没放行：提交按钮/可用作答控件数/题页外壳/作答详情
+            direct_text = (f" direct=submit:{bool(direct.get('submitFound'))}"
+                           f"/editable:{direct.get('editableCount', 0)}"
+                           f"/shell:{bool(direct.get('hasQuestionShell'))}"
+                           f"/tip:{bool(direct.get('hasTipDetail'))}")
+        logger.warning("重做入口未确认（%s）：url=%s iframe=%s 可见控件=%s%s",
+                       reason, diag.get('url', ''), diag.get('iframes', 0), ' | '.join(controls), direct_text)
         preview = '、'.join(controls[:12]) or '无'
         print(f"    重做入口诊断：{reason}；可见控件 {len(controls)} 个：{preview}")
 
@@ -481,7 +569,8 @@ class TaskFlowMixin:
     REDO_ENTRY_POLL_SECONDS = 0.5
 
     def _wait_completed_task_redo_entry(self):
-        """轮询查找重做入口：返回 True/False/None/'auth_failed'，或 'publish' 表示交给 iPublish 流程处理。"""
+        """轮询查找重做入口：返回 True/False/None/'auth_failed'，'publish' 表示交给 iPublish 流程处理，
+        'direct_editable' 表示旧版播放器页面本来就可以直接作答（不用点重做按钮）。"""
         deadline = time.monotonic() + self.REDO_ENTRY_WAIT_SECONDS
         stop_event = getattr(self, 'stop_requested', None)
         relogin_tried = False
@@ -497,6 +586,16 @@ class TaskFlowMixin:
             redo_ready = self._prepare_completed_task_redo()
             if redo_ready is not None:
                 return redo_ready
+            # 没有重做按钮时，再看旧版播放器是否本来就处于可作答状态；找到多个重做按钮（有歧义）时不放行。
+            diag = getattr(self, '_last_redo_entry_diag', None)
+            ambiguous = isinstance(diag, dict) and (diag.get('matched') or 0) > 1
+            # 测试桩 MagicMock(spec=AISolver) 会返回 MagicMock，只认真正的 dict 且 ready 恰为 True。
+            direct = None if ambiguous else self._check_direct_editable_redo_page()
+            if isinstance(direct, dict):
+                if isinstance(diag, dict):
+                    diag['direct'] = direct
+                if direct.get('ready') is True:
+                    return 'direct_editable'
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._report_redo_entry_unconfirmed()
@@ -527,6 +626,10 @@ class TaskFlowMixin:
         if redo_ready == 'publish':
             # iPublish 题目在 iframe 内，交给 _process_publish_content 进入 iframe 后按题组查找重做入口
             print("    检测到新版 ipublish 播放器，进入作答框架后再查找重做入口")
+            return True
+        if redo_ready == 'direct_editable':
+            print("    页面已直接处于可重新作答状态（含可用提交按钮与作答控件），无需点击重做按钮")
+            self._redo_prepared_for_attempt = True
             return True
         if redo_ready is not True:
             self._last_tab_outcome = 'redo_unavailable' if redo_ready is False else 'redo_unconfirmed'

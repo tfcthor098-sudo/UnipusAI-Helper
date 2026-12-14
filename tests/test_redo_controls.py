@@ -117,6 +117,104 @@ class RedoOutcomeTests(unittest.TestCase):
         self.assertIn('button.submit-btn:"答案"', logged)
         self.assertTrue(any('重做入口诊断' in str(call.args[0]) for call in out.call_args_list))
 
+    DIRECT_READY = {'ready': True, 'submitFound': True, 'submitText': '提交', 'editableCount': 3,
+                    'hasCourseButtons': True, 'hasTipDetail': True, 'hasQuestionShell': True}
+
+    def test_direct_editable_old_player_page_marks_redo_prepared_without_clicking_redo(self):
+        solver = self._low_score_solver()
+        solver.REDO_ENTRY_WAIT_SECONDS = 2
+        solver.driver = Mock()
+        solver.driver.execute_script.return_value = dict(self.DIRECT_READY)
+        solver._is_currently_on_sso = Mock(return_value=False)
+        solver._is_publish_page = Mock(return_value=False)
+
+        def scan(*_args, **_kwargs):
+            solver._last_redo_entry_diag = {'url': 'pc.html', 'iframes': 1, 'matched': 0, 'controls': []}
+            return None
+
+        solver._prepare_completed_task_redo = Mock(side_effect=scan)
+        with patch('builtins.print') as out:
+            self.assertTrue(solver._prepare_selected_low_score_redo('Exercise'))
+        self.assertTrue(solver._redo_prepared_for_attempt)
+        self.assertEqual(solver._last_tab_outcome, '')
+        self.assertEqual(solver._prepare_completed_task_redo.call_count, 1)
+        solver.driver.execute_script.assert_called_once_with(AISolver.DIRECT_REDO_READY_JS)
+        self.assertTrue(any('无需点击重做按钮' in str(call.args[0]) for call in out.call_args_list))
+        # 已放行后，页面流程再次调用时直接跳过，不重复扫描
+        self.assertTrue(solver._prepare_selected_low_score_redo('Exercise'))
+        self.assertEqual(solver._prepare_completed_task_redo.call_count, 1)
+
+    def test_explicit_restriction_takes_precedence_over_direct_editable_check(self):
+        solver = self._low_score_solver()
+        solver.driver = Mock()
+        solver.driver.execute_script.return_value = dict(self.DIRECT_READY)
+        solver._is_currently_on_sso = Mock(return_value=False)
+        solver._is_publish_page = Mock(return_value=False)
+        solver._prepare_completed_task_redo = Mock(return_value=False)
+
+        self.assertFalse(solver._prepare_selected_low_score_redo('Exercise'))
+        self.assertEqual(solver._last_tab_outcome, 'redo_unavailable')
+        solver.driver.execute_script.assert_not_called()
+
+    def test_ambiguous_multiple_redo_buttons_not_treated_as_direct_editable(self):
+        solver = self._low_score_solver()
+        solver.REDO_ENTRY_WAIT_SECONDS = 0.05
+        solver.driver = Mock()
+        solver.driver.execute_script.return_value = dict(self.DIRECT_READY)
+        solver._is_currently_on_sso = Mock(return_value=False)
+        solver._is_publish_page = Mock(return_value=False)
+
+        def scan(*_args, **_kwargs):
+            solver._last_redo_entry_diag = {'url': 'pc.html', 'iframes': 0, 'matched': 2, 'controls': []}
+            return None
+
+        solver._prepare_completed_task_redo = Mock(side_effect=scan)
+        with patch('builtins.print'), patch('unipus_helper.solver.task_flow.logger'):
+            self.assertFalse(solver._prepare_selected_low_score_redo('Exercise'))
+        self.assertEqual(solver._last_tab_outcome, 'redo_unconfirmed')
+        solver.driver.execute_script.assert_not_called()
+
+    def test_non_dict_or_not_ready_direct_check_still_times_out_with_diagnostics(self):
+        for script_result in (Mock(), None, {'ready': 'yes'},
+                              {'ready': False, 'submitFound': True, 'editableCount': 0,
+                               'hasQuestionShell': True, 'hasTipDetail': True}):
+            with self.subTest(script_result=script_result):
+                solver = self._low_score_solver()
+                solver.REDO_ENTRY_WAIT_SECONDS = 0.03
+                solver.driver = Mock()
+                solver.driver.execute_script.return_value = script_result
+                solver._is_currently_on_sso = Mock(return_value=False)
+                solver._is_publish_page = Mock(return_value=False)
+
+                def scan(*_args, solver=solver, **_kwargs):
+                    solver._last_redo_entry_diag = {'url': 'pc.html', 'iframes': 1, 'matched': 0,
+                                                    'controls': ['a.btn:"提 交"']}
+                    return None
+
+                solver._prepare_completed_task_redo = Mock(side_effect=scan)
+                with patch('unipus_helper.solver.task_flow.logger') as log, patch('builtins.print'):
+                    self.assertFalse(solver._prepare_selected_low_score_redo('Exercise'))
+                self.assertEqual(solver._last_tab_outcome, 'redo_unconfirmed')
+                self.assertFalse(solver._redo_prepared_for_attempt)
+                logged = ' '.join(str(arg) for arg in log.warning.call_args.args)
+                self.assertIn('a.btn:"提 交"', logged)
+                self.assertEqual('direct=submit:True/editable:0' in logged,
+                                 isinstance(script_result, dict) and script_result['ready'] is False)
+
+    def test_direct_check_without_driver_or_with_script_error_returns_none(self):
+        solver = object.__new__(AISolver)
+        self.assertIsNone(solver._check_direct_editable_redo_page())
+        solver.driver = Mock()
+        solver.driver.execute_script.side_effect = RuntimeError('boom')
+        self.assertIsNone(solver._check_direct_editable_redo_page())
+
+    def test_direct_redo_ready_script_regexes_use_single_backslashes(self):
+        self.assertNotIn(r'\\s', AISolver.DIRECT_REDO_READY_JS)
+        self.assertNotIn(r'\\b', AISolver.DIRECT_REDO_READY_JS)
+        self.assertIn(r'/\s+/g', AISolver.DIRECT_REDO_READY_JS)
+        # 只读脚本：绝不点击任何控件
+        self.assertNotIn('.click(', AISolver.DIRECT_REDO_READY_JS)
+
     def test_redo_entry_script_regexes_use_single_backslashes(self):
         # 原始字符串里写成 \\s 时，浏览器拿到的正则会去匹配“反斜杠+s”，空白处理全部失效。
         self.assertNotIn(r'\\s', AISolver.REDO_ENTRY_JS)
@@ -213,6 +311,66 @@ class RedoControlsBrowserTests(unittest.TestCase):
     def test_missing_resubmission_control_is_unconfirmed(self):
         self.check_controls('<p>最终得分：20</p><button>提交</button>', expected=None)
 
+
+    # ---- 旧版播放器（_explorationpc_default / course-v2）直接可重做页 ----
+    TIP_DETAIL = '<div class="course-page-tip"><a class="course-page-tip-detail" id="detail">作答详情</a></div>'
+    SUBMIT_BAR = '<div class="course-page-buttons"><a class="btn" id="submit">提 交</a></div>'
+
+    def check_direct_redo(self, body, *, expected):
+        html = ('''<!doctype html><meta charset="utf-8">
+        <script>
+        window.clicked = [];
+        document.addEventListener('click', event => window.clicked.push(event.target.id));
+        </script>''' + re.sub(r'[^\x00-\x7f]', lambda match: f'&#{ord(match.group())};', body))
+        self.driver.get('data:text/html;charset=utf-8,' + quote(html))
+        solver = object.__new__(AISolver)
+        solver.driver = self.driver
+        solver.stop_requested = threading.Event()
+        solver._should_stop = lambda: False
+        solver._retry_hint = ''
+        solver._redo_current_attempt = True
+        solver._redo_prepared_for_attempt = False
+        solver._redo_original_score = 0
+        solver._last_tab_outcome = ''
+        solver._score_is_abnormal = Mock(return_value=True)
+        solver.REDO_ENTRY_WAIT_SECONDS = 0.3
+        solver.REDO_ENTRY_POLL_SECONDS = 0.05
+        with patch('builtins.print'), patch('unipus_helper.solver.task_flow.logger'):
+            self.assertIs(solver._prepare_selected_low_score_redo('Exercise'), expected)
+        self.assertIs(solver._redo_prepared_for_attempt, expected)
+        if not expected:
+            self.assertEqual(solver._last_tab_outcome, 'redo_unconfirmed')
+        # 无论是否放行，都绝不能点到「提 交」或其他任何控件
+        self.assertEqual(self.driver.execute_script('return window.clicked;'), [])
+        return solver
+
+    def test_explorationpc_direct_editable_dropdown_page_is_ready_without_clicking_submit(self):
+        blanks = ''.join(f'<div class="scoop-select-wrapper" id="blank{i}">请选择</div>' for i in range(3))
+        self.check_direct_redo(self.TIP_DETAIL + f'<div class="layout-container">{blanks}</div>'
+                               + self.SUBMIT_BAR, expected=True)
+
+    def test_explorationpc_direct_editable_writing_page_is_ready_without_clicking_submit(self):
+        self.check_direct_redo(self.TIP_DETAIL + '<div class="question-inputbox"><textarea id="essay"></textarea></div>'
+                               + self.SUBMIT_BAR, expected=True)
+
+    def test_explorationpc_readonly_or_disabled_submit_page_is_not_direct_editable(self):
+        for body in (
+            self.TIP_DETAIL + '<div class="layout-container"><textarea id="essay"></textarea></div>'
+            '<div class="course-page-buttons"><a class="btn disabled" id="submit">提 交</a></div>',
+            self.TIP_DETAIL + '<div class="layout-container"><div class="scoop-select-wrapper">A</div></div>'
+            '<div class="course-page-buttons"><a class="btn" id="next">继续学习</a></div>',
+            '<div class="layout-container"><textarea readonly>old</textarea><input disabled value="x"></div>'
+            + self.SUBMIT_BAR,
+            '<p>最终得分：20</p><button>提交</button>',
+        ):
+            with self.subTest(body=body):
+                self.check_direct_redo(body, expected=False)
+
+    def test_explorationpc_modal_submit_button_is_not_treated_as_page_submit(self):
+        self.check_direct_redo(
+            '<div class="layout-container"><textarea id="essay"></textarea></div>'
+            '<div class="ant-modal"><button type="submit" id="modal-submit">提交</button></div>',
+            expected=False)
 
 if __name__ == '__main__':
     unittest.main()

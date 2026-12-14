@@ -81,7 +81,7 @@ UnipusAI_Helper.py (__main__)
 | 文件 | 类 | 内容 |
 | --- | --- | --- |
 | `solver.py` | `AISolver` 本体 | `__init__`、停止（`request_stop`/`_should_stop`）、驱动错误判断（`_is_fatal_driver_error`/`_is_window_closed_error`/`_is_driver_timeout_error`）、`_ensure_active_window`、`_run_tracked_tab`、题目进度跟踪 `_track_*`、`_execute_publish_question` |
-| `task_flow.py` | `TaskFlowMixin` | `process_selected_tabs`（批量处理、低分重做）、读分（`_read_task_score`、`read_task_page_score`、`_read_publish_scope_score`）、重做入口（`REDO_ENTRY_JS`、`_prepare_completed_task_redo`、`_prepare_selected_low_score_redo`）、`_click_directory_task`、`_process_selected_tab` |
+| `task_flow.py` | `TaskFlowMixin` | `process_selected_tabs`（批量处理、低分重做）、读分（`_read_task_score`、`read_task_page_score`、`_read_publish_scope_score`）、重做入口（`REDO_ENTRY_JS`、`_prepare_completed_task_redo`、`_prepare_selected_low_score_redo`；旧版播放器直接可作答页用只读的 `DIRECT_REDO_READY_JS` / `_check_direct_editable_redo_page`，不点「提交」）、`_click_directory_task`、`_process_selected_tab` |
 | `reading_context.py` | `ReadingContextMixin` | `_answer_chunked_fill`、阅读材料（`_load_reading_context*`、`_ensure_reading_context_for_ai`、`_load_learning_inline`）、词汇（`_vocab`、`_harvest_vocabulary`）、口语稿 `_speaking_script_for`、`_repair_questions`、写作题写入前字数核对与扩写 `_ensure_writing_length` |
 | `page_flow.py` | `PageFlowMixin` | `_process_tab_with_accumulation`、素材预取、排序题对齐、`_process_current_tab_content`（一般播放器当前页，拆成阶段方法，见下文「一般播放器当前页的处理流程」）、`solve_current_page`、内容哈希、一二级 Tab、`_handle_confirm_dialog`、`_page_needs_answer` |
 | `answer_api_mixin.py` | `AnswerApiMixin` | 官方答案接口 `_answer_api_*`：准备、转换、对齐、覆盖判断、报告 |

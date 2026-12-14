@@ -20,6 +20,10 @@
 - **最后更新**：2026-12-14
 - **当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**：
+  - 下一提交：旧版播放器（`_explorationpc_default` / `course-v2`）低分重做时，页面本来就可直接作答（有「作答详情」、可用的「提 交」和作答控件），不再误判「未确认重新作答入口」（见 [2026-12-14_09_explorationpc-direct-redo.md](2026-12-14_09_explorationpc-direct-redo.md)）。
+    - 新增只读检测 `DIRECT_REDO_READY_JS` / `_check_direct_editable_redo_page`，返回 `'direct_editable'` 时直接放行；
+    - 「提交」仍不进 `REDO_LABELS`，绝不当重做按钮点；
+    - 方案由 Gemini 撰写；待真实账号实测。
   - `b882abf` + 下一提交：整理方案 01 的 4.4，`parser_strategies.py` 按题型拆成包 `parser_strategies/`（见 [2026-12-14_08_split-parser-strategies.md](2026-12-14_08_split-parser-strategies.md)）。
     - 23 个策略类分到 `choice`、`fill`、`record`、`text`、`matching`、`content` 六个子模块，包根重新导出全部类，导入语句不变；
     - 新增护栏 `tests/test_parser_strategies_package.py`；
@@ -60,6 +64,7 @@
   - `cb14055`：账号管理与「我的作业」，修复旧版页面重做入口识别
   - `efbbffa`：低分重做入口、手动重新查分、SSO 自动重登与单元测试提交改进
 - **当前未提交改动**：无（`GEMINI.md` 有用户/另一位助手的未提交修改，未动）。
+  - 最近一次是旧版播放器直接可重做页修复：683 项单测通过（新增 10 项，含 4 项无头 Chrome）；已重打 exe 并通过 `--smoke-test`；待真实账号实测（`Unit 2 · Skill sharpening · Exercise` / `Unit 3 · Writing task` 低分重做，看日志「无需点击重做按钮」；仍失败时看警告末尾的 `direct=submit:…/editable:…`）。
   - 最近一次是整理方案 01 的 4.4：`parser_strategies.py` 按题型拆成包。673 项单测通过；已重打 exe 并通过 `--smoke-test`；待真实账号实测，和 4.3 一起测，看日志里识别出的题型和题数是否和以前一致。新增策略类时，要在包的 `__init__.py` 里导出并加进 `__all__`。
   - 再上一步是整理方案 01 的 4.3：`AnswerExecutor` 按题型拆成 `unipus_helper/executor/` 下的 5 个 mixin。671 项单测通过；已重打 exe 并通过 `--smoke-test`；待真实账号实测（选择/填空、录音、写作、下拉各一个任务）。测试要替换全局名时，patch 要打在方法所在的 mixin 模块上。
   - 更早是整理方案 01 的 4.1：拆分 `_process_current_tab_content`。668 项单测通过；已重打 exe 并通过 `--smoke-test`。用户实测写作题得 72 分（字数修复前是 46 分），反馈目前无问题；没拿到日志，普通题和录音题没有单独确认。
@@ -94,6 +99,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-14 | [2026-12-14_09_explorationpc-direct-redo.md](2026-12-14_09_explorationpc-direct-redo.md) | 旧版播放器（`course-v2`）低分重做被跳过：重新打开已提交任务时页面直接可作答，没有「重做」按钮，程序只认重做按钮，报「未确认重新作答入口」。新增只读检测（可用的页面提交按钮 + 可用作答控件 + 旧版题页外壳）放行为 `'direct_editable'`，「提交」不进重做名单、绝不点击；有多个重做按钮或平台写明不可重做时仍按原逻辑；超时诊断追加 `direct=…`（方案由 Gemini 撰写） | `unipus_helper/solver/task_flow.py`, `tests/test_redo_controls.py`, `docs/CODEBASE_GUIDE.md` | 683 项单测通过、故意改坏验证有效、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-14 | [2026-12-14_08_split-parser-strategies.md](2026-12-14_08_split-parser-strategies.md) | 整理方案 01 的 4.4：`parser_strategies.py` 有 2055 行、23 个策略类。原样拆成同名包，按题型分 6 个子模块（选择、填空、录音、文本、匹配、非常规内容），`__init__` 重新导出全部类和 `__all__`；匹配类有一处反向调用改成直接调用被转发的方法，避免循环导入 | `unipus_helper/parser_strategies/*.py`（删除 `parser_strategies.py`）, `tests/test_parser_strategies_package.py`, `docs/CODEBASE_GUIDE.md` | 673 项单测通过、逐类比对确认只是搬家、故意改坏验证护栏有效、代码已提交 `b882abf`、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-14 | [2026-12-14_07_split-answer-executor.md](2026-12-14_07_split-answer-executor.md) | 整理方案 01 的 4.3：`AnswerExecutor` 一个类 104 个成员挤在 2345 行里。按题型原样搬到 `unipus_helper/executor/` 的 `ChoiceFillMixin`、`RecordMixin`、`TextMixin`、`MatchingMixin`、`DropdownMixin`，本体只留分派、答案切分与清理、提交和通用解析（382 行）；其他模块按类名调用的方法留在本体，调用方不用改；测试里的 patch 改到方法所在的模块 | `unipus_helper/answer_executor.py`, `unipus_helper/executor/*.py`, `tests/test_executor_mixins.py`, `tests/test_dropdown_select.py`, `tests/test_task_safety.py`, `tests/test_text_write_fallback.py`, `tests/test_screenshot_and_timeout.py`, `docs/CODEBASE_GUIDE.md` | 671 项单测通过、逐成员比对确认只是搬家、故意改坏验证护栏有效、代码已提交 `868c8a0`…`f5b0203`、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-14 | [2026-12-14_06_split-process-current-tab-content.md](2026-12-14_06_split-process-current-tab-content.md) | 整理方案 01 的 4.1：`_process_current_tab_content` 有 589 行、62 个局部变量、70 个 `return`，改一处要先读懂几百行。先补 77 项控制流测试（覆盖率 40% → 60%），再把状态收进 `_TabRun`，拆成阶段方法（返回 `None` / `True` / `False` / `_LOOP_CONTINUE` / `_LOOP_BREAK`），普通题再拆成官方答案、补材料、大块填空、取 AI 回答、写入 5 步；拆出的方法都登记进 `REAL_METHODS` | `unipus_helper/solver/page_flow.py`, `tests/test_page_flow_paths.py`, `tests/test_task_safety.py`, `docs/CODEBASE_GUIDE.md`, `docs/plans/2026-12-14_cleanup-01_giant-functions.md` | 668 项单测通过、逐行比对确认只是搬家、故意改坏验证测试有效、代码已提交 `9cb1f34`…`08de563`、已重打 exe 并通过自检；用户实测写作题 72 分，反馈目前无问题 |
