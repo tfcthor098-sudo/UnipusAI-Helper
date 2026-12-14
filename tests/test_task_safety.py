@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import io
 import os
 import queue
@@ -20,8 +21,23 @@ from unipus_helper.course_catalog import CourseCatalogMixin, select_course_unit
 from unipus_helper.workbench_controller import WorkbenchController
 
 
+# solver_stub() 上默认执行真实实现的 AISolver 方法。
+# MagicMock(spec=AISolver) 会把 self.xxx(...) 接住、返回一个 MagicMock，真实逻辑不执行，测试照样能过。
+# 名单里的方法仍是 MagicMock（可断言调用；单个测试可以改它的 side_effect），默认走真实逻辑。
+# 所以生产代码调用这些方法可以直接写 self.xxx(...)，不必写成 AISolver.xxx(self, ...)。
+# 新加的纯逻辑方法（不碰浏览器、AI、文件）在这里登记即可。
+# 见 docs/plans/2026-12-14_cleanup-02_solver-mixin-lookup.md。
+REAL_METHODS = (
+    '_tab_failure_status',
+    '_wait_completed_task_redo_entry',
+    '_ensure_writing_length',
+)
+
+
 def solver_stub():
     solver = MagicMock(spec=m.AISolver)
+    for name in REAL_METHODS:
+        getattr(solver, name).side_effect = functools.partial(getattr(m.AISolver, name), solver)
     for name in ('driver', 'prompt_builder', 'video_handler', 'parser', 'executor', 'ai_client'):
         setattr(solver, name, MagicMock())
     solver.stop_requested = threading.Event()
@@ -39,11 +55,8 @@ def solver_stub():
     solver._ensure_reading_context_for_ai.return_value = False
     solver._ensure_active_window.return_value = True
     solver._last_tab_outcome = ''
-    solver._tab_failure_status.side_effect = lambda: m.AISolver._tab_failure_status(solver)
     solver.REDO_ENTRY_WAIT_SECONDS = 0
     solver.REDO_ENTRY_POLL_SECONDS = 0
-    solver._wait_completed_task_redo_entry.side_effect = (
-        lambda: m.AISolver._wait_completed_task_redo_entry(solver))
     solver._generate_content_hash_from_direction.return_value = 'direction'
     solver._skip_transcription.return_value = False
     solver._preprocess_video_if_needed.return_value = True

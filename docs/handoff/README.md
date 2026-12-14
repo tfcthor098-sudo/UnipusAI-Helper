@@ -20,6 +20,11 @@
 - **最后更新**：2026-12-14
 - **当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**：
+  - `5b22986` + 下一提交：整理方案 02（见 [2026-12-14_05_solver-wiring-guard.md](2026-12-14_05_solver-wiring-guard.md)）。
+    - `tests/test_solver_wiring.py` 检查 AISolver 占位的赋值、mixin 之间没有同名方法；
+    - 新增 `scripts/solver_method_map.py`，查方法所在的文件和行号；
+    - `solver_stub()` 新增 `REAL_METHODS` 名单，名单里的方法经 `self` 调用时走真实实现；
+    - 只改了测试、脚本和文档。
   - `aebe270`：整理方案 03：工作区换行符统一为 LF。新增 `.gitattributes` 的 `* text=auto eol=lf` 和 `.editorconfig`；新增 `scripts/normalize_eol.py`，用来转换工作区（112 个文件 CRLF→LF，索引不变）。见 [2026-12-14_04_line-endings-lf.md](2026-12-14_04_line-endings-lf.md)
   - `93faef4`：下拉选择填空不再交白卷：JS 兜底不再自己改写显示文本冒充选中，整题返回前逐空回读；菜单打不开时不再问 AI、不提交；菜单检测不再因 `opacity: 0` 漏判，兼容非 `.ant-dropdown` 外壳与悬停触发，下拉作答期间静默还原最小化窗口；提交确认弹窗关不掉时不再每秒连点、不再挡住完成检查（见 [2026-12-14_03_dropdown-zero-score-and-submit-loop.md](2026-12-14_03_dropdown-zero-score-and-submit-loop.md)）
   - `d78faf3`：写作题不再按「简答题 + 简洁」出题：识别写作题与字数要求（题目写明优先，否则默认 150-200 词），提示词要求字数与纯文本，写入前词数不足先请 AI 扩写（最多 2 次），写入前去掉 Markdown；解析时补抓输入框占位提示与字数行（见 [2026-12-14_02_writing-task-length.md](2026-12-14_02_writing-task-length.md)）
@@ -43,17 +48,21 @@
   - `cb14055`：账号管理与「我的作业」，修复旧版页面重做入口识别
   - `efbbffa`：低分重做入口、手动重新查分、SSO 自动重登与单元测试提交改进
 - **当前未提交改动**：无（`GEMINI.md` 有用户/另一位助手的未提交修改，未动）。
-  - 最近一次是整理方案 03（`aebe270`）：工作区统一为 LF，索引内容没变。582 项单测通过；已重打 exe 并通过 `--smoke-test`。
+  - 最近一次是整理方案 02：接线护栏、方法位置脚本、测试桩真实方法名单。591 项单测通过。生产代码没动，所以没有重打 exe。
+  - 再上一步是整理方案 03（`aebe270`）：工作区统一为 LF，索引内容没变。582 项单测通过；已重打 exe 并通过 `--smoke-test`。
   - 以后用脚本写文件要带 `newline='\n'`。其他工作副本运行 `python scripts/normalize_eol.py` 转换。
   - 再上一步修复 `Skill sharpening / Exercise` 下拉题 0 分交白卷与提交确认死循环：`_force_select_by_js` 只认 React 自己重渲染出的文字，`_verify_dropdown_blanks` 整题回读，`last_dropdown_open_failed` 让页面流程不重问 AI、不提交，`window_guard.allow_interaction` 包住下拉作答，`_find_visible_dropdown_menus` 不再看 opacity 并反向回溯选项，`_handle_confirm_dialog` 加 `confirm_pending` 冷却与 `success_dialog`，`_wait_for_submit_complete` 同一弹窗再次命中就做完成检查。580 项单测通过（新增 21 项，含 10 项无头 Chrome 夹具）；已提交推送 `93faef4`，已重打 exe 并通过 `--smoke-test`；待真实账号实测（看日志「诊断 DOM: …」）。再上一步修复写作题字数不足得低分：新增 `unipus_helper/writing_rules.py`，`PromptBuilder._build_text` 对写作题标「【写作题】」并要求字数，`ReadingContextMixin._ensure_writing_length` 写入前不足字数就扩写，`AnswerExecutor._fill_text` 写入前 `strip_markdown`，`GenericReplyStrategy._input_hint` 补抓字数提示。559 项单测通过（新增 20 项）；已重打 exe 并通过 `--smoke-test`；待真实账号实测。再上一步（`aba15e8`）修复逐字输入后校验失败的诊断与兜底，实测时看日志「逐字输入后回读不一致: …」确认真实根因。方案文件 `docs/plans/2026-12-10_02_*.md`、`docs/plans/2026-12-11_*.md` 由用户提供，未纳入提交。
 - **拆分 `UnipusAI_Helper.py`：已全部完成**（第 1 步 `f0f7168`、第 2 步 `5ee92fe` + `520787b`、第 3 步 `6334091` + `dec23e9` + `b83008f`、第 4 步 `b858d36`）。主模块现在只剩转发导入、`UCampusBot.app_globals = globals()` 和 `start_application`。
-- **拆分后的整理方案（建议顺序 03 → 02 → 01；03 已完成，02、01 只有方案，未排期）**：[01 巨型函数与超大文件](../plans/2026-12-14_cleanup-01_giant-functions.md)（`_process_current_tab_content` 589 行的分段地图与拆法、`answer_executor.py` 按题型分块）；[02 AISolver mixin 的跳转与测试桩](../plans/2026-12-14_cleanup-02_solver-mixin-lookup.md)（占位赋值护栏、`solver_stub()` 的「执行真实实现」名单，01 之前要先做）；[03 换行符不统一](../plans/2026-12-14_cleanup-03_line-endings.md)（索引全是 LF、只有工作区混用，统一 LF 的步骤与回退）。
+- **拆分后的整理方案（建议顺序 03 → 02 → 01；03 已完成，02 已完成 A.1、A.3、B'，01 只有方案，可以开始）**：[01 巨型函数与超大文件](../plans/2026-12-14_cleanup-01_giant-functions.md)（`_process_current_tab_content` 589 行的分段地图与拆法、`answer_executor.py` 按题型分块）；[02 AISolver mixin 的跳转与测试桩](../plans/2026-12-14_cleanup-02_solver-mixin-lookup.md)（占位赋值护栏、`solver_stub()` 的「执行真实实现」名单，01 之前要先做）；[03 换行符不统一](../plans/2026-12-14_cleanup-03_line-endings.md)（索引全是 LF、只有工作区混用，统一 LF 的步骤与回退）。
 - **先看哪个文件**：任务流程（批量处理、选任务、读分、重做、当前页作答、Publish 题组与测验、SSO 恢复、音视频、提交等待）看 `unipus_helper/solver/`，方法在哪个 mixin 见 `docs/CODEBASE_GUIDE.md` 的「AISolver 方法分布」；题目解析看 `question_parser.py`/`parser_strategies.py`/`publish/parser.py`；填答看 `answer_executor.py`/`publish/executor.py`；登录与浏览器看 `ucampus_bot.py`；界面与调度看 `workbench_controller.py`、`qml/`。
 - **浏览器命令超时/断连**：判定统一用 `unipus_helper/web_helper.py` 的 `is_driver_timeout_error` / `is_fatal_driver_error` / `is_driver_unrecoverable_error`；辅助函数里的宽泛 `except` 遇到这类异常要 `raise_if_unrecoverable(exc)` 上抛，交给 `process_selected_tabs` 熔断，不能吞掉重试。任何截图（CDP `Page.captureScreenshot`、`element.screenshot_as_png`）都要包在 `pause_popup_watcher(driver)` + `window_guard.allow_capture(driver)` 里，否则浏览器最小化时会卡死 chromedriver。
 - **下拉选择填空**：任何兜底都不得自己改写 `.user-answer-text` 或选中样式再拿它当校验依据（2026-12-14 因此交白卷得 0 分）；是否选上只看页面自己渲染出的文字。需要页面真正出帧的交互包在 `window_guard.allow_interaction(driver)` 里。
 - **配置热更新**：保存配置后走 `ConfigEditor._apply_saved` → `WorkbenchController.apply_config` → `UCampusBot.apply_config` / `AISolver.apply_config` → 各组件 `apply_config`。新增配置项时，若组件在 `__init__` 里缓存了派生值（客户端、间隔、开关等），要在其 `apply_config` 里同步；`bot.config` 里的 `username`/`password` 是当前登录账号，热更新必须保留。
 - **调试开关**：`DEBUG_MODE` 由 `Config.from_json`/`Config.from_dict` 写在 `unipus_helper/app_runtime.py`，代码里一律读 `app_runtime.DEBUG_MODE`；`from ... import DEBUG_MODE` 只是快照。
 - **`AISolver` 名字注入**：mixin 方法体里写死的 `AISolver.xxx`（测试会传 `MagicMock(spec=AISolver)` 作 `self`，不能改成 `type(self).xxx`）按模块全局名查找。`solver/{task_flow,page_flow,publish_flow,publish_quiz,sso_recovery}.py` 和 `publish/frame.py`、`publish/executor.py`、`page_waits.py` 的模块级 `AISolver`（占位 `None`）由 `solver/solver.py` 末尾统一赋值；`UCampusBot.solver_cls` 在 `ucampus_bot.py` 里直接 import；`UCampusBot.app_globals = globals()` 仍由主模块设置。子模块不得 `import UnipusAI_Helper`。测试里替换名字类的 patch 要打到调用方所在的 mixin 模块。
+  - `tests/test_solver_wiring.py` 是接线护栏：漏占位、漏登记、mixin 之间同名都会让单测失败。
+  - 查方法位置：`python scripts/solver_method_map.py 名字片段`。
+  - 新写的纯逻辑方法登记进 `tests/test_task_safety.py` 的 `REAL_METHODS`，就可以直接写 `self.xxx(...)`；`solver_stub()` 不会再把调用吞掉。
 - **工作区既有未跟踪文件（用户本地调试/启动文件，严禁误删或提交）**：
   - `_debug/`、`_selftest.py`、`headless_*.py`、`submit_probe.py`、`启动U校园助手.bat`
 - **本地运行与测试提示**：
@@ -69,6 +78,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-14 | [2026-12-14_05_solver-wiring-guard.md](2026-12-14_05_solver-wiring-guard.md) | 整理方案 02：原来 AISolver 的占位接线全靠人记，`MagicMock(spec=AISolver)` 测试桩会吞掉 `self.xxx` 调用。新增接线护栏测试（漏占位、漏登记、mixin 同名都会失败）、只读源码的方法位置脚本，`solver_stub()` 新增 `REAL_METHODS` 名单（`side_effect` 走真实实现）；A.2 类型提示验证不了，没做 | `tests/test_solver_wiring.py`, `tests/test_task_safety.py`, `scripts/solver_method_map.py`, `docs/CODEBASE_GUIDE.md`, `docs/plans/2026-12-14_cleanup-02_solver-mixin-lookup.md` | 591 项单测通过、护栏已用故意弄坏的接线验证、A 已提交 `5b22986`；生产代码未动，不需要重打 exe |
 | 2026-12-14 | [2026-12-14_04_line-endings-lf.md](2026-12-14_04_line-endings-lf.md) | 整理方案 03：索引全是 LF，但工作区 112 个 CRLF、67 个 LF、1 个混用。统一为 LF：`.gitattributes` 加 `* text=auto eol=lf`，新增 `.editorconfig`；新增 `scripts/normalize_eol.py`，只转换没有未提交改动的已跟踪文件，并刷新索引缓存以免误报「已修改」；AGENTS.md 加上脚本写文件带 `newline` 的约定 | `.gitattributes`, `.editorconfig`, `scripts/normalize_eol.py`, `tests/test_normalize_eol.py`, `AGENTS.md`, `docs/plans/2026-12-14_cleanup-03_line-endings.md` | 582 项单测通过、索引内容不变、已提交推送 `aebe270`、已重打 exe 并通过自检 |
 | 2026-12-14 | [2026-12-14_03_dropdown-zero-score-and-submit-loop.md](2026-12-14_03_dropdown-zero-score-and-submit-loop.md) | Skill sharpening 下拉题答案正确却 0 分：菜单 7 次都没检出，`_force_select_by_js` 先改写显示文字再回读，假成功后提交了空白页；提交后确认弹窗关不掉，每秒连点「确定」并跳过完成检查直到超时。兜底只认 React 自己渲染的文字 + 整题回读；打不开菜单不重问 AI、不提交；菜单检测不看 opacity、认非 `.ant-dropdown` 外壳与悬停触发、下拉作答时静默还原最小化窗口、失败打印 DOM 快照；确认弹窗冷却防连点、成功弹窗直接确认、同一弹窗再次命中即检查完成 | `unipus_helper/{page_scripts,answer_executor,window_guard,parser_strategies}.py`, `unipus_helper/solver/{page_flow,submit_wait}.py`, `tests/test_dropdown_select.py`, `tests/test_task_safety.py` | 580 项单测通过、已提交推送 `93faef4`、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-14 | [2026-12-14_02_writing-task-length.md](2026-12-14_02_writing-task-length.md) | 写作题得 46 分、只写 77 词：原因是写作题被当成「简答题」并要求「简洁」、字数要求不进提示词、Markdown 星号原样提交；新增写作题识别与字数提取（题目写明优先，默认 150-200 词），提示词要求字数与纯文本，写入前词数不足请 AI 扩写，写入前清理 Markdown | `unipus_helper/{writing_rules,prompt_builder,parser_strategies,answer_executor}.py`, `unipus_helper/solver/{reading_context,page_flow}.py`, `tests/test_writing_requirements.py`, `docs/CODEBASE_GUIDE.md` | 559 项单测通过、已提交推送 `d78faf3`、已重打 exe 并通过自检；待真实账号实测 |

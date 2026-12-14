@@ -2,7 +2,12 @@
 
 - **日期**：2026-12-14
 - **基线**：`feat/fast-startup-and-study-features` @ `8e34084`
-- **状态**：只有方案，未改代码
+- **状态**：**A.1、A.3、B' 已完成**（2026-12-14），执行记录见 [交接 2026-12-14_05](../handoff/2026-12-14_05_solver-wiring-guard.md)。
+  - A.2（IDE 类型提示）没做：这里无法打开 PyCharm 或 Pylance，验证不了跳转是否生效。按本文的规则，验证不了就先不改生产代码。
+  - B 不排期。
+  - 执行时的调整：
+    - 护栏测试多加了一项：`AISolver` 与各 mixin 之间不能有同名属性（MRO 遮蔽）。
+    - B' 没有用 `types.MethodType` 直接替换桩上的方法，而是保留 MagicMock，只设 `side_effect`。这样可以断言调用，单个测试也能改 `side_effect`；`test_task_safety` 里原本就有几处测试是这样覆盖 `_tab_failure_status` 的。
 - **系列**：[01 巨型函数与超大文件](2026-12-14_cleanup-01_giant-functions.md) → 本文（02） → [03 换行符不统一](2026-12-14_cleanup-03_line-endings.md)
 - **建议顺序**：03 → 02 → 01。本文要在 01 之前做，因为 01 拆出的方法怎么调用取决于本文。
 

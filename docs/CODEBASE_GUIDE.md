@@ -98,6 +98,10 @@ UnipusAI_Helper.py (__main__)
 - 两个 mixin 定义了同名方法（按 MRO 只有一个生效）；
 - `solver_method_map.py` 的输出与运行时的类对不上。
 
+测试桩 `solver_stub()`（`tests/test_task_safety.py`）是 `MagicMock(spec=AISolver)`。它会接住 `self.xxx(...)` 并返回 MagicMock，真实逻辑不执行。登记在 `REAL_METHODS` 里的方法例外，默认走真实实现。因此：
+- 新加的纯逻辑方法（不碰浏览器、AI、文件）登记进 `REAL_METHODS`，生产代码就可以直接写 `self.xxx(...)`；
+- 没登记的方法，在桩驱动的测试里仍然要写 `AISolver.xxx(self, ...)` 才会执行真实代码。
+
 ## 核心边界
 
 - 配置与浏览器生命周期（已移到 `unipus_helper/app_runtime.py`、`unipus_helper/ucampus_bot.py`）：`Config`、`UCampusBot._ensure_environment()`、`_create_driver()`、`_login()`、`start()`。`UCampusBot.solver_cls` 在 `ucampus_bot.py` 里直接 import `AISolver`；`UCampusBot.app_globals`（= 主模块 `globals()`）仍由主模块设置。子模块不得 `import UnipusAI_Helper`。

@@ -6,6 +6,7 @@
 - 已加载的 ``unipus_helper`` 模块里不能留着值为 None 的 ``AISolver`` 占位。
 - ``AISolver`` 和各 mixin 之间不能有同名属性：按 MRO 只有排在前面的生效，另一份会悄悄变成死代码。
 - ``scripts/solver_method_map.py`` 列出的方法与运行时的类一致。
+- 测试桩 ``solver_stub()`` 的 ``REAL_METHODS`` 名单里的方法经 ``self`` 调用时走真实实现（方案 02 的 B'）。
 """
 from __future__ import annotations
 
@@ -18,9 +19,11 @@ import pathlib
 import sys
 import types
 import unittest
+from unittest.mock import MagicMock
 
-import UnipusAI_Helper  # noqa: F401  导入整个应用，保证 solver.py 末尾的赋值已经执行
+import UnipusAI_Helper  # 导入整个应用，保证 solver.py 末尾的赋值已经执行
 from unipus_helper.solver import AISolver
+from test_task_safety import REAL_METHODS, solver_stub
 
 PACKAGE_DIR = pathlib.Path(__file__).resolve().parents[1] / 'unipus_helper'
 DEFINING_MODULE = 'unipus_helper.solver.solver'
@@ -72,6 +75,35 @@ class SolverWiringTests(unittest.TestCase):
                     owners.setdefault(attr, []).append(cls.__name__)
         shadowed = {attr: classes for attr, classes in owners.items() if len(classes) > 1}
         self.assertEqual(shadowed, {}, '这些名字在多个类里都有定义，按 MRO 只有第一个生效')
+
+
+class SolverStubRealMethodsTests(unittest.TestCase):
+    """test_task_safety.solver_stub() 的 REAL_METHODS：名单里的方法经 self 调用时走真实实现（方案 02 的 B'）。"""
+
+    def test_listed_names_are_aisolver_methods(self):
+        for name in REAL_METHODS:
+            with self.subTest(method=name):
+                self.assertTrue(callable(getattr(AISolver, name, None)))
+
+    def test_listed_methods_run_real_code_through_self(self):
+        solver = solver_stub()
+        solver._last_tab_outcome = 'skipped'
+        self.assertEqual(solver._tab_failure_status(), 'skipped_no_answer')
+        question = UnipusAI_Helper.Question(1, 'Why did prices rise?', UnipusAI_Helper.QuestionType.TEXT,
+                                            None, inputs=[object()])
+        question.whole_text_answer = True
+        self.assertEqual(solver._ensure_writing_length(question, 'Costs rose.', ''), 'Costs rose.')
+        solver._ensure_writing_length.assert_called_once_with(question, 'Costs rose.', '')
+
+    def test_single_test_can_still_fake_a_listed_method(self):
+        solver = solver_stub()
+        solver._tab_failure_status.side_effect = None
+        solver._tab_failure_status.return_value = 'auth_failed'
+        self.assertEqual(solver._tab_failure_status(), 'auth_failed')
+
+    def test_unlisted_methods_are_still_swallowed_by_the_mock(self):
+        # 对照：没登记的方法照旧被 MagicMock 接住，真实逻辑不执行。
+        self.assertIsInstance(solver_stub()._harvest_vocabulary(), MagicMock)
 
 
 def _load_method_map_script():
