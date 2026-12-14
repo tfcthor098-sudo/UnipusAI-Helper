@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-14
 - **分支 / 基线提交**：`feat/fast-startup-and-study-features` @ `918cec8`
-- **工作区状态**：已提交并推送（提交号见 `git log`）；exe 待重打（用户当时程序正在运行）
+- **工作区状态**：代码已提交并推送 `aba15e8`；用户关闭程序后已重打 exe 并通过 `--smoke-test`
 - **记录人**：Claude
 
 ## 1. 背景与问题
@@ -50,8 +50,8 @@ AI回答: 1. Dear Purchasing Team, ...
 - `.venv\Scripts\python.exe -m unittest discover -s tests -p "test_text_write_fallback.py" -v`：8 项通过。
 - 全量 `.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"`（设置了 `UNIPUS_TEST_CHROMEDRIVER`）：539 项通过（原 531 + 新增 8）。
 - 本地无头 Chrome 探针（临时脚本，已删除）：同一段 361 字答案逐字输入到普通/受控 textarea 均一致。
+- 重打 exe：先把发布目录 `logs\` 和 `config.json` 备份到 `logs\dist-backup\FastStartup-logs-20261214-writefix\`，运行 `build_windows.ps1 -DistributionName UnipusAI-Helper-Redo-FastStartup`（构建日志 `logs\build-20261214-writefix.log`，脚本内 EXE 自检通过），`config.json` 与备份一致，`logs\` 已恢复；`--smoke-test` 退出码 0、stderr 为空；用 `ZlibArchiveReader` 读 `build\UnipusAI-Helper\PYZ-00.pyz` 确认 `answer_executor`、`page_flow` 已含本次新增文案。
 - **未运行**：
-  - 重打 exe 与 `--smoke-test`：用户当时打包版正在运行（会占用文件），待关闭后再打包。
   - 真实账号实测：需要用户重跑该写作任务，看日志里的「逐字输入后回读不一致: …」确认真实根因，以及 JS 兜底后能否提交成功。
 
 ## 5. 后续注意事项与待办
