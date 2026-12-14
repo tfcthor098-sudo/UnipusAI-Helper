@@ -55,11 +55,12 @@ class QuestionParser:
             GenericReplyStrategy(),
         ]
 
-    def _find_reading_question_containers(self) -> List[Any]:
+    def _find_reading_question_containers(self, root=None) -> List[Any]:
+        scope = root if root is not None else self.driver
         try:
             direction_text = ""
             try:
-                direction_elem = self.driver.find_element(
+                direction_elem = scope.find_element(
                     By.CSS_SELECTOR,
                     ".layout-direction-container .component-htmlview"
                 )
@@ -81,7 +82,7 @@ class QuestionParser:
             ]
 
             for selector in body_selectors:
-                body_containers = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                body_containers = self._scoped_candidates(root, selector)
 
                 for body in body_containers:
                     has_scoop = body.find_elements(By.CSS_SELECTOR, '.fe-scoop')
@@ -111,35 +112,35 @@ class QuestionParser:
             logger.debug(f"查找问答题失败: {e}")
             return []
 
-    def _extract_directions_from_page(self) -> str:
-        try:
-            direction_elem = self.driver.find_element(
-                By.CSS_SELECTOR,
-                ".layout-direction-container .component-htmlview"
-            )
-            return direction_elem.text.strip()
-        except:
-            pass
-
-        try:
-            direction_elem = self.driver.find_element(
-                By.CSS_SELECTOR,
-                ".abs-direction .content"
-            )
-            return direction_elem.text.strip()
-        except:
-            pass
-
-        try:
-            direction_elem = self.driver.find_element(
-                By.CSS_SELECTOR,
-                ".direction-container"
-            )
-            return direction_elem.text.strip()
-        except:
-            pass
+    def _extract_directions_from_page(self, root=None) -> str:
+        # root 不为空时只在该大题块内找指示，绝不回退读整页第一个指示（多题组页面会跨大题串用）。
+        scope = root if root is not None else self.driver
+        for selector in (".layout-direction-container .component-htmlview",
+                         ".abs-direction .content",
+                         ".direction-container"):
+            try:
+                direction_elem = scope.find_element(By.CSS_SELECTOR, selector)
+                return direction_elem.text.strip()
+            except:
+                pass
 
         return ""
+
+    def _scoped_candidates(self, root, selector: str) -> List[Any]:
+        """在 root 内找 selector；root 自身匹配时也算进去（find_elements 只找后代）。root 为空时查整页。"""
+        if root is None:
+            return self.driver.find_elements(By.CSS_SELECTOR, selector)
+        found = []
+        try:
+            if self.driver.execute_script(
+                    "return arguments[0].matches && arguments[0].matches(arguments[1]);", root, selector):
+                found.append(root)
+        except StaleElementReferenceException:
+            raise
+        except Exception:
+            pass
+        found.extend(e for e in root.find_elements(By.CSS_SELECTOR, selector) if e not in found)
+        return found
 
     def parse_all(self) -> Tuple[List[Question], str]:
         try:
@@ -148,10 +149,10 @@ class QuestionParser:
             print("     页面已更新，重新获取题目")
             return self._parse_all_once()
 
-    def _parse_all_once(self) -> Tuple[List[Question], str]:
+    def _parse_all_once(self, root=None) -> Tuple[List[Question], str]:
         self.incomplete = False
         self.non_answer_containers = 0
-        if self._is_discussion_board_page():
+        if root is None and self._is_discussion_board_page():
             print("     检测到讨论板页面，交给发帖处理器")
             try:
                 element = self.driver.find_element(By.TAG_NAME, 'body')
@@ -168,9 +169,11 @@ class QuestionParser:
             return [Question(number=1, text=topic or "讨论区发帖",
                              q_type=QuestionType.DISCUSSION_BOARD, element=element)], ""
 
-        containers = self._find_containers()
+        # 现有单测把 _find_containers 换成无参 lambda，所以整页解析时不传参数。
+        containers = self._find_containers() if root is None else self._find_containers(root)
         questions = []
-        directions = self._extract_directions_from_page()
+        directions = self._extract_directions_from_page() if root is None \
+            else self._extract_directions_from_page(root)
 
         print(f"     找到 {len(containers)} 个题目容器")
 
@@ -208,7 +211,181 @@ class QuestionParser:
                     self.incomplete = True
                 continue
 
+        if root is None and not self.incomplete:
+            self._flag_uncovered_blocks(questions)
         return questions, directions
+
+    # ---- 多题组页面（「我的作业」/测试整卷：一页平铺多个独立大题块） ----
+
+    QUESTION_BLOCK_SELECTOR = ('.question-wrap .question-basic.question-abs-question, '
+                               '.question-wrap > .question-basic')
+    NON_CHOICE_WIDGET_SELECTOR = ('.fe-scoop, .question-common-abs-textmatch, .option-wrapper, '
+                                  '.comp-abs-input input, textarea')
+
+    # 去掉互相嵌套的元素，只留最外层，保持 DOM 顺序。
+    _OUTERMOST_JS = """
+        var items = arguments[0] || [];
+        return items.filter(function (el) {
+            return !items.some(function (other) { return other !== el && other.contains(el); });
+        });
+    """
+
+    def _outermost(self, elements: List[Any]) -> List[Any]:
+        if len(elements) < 2:
+            return list(elements)
+        try:
+            kept = self.driver.execute_script(self._OUTERMOST_JS, list(elements))
+        except StaleElementReferenceException:
+            raise
+        except Exception:
+            return list(elements)
+        return list(kept) if isinstance(kept, (list, tuple)) else list(elements)
+
+    @staticmethod
+    def _visible(elements) -> List[Any]:
+        result = []
+        for element in elements or []:
+            try:
+                if element.is_displayed():
+                    result.append(element)
+            except StaleElementReferenceException:
+                raise
+            except Exception:
+                continue
+        return result
+
+    def find_question_blocks(self) -> List[Any]:
+        """一页里有 2 个及以上独立大题块时按 DOM 顺序返回它们；单块页面返回 []，走原来的整页解析。"""
+        try:
+            blocks = self._find_question_blocks()
+        except StaleElementReferenceException:
+            raise
+        except Exception as exc:
+            logger.debug(f"查找大题块失败: {exc}")
+            return []
+        return blocks if isinstance(blocks, list) and len(blocks) >= 2 else []
+
+    def _find_question_blocks(self) -> List[Any]:
+        found = self.driver.find_elements(By.CSS_SELECTOR, self.QUESTION_BLOCK_SELECTOR)
+        if not isinstance(found, (list, tuple)):
+            return []
+        blocks = self._outermost(self._visible(found))
+        if len(blocks) >= 2:
+            return blocks
+
+        # 通用兜底：多个顶层 .layout-container，且有多篇材料或选择题与其他题型混排。
+        layouts = self.driver.find_elements(By.CSS_SELECTOR, '.layout-container')
+        if not isinstance(layouts, (list, tuple)) or len(layouts) < 2:
+            return []
+        answer_selector = ', '.join(ANSWER_WIDGET_SELECTORS)
+        candidates = []
+        for layout in self._outermost(self._visible(layouts)):
+            if self._visible(layout.find_elements(By.CSS_SELECTOR, answer_selector)) \
+                    or has_visible_dropdown(self.driver, layout):
+                candidates.append(layout)
+        if len(candidates) < 2:
+            return []
+        # 录音页要切词汇表、整页重解析，不适合逐块处理，仍走原来的整页路径。
+        if find_record_buttons(self.driver):
+            return []
+        materials = self._visible(self.driver.find_elements(By.CSS_SELECTOR, '.question-common-abs-material'))
+        has_choice = bool(self._visible(self.driver.find_elements(By.CSS_SELECTOR, '.question-common-abs-choice')))
+        has_other = bool(self._visible(self.driver.find_elements(By.CSS_SELECTOR, self.NON_CHOICE_WIDGET_SELECTOR))) \
+            or any(has_visible_dropdown(self.driver, layout) for layout in candidates)
+        if len(materials) >= 2 or (has_choice and has_other):
+            return candidates
+        return []
+
+    @staticmethod
+    def block_label(driver, block, index: int) -> str:
+        """大题块前面的题号标签（如「1~10.」），取不到时用「第N大题」；只用于日志和进度展示。"""
+        try:
+            label = driver.execute_script("""
+                var node = arguments[0];
+                for (var hop = 0; node && hop < 3; hop++) {
+                    var prev = node.previousElementSibling;
+                    while (prev) {
+                        if (String(prev.className || '').indexOf('order-') >= 0) {
+                            return (prev.innerText || prev.textContent || '').trim();
+                        }
+                        if (prev.matches && prev.matches('.question-basic, .layout-container')) break;
+                        prev = prev.previousElementSibling;
+                    }
+                    node = node.parentElement;
+                    if (node && node.classList && node.classList.contains('question-wrap')) break;
+                }
+                return '';
+            """, block)
+        except Exception:
+            label = ''
+        label = (label or '').strip() if isinstance(label, str) else ''
+        label = label.rstrip('.．。').strip()
+        return f"{label}题" if label else f"第{index}大题"
+
+    def parse_block(self, block) -> Tuple[List[Question], str]:
+        """只在一个大题块内解析题目和指示；有作答控件却没解析出题目时置 incomplete 并打诊断。"""
+        try:
+            questions, directions = self._parse_all_once(root=block)
+        except StaleElementReferenceException:
+            print("     页面已更新，重新获取本大题")
+            questions, directions = self._parse_all_once(root=block)
+        if not questions:
+            try:
+                has_widgets = self._has_answer_widgets(block) or has_visible_dropdown(self.driver, block)
+            except StaleElementReferenceException:
+                raise
+            except Exception:
+                has_widgets = False
+            if has_widgets:
+                self.incomplete = True
+                print(f"     大题块诊断: {self._describe_block(block)}")
+        return questions, directions
+
+    def _describe_block(self, block) -> str:
+        try:
+            cls = (block.get_attribute('class') or '').strip()
+        except Exception:
+            cls = ''
+        hits = []
+        for selector in ANSWER_WIDGET_SELECTORS:
+            try:
+                count = len(self._visible(block.find_elements(By.CSS_SELECTOR, selector)))
+            except Exception:
+                count = 0
+            if count:
+                hits.append(f"{selector}×{count}")
+        try:
+            text = ' '.join((block.text or '').split())[:120]
+        except Exception:
+            text = ''
+        return f"class={cls[:80]} | 控件={', '.join(hits[:8]) or '无'} | 文本={text}"
+
+    _COVERED_JS = """
+        var block = arguments[0], els = arguments[1] || [];
+        return els.some(function (el) {
+            return el && (block === el || block.contains(el) || el.contains(block));
+        });
+    """
+
+    def _flag_uncovered_blocks(self, questions: List[Question]) -> None:
+        """整页解析的守卫：页面上还有带作答控件的大题块，却没有任何已解析题目落在里面，就标记列表不完整。"""
+        try:
+            blocks = self.find_question_blocks()
+            if not blocks:
+                return
+            elements = [q.element for q in questions if getattr(q, 'element', None) is not None]
+            for index, block in enumerate(blocks, 1):
+                if not self._has_answer_widgets(block):
+                    continue
+                if elements and self.driver.execute_script(self._COVERED_JS, block, elements):
+                    continue
+                self.incomplete = True
+                print(f"     第 {index}/{len(blocks)} 个大题块没有被整页解析覆盖: {self._describe_block(block)}")
+                return
+        except StaleElementReferenceException:
+            raise
+        except Exception as exc:
+            logger.debug(f"检查未覆盖大题块失败: {exc}")
 
     @staticmethod
     def _has_answer_widgets(container) -> bool:
@@ -240,19 +417,19 @@ class QuestionParser:
             logger.error(f"详细错误: {error_msg}", exc_info=True)
             return False
 
-    def _find_containers(self) -> List[Any]:
-        if self._is_discussion_board_page():
+    def _find_containers(self, root=None) -> List[Any]:
+        scope = root if root is not None else self.driver
+        if root is None and self._is_discussion_board_page():
             print("     检测到讨论板页面，跳过")
             return []
 
-        role_play = [c for c in self.driver.find_elements(
-            By.CSS_SELECTOR, '.layoutBody-container')
+        role_play = [c for c in self._scoped_candidates(root, '.layoutBody-container')
                      if c.is_displayed() and c.find_elements(By.CSS_SELECTOR, '.role-play-wrapper')]
         if role_play:
             return role_play
 
         try:
-            vocab_containers = [c for c in self.driver.find_elements(
+            vocab_containers = [c for c in scope.find_elements(
                 By.CSS_SELECTOR, VOCAB_READ_ALOUD_SELECTOR) if c.is_displayed()]
         except Exception:
             vocab_containers = []
@@ -261,7 +438,7 @@ class QuestionParser:
             return vocab_containers
 
         try:
-            aloud_containers = [c for c in self.driver.find_elements(
+            aloud_containers = [c for c in scope.find_elements(
                 By.CSS_SELECTOR, '.p-oral-aloud') if c.is_displayed()
                 and c.find_elements(By.CSS_SELECTOR, '.p-oral-aloud-button')]
         except Exception:
@@ -271,7 +448,7 @@ class QuestionParser:
             return aloud_containers
 
         try:
-            dub_containers = [c for c in self.driver.find_elements(
+            dub_containers = [c for c in scope.find_elements(
                 By.CSS_SELECTOR, '.question-video-dub-pc') if c.is_displayed()]
         except Exception:
             dub_containers = []
@@ -279,13 +456,14 @@ class QuestionParser:
             print(f"     找到 {len(dub_containers)} 个视频配音题")
             return dub_containers
 
-        record_containers = self._find_record_containers()
+        record_containers = self._find_record_containers() if root is None \
+            else self._find_record_containers(root)
         if record_containers:
             print(f"     找到 {len(record_containers)} 个跟读录音题容器")
             return record_containers
 
         checklist_containers = []
-        for container in self.driver.find_elements(By.CSS_SELECTOR, '.layoutBody-container'):
+        for container in self._scoped_candidates(root, '.layoutBody-container'):
             try:
                 text = (container.text or '').lower()
                 if 'got it' not in text:
@@ -300,13 +478,14 @@ class QuestionParser:
             print(f"     找到 {len(checklist_containers)} 个自评清单容器")
             return checklist_containers
 
-        reading_containers = self._find_reading_question_containers()
+        reading_containers = self._find_reading_question_containers() if root is None \
+            else self._find_reading_question_containers(root)
         if reading_containers:
             print(f"     找到 {len(reading_containers)} 道阅读问答题（共享材料）")
             return reading_containers
 
         sequence_containers = []
-        for reply in self.driver.find_elements(By.CSS_SELECTOR, '.question-common-abs-reply'):
+        for reply in scope.find_elements(By.CSS_SELECTOR, '.question-common-abs-reply'):
             try:
                 if reply.is_displayed() and reply.find_elements(By.CSS_SELECTOR, '.sequence-view, .sortable-list-wrapper'):
                     sequence_containers.append(reply)
@@ -316,7 +495,7 @@ class QuestionParser:
             print(f"     找到 {len(sequence_containers)} 道排序题")
             return sequence_containers
 
-        choice_containers = self.driver.find_elements(
+        choice_containers = scope.find_elements(
             By.CSS_SELECTOR,
             '.question-common-abs-reply > .question-common-abs-choice'
         )
@@ -336,10 +515,17 @@ class QuestionParser:
                 print(f"     找到 {len(reply_containers)} 道独立选择题")
                 return reply_containers
 
-        banked_containers = WebDriverHelper.safe_find_elements(
-            self.driver,
-            ['.layoutBody-container.has-material.has-reply']
-        )
+        if root is None:
+            banked_containers = WebDriverHelper.safe_find_elements(
+                self.driver,
+                ['.layoutBody-container.has-material.has-reply']
+            )
+        else:
+            banked_containers = WebDriverHelper.safe_find_elements(
+                self.driver, ['.layoutBody-container.has-material.has-reply'], parent=root)
+            if not banked_containers:
+                banked_containers = [c for c in self._scoped_candidates(
+                    root, '.layoutBody-container.has-material.has-reply') if c.is_displayed()]
         valid_banked = []
         for container in banked_containers:
             has_options = container.find_elements(By.CSS_SELECTOR, '.option-wrapper .option')
@@ -352,7 +538,7 @@ class QuestionParser:
             return valid_banked
 
         self_check_containers = []
-        for container in self.driver.find_elements(By.CSS_SELECTOR, '.layoutBody-container'):
+        for container in self._scoped_candidates(root, '.layoutBody-container'):
             try:
                 has_table = container.find_elements(By.CSS_SELECTOR, '.ticket-view table, .ant-table-tbody')
                 has_got_it = 'got it' in container.text.lower()
@@ -367,7 +553,8 @@ class QuestionParser:
 
         video_containers = WebDriverHelper.safe_find_elements(
             self.driver,
-            ['.layoutBody-container:has(video)', '.question-video-point-read', '.video-box']
+            ['.layoutBody-container:has(video)', '.question-video-point-read', '.video-box'],
+            parent=root,
         )
         if video_containers:
             for container in video_containers:
@@ -377,13 +564,15 @@ class QuestionParser:
                     print(f"     找到纯视频容器")
                     return [container]
 
-        containers = self.driver.find_elements(By.CSS_SELECTOR, '.layout-container')
+        containers = self._scoped_candidates(root, '.layout-container')
         valid_containers = []
         for c in containers:
             try:
                 has_content = (
                         c.find_elements(By.CSS_SELECTOR, '.question-inputbox, .option, .fe-scoop, textarea') or
-                        c.find_elements(By.CSS_SELECTOR, 'input[type="text"]')
+                        c.find_elements(By.CSS_SELECTOR, 'input[type="text"]') or
+                        c.find_elements(By.CSS_SELECTOR, '.question-common-abs-textmatch .input-wrapper, '
+                                                         '.comp-abs-input input, input.textbox')
                 )
                 if not has_content:
                     has_content = has_visible_dropdown(self.driver, c)
@@ -398,14 +587,15 @@ class QuestionParser:
 
         fallback = WebDriverHelper.safe_find_elements(
             self.driver,
-            ['.layoutBody-container', '.layout-reply-container', '.reply-wrap']
+            ['.layoutBody-container', '.layout-reply-container', '.reply-wrap'],
+            parent=root,
         )
         if fallback:
             print(f"     备用方案找到 {len(fallback)} 个容器")
             return fallback
 
         reply_fallback = []
-        for reply in self.driver.find_elements(By.CSS_SELECTOR, '.question-common-abs-reply'):
+        for reply in scope.find_elements(By.CSS_SELECTOR, '.question-common-abs-reply'):
             try:
                 if not reply.is_displayed():
                     continue
@@ -419,8 +609,8 @@ class QuestionParser:
 
         return []
 
-    def _find_record_containers(self) -> List[Any]:
-        buttons = find_record_buttons(self.driver)
+    def _find_record_containers(self, root=None) -> List[Any]:
+        buttons = find_record_buttons(self.driver) if root is None else find_record_buttons(self.driver, scope=root)
         if not buttons:
             return []
 

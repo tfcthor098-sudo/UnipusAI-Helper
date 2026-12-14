@@ -698,12 +698,40 @@ def open_homework(driver, task, stop_event=None, log=print, recover_login=None):
     return True, handle
 
 
+# 只读：右侧题卡（.slide-wrap）里的题号块，item-undone 表示还没作答。查不到返回 null。
+_ANSWER_CARD_JS = r"""
+var items = document.querySelectorAll('.slide-wrap .order-item');
+if (!items.length) return null;
+return {total: items.length,
+        undone: document.querySelectorAll('.slide-wrap .order-item.item-undone').length};
+"""
+
+
+def log_answer_card(driver, log=print):
+    """提交前打印题卡完成度，纯诊断不拦截；最终是否有漏答仍以平台弹窗为准。"""
+    try:
+        card = driver.execute_script(_ANSWER_CARD_JS)
+    except Exception:
+        return None
+    if not isinstance(card, dict):
+        return None
+    try:
+        total, undone = int(card.get('total') or 0), int(card.get('undone') or 0)
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    log(f'    作业题卡检查：共 {total} 题，已作答 {total - undone} 题，未作答 {undone} 题')
+    return total, undone
+
+
 def submit_homework(driver, stop_event=None, log=print, timeout=40):
     """点击「提交」并按平台弹窗确认。只有确认提交成功才返回 True；有未作答提示时取消并返回 False。"""
     info = driver.execute_script(_SUBMIT_BUTTON_JS)
     if not isinstance(info, dict):
         log('    没有找到作业的「提交」按钮')
         return False
+    log_answer_card(driver, log)
     if info.get('disabled'):
         log('    「提交」按钮不可用：平台提示还有题目没有作答，未提交')
         return False

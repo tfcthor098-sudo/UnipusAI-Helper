@@ -159,9 +159,16 @@ class TextMixin:
             raise_if_unrecoverable(exc)
             maxlength = None
         focused = WebDriverHelper._is_element_focused(self.driver, inp)
+        # 页面整体有没有焦点：浏览器最小化或截图后 document.hasFocus() 为 False 时，send_keys 常被吞掉。
+        try:
+            page_focus = self.driver.execute_script("return document.hasFocus();")
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
+            page_focus = None
+        page_focus = page_focus if isinstance(page_focus, bool) else '未知'
         expected = (ans or '').replace('\r\n', '\n')
         summary = (f"当前长度={len(current)}, 期望长度={len(expected)}, "
-                   f"maxlength={maxlength or '无'}, 已聚焦={focused}")
+                   f"maxlength={maxlength or '无'}, 已聚焦={focused}, 页面有焦点={page_focus}")
         return f"{summary}; {self._text_difference(current.strip(), expected.strip())}"
 
     @staticmethod

@@ -118,7 +118,7 @@ UnipusAI_Helper.py (__main__)
 | 方法 | 做什么 |
 | --- | --- |
 | `_enter_tab_content` | 停止检查、SSO、内容哈希与去重、Publish 分流、官方答案预查、低分重做准备 |
-| `_process_tab_page` | 按顺序跑下面各阶段，返回第一个非 `None` 的结果 |
+| `_process_tab_page` | 按顺序跑下面各阶段，返回第一个非 `None` 的结果；本页有 2 个及以上独立大题块时改走 `_process_multi_block_page`（见下文「多题组页面」） |
 | `_prepare_tab_page` | 每页开始：停止检查、中途掉到 SSO 时重新登录（每个任务最多一次）、音视频预处理 |
 | `_parse_tab_page` | 解析题目与阅读材料、题目签名去重、登记进度 |
 | `_run_special_handlers` | 内容处理器（音视频、讨论区、闪卡）与自评 |
@@ -133,6 +133,14 @@ UnipusAI_Helper.py (__main__)
 | `_submit_self_check_page` | 只有自评时直接提交 |
 | `_go_to_next_page` | 有「下一题」按钮就翻页 |
 | `_submit_or_finish_tab` | 最后一页：提交（或交给「我的作业」的专用提交）；没有可答内容时判定为跳过、出错或重新登录 |
+
+**多题组页面**（「我的作业」整卷 `unipus-test-layout`：`.question-wrap` 下平铺多个 `.question-basic.question-abs-question`，各有自己的指示、材料和题型；2026-12-14 方案 04）：
+
+- `QuestionParser.find_question_blocks()` 找出大题块（不足 2 个返回 `[]`，走上表原路径）；兜底认多个顶层 `.layout-container`，但要求页面有多篇材料或选择题与其他题型混排，录音页不认。
+- `_process_multi_block_page` 先对每块 `parse_block()`，任一块 `incomplete` 就停止，不问 AI、不提交；全部认全后逐块 `_answer_question_block`：`_extract_passage(root=block)` 取本块材料并按学习节奏等待，原地清空材料列表后只注入本块文章（题干已内嵌全文的段落匹配/选词填空不重复注入；本块没有文字材料时保留外层音视频转写），对话历史清空，块结束后在 `finally` 里恢复外层上下文（保留块内新增的音视频转写）。每块跑 `_run_special_handlers` → `_split_page_questions` → `_answer_record_questions` → `_answer_normal_questions`，进度位置是 `第N页·21~25题`。全部完成后再交给 `_go_to_next_page` / `_submit_or_finish_tab` 统一提交。
+- 块级 `_TabRun.scoped_material=True`：`_prepare_ai_context` 不再补抓整页材料；需要切 Learning/词汇页（要整页重新解析）时直接停止，不提交。
+- 整页 `parse_all()` 末尾有守卫 `_flag_uncovered_blocks`：页面上有带作答控件、但没有任何已解析题目落在里面的大题块时置 `incomplete`。
+- 策略在多题组页面只读本块指示（`parser_base.question_block_scope`），不跨块用整页第一个指示。
 
 拆出来的阶段方法都登记在 `REAL_METHODS` 里。新增阶段方法时也要登记，否则桩驱动的测试会把它吞掉。`tests/test_page_flow_paths.py` 固定了各条提前返回、翻页和提交的路径，其中「在每个停止检查点停下」那组测试要求停止之后不再解析、点击、作答或提交。
 

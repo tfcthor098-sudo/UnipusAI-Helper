@@ -10,7 +10,7 @@ from selenium.webdriver.common.by import By
 
 from unipus_helper.question_models import Option, Question, QuestionType
 from unipus_helper.web_helper import Selectors, WebDriverHelper
-from unipus_helper.parser_base import QuestionParserStrategy
+from unipus_helper.parser_base import QuestionParserStrategy, question_block_scope
 from unipus_helper.page_scripts import _is_selected_css_classes
 
 
@@ -134,27 +134,38 @@ class VocabularyTestStrategy(QuestionParserStrategy):
 
 
 class StandardChoiceStrategy(QuestionParserStrategy):
-    def _is_listening_choice_page(self, driver, directions: str = "") -> bool:
+    @staticmethod
+    def _direction_text(driver, directions: str = "", container=None) -> str:
+        """有传入指示就用它；否则多题组页面只读本大题块的指示，单块页面读整页第一个指示。"""
         direction_text = (directions or "").lower()
-        if not direction_text:
-            try:
-                direction_elem = driver.find_element(By.CSS_SELECTOR, '.layout-direction-container, .abs-direction')
-                direction_text = direction_elem.text.lower()
-            except:
-                direction_text = ""
+        if direction_text:
+            return direction_text
+        scope = (question_block_scope(driver, container) if container is not None else None) or driver
+        try:
+            direction_elem = scope.find_element(By.CSS_SELECTOR, '.layout-direction-container, .abs-direction')
+            return direction_elem.text.lower()
+        except:
+            return ""
+
+    def _is_listening_choice_page(self, driver, directions: str = "", container=None) -> bool:
+        direction_text = self._direction_text(driver, directions, container)
 
         has_listening_hint = any(kw in direction_text for kw in ['listen', 'audio', 'hear', 'conversation', 'passage', 'news'])
         has_choice_hint = any(kw in direction_text for kw in ['choose', 'answer', 'best answer'])
+        if has_listening_hint and has_choice_hint and re.search(r'\bread', direction_text) \
+                and not re.search(r'\b(?:listen|hear|audio)', direction_text):
+            # 「Read the passage and choose」只因含 passage 命中听力关键词；本块/本页没有音频时按普通单选处理。
+            scope = (question_block_scope(driver, container) if container is not None else None) or driver
+            try:
+                has_audio = bool(scope.find_elements(By.TAG_NAME, 'audio'))
+            except Exception:
+                has_audio = True
+            if not has_audio:
+                return False
         return has_listening_hint and has_choice_hint
 
-    def _is_video_choice_page(self, driver, directions: str = "") -> bool:
-        direction_text = (directions or "").lower()
-        if not direction_text:
-            try:
-                direction_elem = driver.find_element(By.CSS_SELECTOR, '.layout-direction-container, .abs-direction')
-                direction_text = direction_elem.text.lower()
-            except:
-                direction_text = ""
+    def _is_video_choice_page(self, driver, directions: str = "", container=None) -> bool:
+        direction_text = self._direction_text(driver, directions, container)
 
         has_video_hint = any(kw in direction_text for kw in ['watch', 'video', 'clip'])
         has_choice_hint = any(kw in direction_text for kw in ['choose', 'answer', 'decide', 'true or false', 'statements'])
@@ -190,8 +201,8 @@ class StandardChoiceStrategy(QuestionParserStrategy):
         vocab_strategy = VocabularyTestStrategy()
         options = vocab_strategy._extract_options(container, driver)
 
-        is_listening_choice = self._is_listening_choice_page(driver, directions)
-        is_video_choice = self._is_video_choice_page(driver, directions)
+        is_listening_choice = self._is_listening_choice_page(driver, directions, container)
+        is_video_choice = self._is_video_choice_page(driver, directions, container)
         is_multi = self._is_multiple_choice(container, directions)
         if is_video_choice and not is_multi:
             q_type = QuestionType.VIDEO_CHOICE

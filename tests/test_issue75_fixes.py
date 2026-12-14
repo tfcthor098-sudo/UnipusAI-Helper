@@ -108,6 +108,7 @@ class LongTextInputTests(QuietTestCase):
         self.assertIn(f'期望长度={len(long_ans)}', output)
         self.assertIn('maxlength=1000', output)
         self.assertIn('已聚焦=False', output)
+        self.assertIn('页面有焦点=未知', output)
 
     def test_input_value_matches_normalizes_crlf(self):
         inp = MagicMock()

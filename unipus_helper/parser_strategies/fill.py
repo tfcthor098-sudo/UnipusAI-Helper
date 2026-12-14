@@ -9,7 +9,7 @@ from selenium.webdriver.common.by import By
 
 from unipus_helper.question_models import Question, QuestionType
 from unipus_helper.web_helper import Selectors, WebDriverHelper
-from unipus_helper.parser_base import QuestionParserStrategy
+from unipus_helper.parser_base import QuestionParserStrategy, question_block_scope
 from unipus_helper.page_scripts import (
     CLOZE_DROPDOWN_PLACEHOLDER, DROPDOWN_TRIGGER_SELECTOR, _dismiss_open_dropdowns, _dropdown_option_label,
     _is_element_visible, _open_dropdown_for_trigger, _resolve_dropdown_trigger, _visible_dropdown_options,
@@ -58,6 +58,9 @@ class BankedClozeStrategy(QuestionParserStrategy):
         banked_blanks = []
 
         scoops = container.find_elements(By.CSS_SELECTOR, '.fe-scoop')
+        if not scoops:
+            # can_parse 也认 .comp-abs-input input：没有 .fe-scoop 时直接用这些输入框，否则会解析出 0 个空。
+            scoops = container.find_elements(By.CSS_SELECTOR, '.comp-abs-input input')
 
         for i, scoop in enumerate(scoops):
             context = ""
@@ -80,7 +83,10 @@ class BankedClozeStrategy(QuestionParserStrategy):
 
             input_box = None
             try:
-                input_box = scoop.find_element(By.CSS_SELECTOR, 'input')
+                if (scoop.tag_name or '').lower() == 'input':
+                    input_box = scoop
+                else:
+                    input_box = scoop.find_element(By.CSS_SELECTOR, 'input')
                 inputs.append(input_box)
             except:
                 pass
@@ -122,8 +128,12 @@ class ListeningFillInStrategy(QuestionParserStrategy):
         if not has_blanks or has_option_pool:
             return False
 
+        block = question_block_scope(driver, container)
+        if block is not None and not block.find_elements(By.CSS_SELECTOR, 'audio, video'):
+            # 多题组页面里本大题块没有音视频，就不是听力/视频填空。
+            return False
         try:
-            direction = driver.find_element(By.CSS_SELECTOR, '.layout-direction-container, .abs-direction')
+            direction = (block or driver).find_element(By.CSS_SELECTOR, '.layout-direction-container, .abs-direction')
             text = direction.text.lower()
             has_media_hint = any(kw in text for kw in [
                 'listen', 'audio', 'hear', 'talk', 'conversation',

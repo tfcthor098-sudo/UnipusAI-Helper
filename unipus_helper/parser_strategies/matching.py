@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from selenium.webdriver.common.by import By
 
 from unipus_helper.question_models import Option, Question, QuestionType
-from unipus_helper.parser_base import QuestionParserStrategy
+from unipus_helper.parser_base import QuestionParserStrategy, question_block_scope
 from unipus_helper.text_rules import looks_like_given_prefix
 
 
@@ -28,20 +28,32 @@ class ParagraphMatchingStrategy(QuestionParserStrategy):
                 var root = arguments[0];
                 var scope = root.querySelector('.layout-material-container') || root;
                 var out = [], letters = [];
-                var title = scope.querySelector('.component-htmlview > p');
-                if (title) out.push((title.innerText || title.textContent || '').trim());
                 var ol = scope.querySelector('ol');
-                if (ol) {
-                    var lis = [].filter.call(ol.children, function (n) {
-                        return n.tagName === 'LI';
-                    });
+                var lis = ol ? [].filter.call(ol.children, function (n) {
+                    return n.tagName === 'LI';
+                }) : [];
+                if (lis.length) {
+                    var title = scope.querySelector('.component-htmlview > p');
+                    if (title) out.push((title.innerText || title.textContent || '').trim());
                     for (var i = 0; i < lis.length; i++) {
                         var L = String.fromCharCode(65 + i);
                         letters.push(L);
                         out.push(L + '. ' + (lis[i].innerText || lis[i].textContent || '').trim());
                     }
+                } else {
+                    // 段落用多个 <p> 排版（没有 <ol>）时保留全文；段首自带 [A] / A) / A. 时按它取字母。
+                    var full = (scope.innerText || scope.textContent || '').trim();
+                    if (full) out.push(full);
+                    var found = [];
+                    [].forEach.call(scope.querySelectorAll('p'), function (p) {
+                        var m = /^\\s*[\\[(（]?([A-Z])[\\])）.．、]\\s*\\S/.exec(p.innerText || p.textContent || '');
+                        if (m) found.push(m[1]);
+                    });
+                    var sequential = found.length >= 3 && found.every(function (c, i) {
+                        return c === String.fromCharCode(65 + i);
+                    });
+                    if (sequential) letters = found;
                 }
-                if (!out.length) out.push((scope.innerText || scope.textContent || '').trim());
                 return {text: out.join('\\n'), letters: letters};
             """, container)
             if not isinstance(raw, dict):
@@ -121,7 +133,8 @@ class MatchingStrategy(QuestionParserStrategy):
         blanks = container.find_elements(By.CSS_SELECTOR, '.fe-scoop input')
         if len(blanks) < 2:
             return False
-        return self.is_matching_direction(self._page_direction(driver))
+        # 多题组页面只读本大题块的指示，不跨块串用整页第一个指示。
+        return self.is_matching_direction(self._page_direction(question_block_scope(driver, container) or driver))
 
     def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
         inputs = container.find_elements(By.CSS_SELECTOR, '.fe-scoop input')

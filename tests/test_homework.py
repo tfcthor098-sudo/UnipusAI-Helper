@@ -229,6 +229,31 @@ class SubmitFlowTests(unittest.TestCase):
         self.assertTrue(self.submit(driver))
         confirm['ok'].click.assert_called_once()
 
+    def test_answer_card_is_logged_before_submit(self):
+        driver = FakeSubmitDriver([dialog('提交成功')])
+        original = driver.execute_script
+
+        def execute_script(script, *args):
+            if script == homework._ANSWER_CARD_JS:
+                self.assertFalse(driver.button.click.called)
+                return {'total': 30, 'undone': 20}
+            return original(script, *args)
+
+        driver.execute_script = execute_script
+        self.assertTrue(self.submit(driver))
+        self.assertIn('    作业题卡检查：共 30 题，已作答 10 题，未作答 20 题', self.logs)
+
+    def test_answer_card_missing_or_odd_is_silent(self):
+        for card in (None, [], {'total': 0, 'undone': 0}, {'total': 'x'}):
+            logs = []
+            driver = MagicMock()
+            driver.execute_script.return_value = card
+            self.assertIsNone(homework.log_answer_card(driver, logs.append))
+            self.assertEqual(logs, [])
+        driver = MagicMock()
+        driver.execute_script.side_effect = RuntimeError('boom')
+        self.assertIsNone(homework.log_answer_card(driver, logs.append))
+
     def test_confirm_without_ok_button_is_not_waited_out(self):
         driver = FakeSubmitDriver([{'text': '提交后答案将无法修改，确定提交吗？', 'ok': None, 'cancel': None}])
         self.assertFalse(self.submit(driver))

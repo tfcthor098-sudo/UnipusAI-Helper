@@ -49,6 +49,11 @@ REAL_METHODS = (
     '_submit_self_check_page',
     '_go_to_next_page',
     '_submit_or_finish_tab',
+    # 多题组页面（「我的作业」整卷）按大题块逐块作答。
+    '_find_page_blocks',
+    '_process_multi_block_page',
+    '_block_label',
+    '_answer_question_block',
 )
 
 

@@ -20,6 +20,11 @@
 - **最后更新**：2026-12-14
 - **当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**：
+  - 下一提交：「我的作业」多题组页面（一页平铺多个 `.question-basic` 大题块）不再漏题、不再错配阅读材料（见 [2026-12-14_11_homework-multiblock.md](2026-12-14_11_homework-multiblock.md)）。
+    - `QuestionParser.find_question_blocks` / `parse_block` 按块解析，任一块没认全就停止，不问 AI、不提交；整页 `parse_all` 加未覆盖大题块守卫；
+    - `_process_multi_block_page` 逐块隔离材料与对话，各问一次 AI，全部填完再统一提交；`_extract_passage` 支持按块读取，整页读取时合并多篇材料；
+    - 修了段落匹配 `<p>` 分段丢全文、选词填空 `.comp-abs-input` 兜底、跨块串用指示（「Read the passage」被判成听力）；提交前打印题卡完成度；
+    - 方案由用户提供；待真实账号实测（`阅读5-Book 1` 等）。
   - 下一提交：运行日志复制体验升级（见 [2026-12-14_10_log-copy-ux.md](2026-12-14_10_log-copy-ux.md)）。
     - 新增分裂复制按钮（AI 排查包、全部时间线、最近 50/200 条、导出、打开日志目录）、行尾悬停复制、右键菜单（单行、仅正文、±10 条跨区上下文；多选时保留选区）、列表/文本模式（文本模式有选区或不在底部时不覆写）；
     - 工具栏按宽度分四档（`logToolsTier`），960px 下切换收进 ▾ 菜单；
@@ -68,6 +73,7 @@
   - `cb14055`：账号管理与「我的作业」，修复旧版页面重做入口识别
   - `efbbffa`：低分重做入口、手动重新查分、SSO 自动重登与单元测试提交改进
 - **当前未提交改动**：无（`GEMINI.md` 有用户/另一位助手的未提交修改，未动）。
+  - 最近一次是「我的作业」多题组修复：730 项单测通过（新增 24 项，含 9 项无头 Chrome）；已重打 exe 并通过 `--smoke-test`；待真实账号实测（看日志「检测到多题组页面」「作业题卡检查」，块没认全时看「大题块诊断: …」）。改页面解析时注意：多题组页面在 `_process_multi_block_page` 里按块处理，块级 `_TabRun.scoped_material=True` 时不能整页重新解析。
   - 最近一次是运行日志复制体验升级：706 项单测通过（新增 23 项，含 6 项 QML 离屏交互）；已重打 exe 并通过 `--smoke-test`；待真机实测（中文与 ▾ 字形、导出对话框、打开目录、文本模式长时间运行）。往日志工具栏加按钮时要同步更新 `logToolsTier` 和 `logToolsWidth` 的计算。
   - 最近一次是旧版播放器直接可重做页修复：683 项单测通过（新增 10 项，含 4 项无头 Chrome）；已重打 exe 并通过 `--smoke-test`；待真实账号实测（`Unit 2 · Skill sharpening · Exercise` / `Unit 3 · Writing task` 低分重做，看日志「无需点击重做按钮」；仍失败时看警告末尾的 `direct=submit:…/editable:…`）。
   - 最近一次是整理方案 01 的 4.4：`parser_strategies.py` 按题型拆成包。673 项单测通过；已重打 exe 并通过 `--smoke-test`；待真实账号实测，和 4.3 一起测，看日志里识别出的题型和题数是否和以前一致。新增策略类时，要在包的 `__init__.py` 里导出并加进 `__all__`。
@@ -104,6 +110,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-14 | [2026-12-14_11_homework-multiblock.md](2026-12-14_11_homework-multiblock.md) | 「我的作业」`阅读5-Book 1` 30 题只认 10 题、AI 拿错文章：解析器整页按单一题型短路、`_extract_passage` 只取第一篇。改为按大题块全量预解析（任一块不全就停止，不问 AI、不提交）→ 逐块隔离材料与对话问 AI → 全部填完统一提交；整页解析加未覆盖大题块守卫；修段落匹配 `<p>` 丢全文、选词填空 `.comp-abs-input` 兜底、跨块串用指示；提交前打印题卡完成度；文本回读诊断加页面焦点 | `unipus_helper/{question_parser,parser_base,homework}.py`, `unipus_helper/parser_strategies/{choice,fill,matching}.py`, `unipus_helper/solver/page_flow.py`, `unipus_helper/executor/text.py`, `tests/test_multiblock_homework.py`, `tests/{test_homework,test_task_safety,test_issue75_fixes}.py`, `docs/CODEBASE_GUIDE.md` | 730 项单测通过（含 9 项无头 Chrome）、故意改坏验证有效、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-14 | [2026-12-14_10_log-copy-ux.md](2026-12-14_10_log-copy-ux.md) | 运行日志复制体验升级（Gemini 方案「套餐 ② + 4A」）：分裂复制按钮与暗色菜单（AI 排查包、全部时间线、最近 50/200 条、导出、打开日志目录）、行尾悬停复制并即时显示 ✓、右键菜单（单行、仅正文、±10 条跨区上下文、所选正文；多选时保留选区）、列表/文本模式切换（文本模式自由划选，有选区或不在底部时不覆写、提示刷新）；AI 排查包按「最新 → 错误窗口 → 开头 → 提醒窗口」裁剪并脱敏；工具栏按宽度分四档防溢出 | `unipus_helper/{log_sections,native_ui,workbench_controller}.py`, `unipus_helper/qml/{Main,LogView,LogTextPane,LogMenu,LogMenuItem,LogMenuSeparator,IconButton,ActionButton}.qml`, `tests/test_log_sections.py`, `tests/test_log_selection_qml.py`, `docs/CODEBASE_GUIDE.md` | 706 项单测通过、故意改坏验证有效、离屏截图检查布局、已重打 exe 并通过自检；待真机实测 |
 | 2026-12-14 | [2026-12-14_09_explorationpc-direct-redo.md](2026-12-14_09_explorationpc-direct-redo.md) | 旧版播放器（`course-v2`）低分重做被跳过：重新打开已提交任务时页面直接可作答，没有「重做」按钮，程序只认重做按钮，报「未确认重新作答入口」。新增只读检测（可用的页面提交按钮 + 可用作答控件 + 旧版题页外壳）放行为 `'direct_editable'`，「提交」不进重做名单、绝不点击；有多个重做按钮或平台写明不可重做时仍按原逻辑；超时诊断追加 `direct=…`（方案由 Gemini 撰写） | `unipus_helper/solver/task_flow.py`, `tests/test_redo_controls.py`, `docs/CODEBASE_GUIDE.md` | 683 项单测通过、故意改坏验证有效、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-14 | [2026-12-14_08_split-parser-strategies.md](2026-12-14_08_split-parser-strategies.md) | 整理方案 01 的 4.4：`parser_strategies.py` 有 2055 行、23 个策略类。原样拆成同名包，按题型分 6 个子模块（选择、填空、录音、文本、匹配、非常规内容），`__init__` 重新导出全部类和 `__all__`；匹配类有一处反向调用改成直接调用被转发的方法，避免循环导入 | `unipus_helper/parser_strategies/*.py`（删除 `parser_strategies.py`）, `tests/test_parser_strategies_package.py`, `docs/CODEBASE_GUIDE.md` | 673 项单测通过、逐类比对确认只是搬家、故意改坏验证护栏有效、代码已提交 `b882abf`、已重打 exe 并通过自检；待真实账号实测 |

@@ -58,6 +58,8 @@ class _TabRun:
     record_answered: int = 0
     success_count: int = 0
     ai_response: Optional[str] = None
+    # 多题组页面的大题块：材料已按块注入，不再补抓整页材料，也不能整页重新解析。
+    scoped_material: bool = False
 
     def note(self, question, status, detail):
         """登记一道题的进度；已填写的题在提交确认前保持 filled，不被 pending 覆盖。"""
@@ -89,6 +91,24 @@ class _TabRun:
 # 下面两个值对应原来逐页循环里的 continue / break。
 _LOOP_CONTINUE = 'loop_continue'
 _LOOP_BREAK = 'loop_break'
+
+
+def _block_directions(directions: str, label: str) -> str:
+    """本块指示；题号标签是「21~25题」这种原卷范围时补一句说明，免得 AI 把本组 1~5 题和原卷题号对不上。"""
+    directions = (directions or "").strip()
+    match = re.match(r'^(\d+)\s*[~～\-–—]\s*(\d+)题$', label or "")
+    if not match:
+        return directions
+    note = f"（本组是原卷第 {match.group(1)}~{match.group(2)} 题，下面的题号在本组内从 1 开始。）"
+    return f"{directions}\n{note}" if directions else note
+
+
+def _passage_embedded(passage: str, questions: List[Question]) -> bool:
+    """本块每道题的题干都已内嵌这篇材料（段落匹配、选词填空）时，不再重复塞进材料上下文。"""
+    head = re.sub(r'\s+', ' ', passage or '').strip()[:120]
+    if not head or not questions:
+        return False
+    return all(head in re.sub(r'\s+', ' ', q.text or '') for q in questions)
 
 
 class PageFlowMixin:
@@ -174,7 +194,10 @@ class PageFlowMixin:
         if self._should_stop():
             return False
 
-        current_passage = self._extract_passage()
+        # 多题组页面由逐块流程按大题块注入各自的材料，这里不再把整页材料一股脑塞进上下文。
+        blocks = self._find_page_blocks()
+        multi_block = isinstance(blocks, list) and len(blocks) >= 2
+        current_passage = "" if multi_block else self._extract_passage()
         if self._should_stop():
             return False
         if current_passage:
@@ -360,14 +383,187 @@ class PageFlowMixin:
         return None
 
     def _process_tab_page(self, run: _TabRun):
-        """处理当前这一页；返回值含义见 _process_current_tab_content。"""
-        for phase in (self._prepare_tab_page, self._parse_tab_page, self._run_special_handlers,
+        """处理当前这一页；返回值含义见 _process_current_tab_content。
+
+        一页平铺多个独立大题块（「我的作业」整卷）时改走 _process_multi_block_page 逐块作答，其余页面走原来的阶段。
+        """
+        step = self._prepare_tab_page(run)
+        if step is not None:
+            return step
+        blocks = self._find_page_blocks()
+        if isinstance(blocks, list) and len(blocks) >= 2:
+            step = self._process_multi_block_page(run, blocks)
+            if step is not None:
+                return step
+            phases = (self._go_to_next_page,)
+        else:
+            phases = (self._parse_tab_page, self._run_special_handlers,
                       self._split_page_questions, self._answer_record_questions,
-                      self._answer_normal_questions, self._submit_self_check_page, self._go_to_next_page):
+                      self._answer_normal_questions, self._submit_self_check_page, self._go_to_next_page)
+        for phase in phases:
             step = phase(run)
             if step is not None:
                 return step
         return self._submit_or_finish_tab(run)
+
+    def _find_page_blocks(self) -> List[Any]:
+        """本页有 2 个及以上独立大题块时返回它们，否则返回 []（单块页面、测试桩都走原路径）。"""
+        finder = getattr(self.parser, 'find_question_blocks', None)
+        if not callable(finder):
+            return []
+        try:
+            blocks = finder()
+        except Exception as exc:
+            print(f"    查找大题块失败，按整页处理: {str(exc)[:60]}")
+            return []
+        if not isinstance(blocks, (list, tuple)) or len(blocks) < 2:
+            return []
+        return list(blocks)
+
+    def _process_multi_block_page(self, run: _TabRun, blocks: List[Any]):
+        """多题组页面：先把所有大题块解析完（任一块没认全就停止、不问 AI、不提交），
+        再逐块隔离材料与对话、各问一次 AI 并填写；全部完成后返回 None，交给翻页/提交阶段。"""
+        run.location = f"第{run.page_num}页"
+        total = len(blocks)
+        parsed = []
+        all_questions: List[Question] = []
+        for idx, block in enumerate(blocks, 1):
+            if self._should_stop():
+                return False
+            label = self._block_label(block, idx)
+            print(f"    解析第 {idx}/{total} 大题（{label}）...")
+            failed = False
+            try:
+                block_questions, block_directions = self.parser.parse_block(block)
+            except Exception as exc:
+                print(f"    解析大题块出错: {str(exc)[:80]}")
+                block_questions, block_directions, failed = [], "", True
+            block_questions = list(block_questions or [])
+            all_questions.extend(block_questions)
+            if failed or self.parser.incomplete:
+                self._track_questions(all_questions, run.location, coverage="本页有大题块未能识别，列表不完整。")
+                print(f"    第 {idx}/{total} 大题（{label}）未能完整解析，停止当前任务（不提交）")
+                return False
+            parsed.append((idx, block, block_questions, block_directions or "", label))
+
+        if self._should_stop():
+            return False
+        run.questions, run.directions = all_questions, ""
+        run.current_signature = self._generate_questions_signature(all_questions)
+        if run.current_signature == run.last_questions_signature and run.page_num > 1:
+            self._track_question_coverage("未确认翻页，列表仅包含已读取的页面。")
+            print(f"    题目内容与上次相同，无法确认翻页完成")
+            return False
+        run.last_questions_signature = run.current_signature
+        self._harvest_vocabulary()
+        self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in all_questions}
+        print(f"\n    处理第 {run.page_num} 页题目...")
+        print(f"    检测到多题组页面（共 {total} 个大题块，合计 {len(all_questions)} 题），按大题块逐块作答...")
+
+        run.page_keys = {}
+        run.filled_keys = set()
+        run.special_handled = False
+        run.self_check_handled = False
+        run.normal_questions = []
+        run.active_records = []
+        run.total_questions = 0
+        run.record_answered = 0
+        self_submitting = []
+        for idx, block, block_questions, block_directions, label in parsed:
+            if self._should_stop():
+                return False
+            if not block_questions:
+                print(f"    第 {idx}/{total} 大题（{label}）没有需要作答的题目，跳过")
+                continue
+            print(f"\n    —— 第 {idx}/{total} 大题（{label}，{len(block_questions)} 题）——")
+            block_run = _TabRun(self, run.chapter_name, run.tab_name, run.l1_idx, run.l2_idx)
+            block_run.content_hash = run.content_hash
+            block_run.relogin_tried = run.relogin_tried
+            block_run.page_num = run.page_num
+            block_run.current_signature = run.current_signature
+            block_run.last_questions_signature = run.current_signature
+            block_run.questions = block_questions
+            block_run.directions = _block_directions(block_directions, label)
+            block_run.location = f"第{run.page_num}页·{label}"
+            block_run.scoped_material = True
+            block_run.page_keys = dict(zip(map(id, block_questions),
+                                           self._track_questions(block_questions, block_run.location)))
+            block_run.filled_keys = set()
+
+            step = self._answer_question_block(block_run, block)
+
+            run.relogin_tried = run.relogin_tried or block_run.relogin_tried
+            run.total_answered += block_run.total_answered
+            run.total_questions += block_run.total_questions
+            run.total_record_skipped += block_run.total_record_skipped
+            run.page_keys.update(block_run.page_keys)
+            run.filled_keys.update(block_run.filled_keys)
+            run.special_handled = run.special_handled or block_run.special_handled
+            run.self_check_handled = run.self_check_handled or block_run.self_check_handled
+            run.normal_questions.extend(block_run.normal_questions)
+            if block_run.total_questions:
+                self_submitting.append(block_run.all_self_submitting)
+            if step is not None:
+                if step is False:
+                    print(f"    第 {idx}/{total} 大题（{label}）未完成，停止当前任务（不提交）")
+                return step
+
+        run.all_self_submitting = bool(self_submitting) and all(self_submitting)
+        print(f"    全部 {total} 个大题块已处理，本页合计填写 {run.total_answered} 题")
+        return self._submit_self_check_page(run)
+
+    def _block_label(self, block, index: int) -> str:
+        try:
+            label = self.parser.block_label(self.driver, block, index)
+        except Exception:
+            label = ""
+        return label if isinstance(label, str) and label else f"第{index}大题"
+
+    def _answer_question_block(self, block_run: _TabRun, block):
+        """作答一个大题块：只给 AI 本块的阅读材料（没有文字材料时保留外层音视频转写），对话历史与其他块隔离。"""
+        block_passage = self._extract_passage(root=block)
+        if block_passage and not self._wait_for_reading_passage(block_passage):
+            return False
+        ai_client = self.ai_client
+        materials = ai_client.material_messages
+        base_materials = list(materials)
+        base_passages = set(getattr(ai_client, 'accumulated_passages', None) or ())
+        base_history = list(getattr(ai_client, 'conversation_history', None) or [])
+        passage_hash = hashlib.md5(block_passage.encode()).hexdigest()[:16] if block_passage else ""
+        start_len = len(materials)
+        start_passages = set(base_passages)
+        try:
+            ai_client.conversation_history = []
+            if block_passage:
+                # 原地清空（不换列表对象），音频预处理按列表对象判断是否已转写过，换对象会重复转写。
+                materials[:] = []
+                ai_client.accumulated_passages = set()
+                if not _passage_embedded(block_passage, block_run.questions):
+                    ai_client.add_passage_if_new(block_passage)
+                start_len = len(materials)
+                start_passages = set(ai_client.accumulated_passages or ())
+            for phase in (self._run_special_handlers, self._split_page_questions,
+                          self._answer_record_questions, self._answer_normal_questions):
+                step = phase(block_run)
+                if step is not None:
+                    return step
+            return None
+        finally:
+            current = ai_client.material_messages
+            added = list(current[start_len:]) if isinstance(current, list) else []
+            kept = []
+            for index in range(0, len(added), 2):
+                message = added[index]
+                content = message.get('content', '') if isinstance(message, dict) else ''
+                if str(content).startswith('【阅读材料'):
+                    continue
+                kept.extend(added[index:index + 2])
+            new_hashes = set(getattr(ai_client, 'accumulated_passages', None) or ()) - start_passages
+            new_hashes.discard(passage_hash)
+            if isinstance(current, list):
+                current[:] = base_materials + kept
+            ai_client.accumulated_passages = base_passages | new_hashes
+            ai_client.conversation_history = base_history
 
     def _prepare_tab_page(self, run: _TabRun):
         """每页开始：停止、中途掉到 SSO 时重新登录（每个任务最多一次）、音视频预处理。"""
@@ -531,6 +727,9 @@ class PageFlowMixin:
             switched = self._harvest_from_vocabulary_tab()
             if switched is None:
                 return False
+            if switched and run.scoped_material:
+                print("    多题组页面切换过词汇页，无法按大题块重新定位题目，停止当前任务（不提交）")
+                return False
             if switched:
                 run.questions, run.directions = self.parser.parse_all()
                 if self.parser.incomplete or self._should_stop():
@@ -659,6 +858,9 @@ class PageFlowMixin:
                 return False
             if switched:
                 dom_refreshed = True
+        if dom_refreshed and run.scoped_material:
+            print("    多题组页面切换过上下文页面，无法按大题块重新定位题目，停止当前任务（不提交）")
+            return False
         if dom_refreshed:
             run.questions, run.directions = self.parser.parse_all()
             if self.parser.incomplete:
@@ -692,6 +894,9 @@ class PageFlowMixin:
                 return False
             if self._should_stop():
                 return False
+        if run.scoped_material:
+            # 本大题块的材料已由逐块流程注入，再抓整页材料会把别的大题的文章塞进来。
+            return None
         fallback_passage = self._extract_passage()
         if fallback_passage:
             self.ai_client.add_passage_if_new(fallback_passage)
@@ -1167,27 +1372,48 @@ class PageFlowMixin:
                 continue
         return tabs
 
-    def _extract_passage(self) -> str:
+    def _extract_passage(self, root=None) -> str:
+        """读取阅读材料。root 为大题块时只读块内材料；整页读取时收集全部不重复的材料，
+        只有一篇时与旧版逐字一致，多篇时用分隔线合并（不再只取第一篇）。"""
         selectors = [
             '.question-common-abs-material',
             '.text-material-wrapper',
             '.reading-passage',
             '.passage-content',
         ]
+        scope = root if root is not None else self.driver
+        min_len = 80 if root is not None else 200
+        parts: List[str] = []
 
         for selector in selectors:
             try:
-                elems = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                elems = scope.find_elements(By.CSS_SELECTOR, selector)
                 for elem in elems:
                     if elem.find_elements(By.TAG_NAME, 'video'):
                         continue
+                    if root is not None and elem.find_elements(By.CSS_SELECTOR, '.audio-material-wrapper') \
+                            and not elem.find_elements(By.CSS_SELECTOR, '.text-material-wrapper'):
+                        continue
                     text = elem.text.strip()
-                    if len(text) > 200:
-                        return text
+                    if len(text) <= min_len:
+                        continue
+                    if any(text in part for part in parts):
+                        continue
+                    covered = [part for part in parts if part in text]
+                    if covered:
+                        position = parts.index(covered[0])
+                        parts = [part for part in parts if part not in covered]
+                        parts.insert(position, text)
+                    else:
+                        parts.append(text)
             except:
                 continue
 
-        return ""
+        if not parts:
+            return ""
+        if len(parts) == 1:
+            return parts[0]
+        return "\n\n---\n\n".join(parts)
 
     def _handle_confirm_dialog(self):
         self._last_dialog_kind = None
