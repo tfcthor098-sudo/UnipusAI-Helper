@@ -82,7 +82,7 @@ UnipusAI_Helper.py (__main__)
 | `solver.py` | `AISolver` 本体 | `__init__`、停止（`request_stop`/`_should_stop`）、驱动错误判断（`_is_fatal_driver_error`/`_is_window_closed_error`/`_is_driver_timeout_error`）、`_ensure_active_window`、`_run_tracked_tab`、题目进度跟踪 `_track_*`、`_execute_publish_question` |
 | `task_flow.py` | `TaskFlowMixin` | `process_selected_tabs`（批量处理、低分重做）、读分（`_read_task_score`、`read_task_page_score`、`_read_publish_scope_score`）、重做入口（`REDO_ENTRY_JS`、`_prepare_completed_task_redo`、`_prepare_selected_low_score_redo`）、`_click_directory_task`、`_process_selected_tab` |
 | `reading_context.py` | `ReadingContextMixin` | `_answer_chunked_fill`、阅读材料（`_load_reading_context*`、`_ensure_reading_context_for_ai`、`_load_learning_inline`）、词汇（`_vocab`、`_harvest_vocabulary`）、口语稿 `_speaking_script_for`、`_repair_questions`、写作题写入前字数核对与扩写 `_ensure_writing_length` |
-| `page_flow.py` | `PageFlowMixin` | `_process_tab_with_accumulation`、素材预取、排序题对齐、`_process_current_tab_content`（一般播放器当前页）、`solve_current_page`、内容哈希、一二级 Tab、`_handle_confirm_dialog`、`_page_needs_answer` |
+| `page_flow.py` | `PageFlowMixin` | `_process_tab_with_accumulation`、素材预取、排序题对齐、`_process_current_tab_content`（一般播放器当前页，拆成阶段方法，见下文「一般播放器当前页的处理流程」）、`solve_current_page`、内容哈希、一二级 Tab、`_handle_confirm_dialog`、`_page_needs_answer` |
 | `answer_api_mixin.py` | `AnswerApiMixin` | 官方答案接口 `_answer_api_*`：准备、转换、对齐、覆盖判断、报告 |
 | `publish_flow.py` | `PublishFlowMixin` | `_is_publish_page`、`_process_publish_content`、任务媒体播放、任务范围与题组遍历（`_publish_prepare_scope`、`_publish_process_next_group`、`_publish_answer_group`）、字幕/转写、AI 题目准备与提示、填空答案整理、翻页 |
 | `publish_quiz.py` | `PublishQuizMixin` | 新版课程测验：`_publish_process_quiz`、`_publish_submit_quiz`、确认弹窗 `_QUIZ_CONFIRM_JS`、进度等待 |
@@ -101,6 +101,37 @@ UnipusAI_Helper.py (__main__)
 测试桩 `solver_stub()`（`tests/test_task_safety.py`）是 `MagicMock(spec=AISolver)`。它会接住 `self.xxx(...)` 并返回 MagicMock，真实逻辑不执行。登记在 `REAL_METHODS` 里的方法例外，默认走真实实现。因此：
 - 新加的纯逻辑方法（不碰浏览器、AI、文件）登记进 `REAL_METHODS`，生产代码就可以直接写 `self.xxx(...)`；
 - 没登记的方法，在桩驱动的测试里仍然要写 `AISolver.xxx(self, ...)` 才会执行真实代码。
+
+### 一般播放器当前页的处理流程（`page_flow.py`）
+
+`_process_current_tab_content` 只负责逐页循环（2026-12-14 整理方案 01 拆分）。一次调用的状态都放在 `_TabRun` 里：任务级计数跨页保留，页面级字段每页重新赋值。`note` / `update_submit_state` / `refresh_page_keys` 负责登记题目进度。
+
+阶段方法都接收 `run`，返回值的含义如下：
+
+- `None`：进入下一阶段；
+- `True` / `False`：任务以这个结果结束；
+- `_LOOP_CONTINUE` / `_LOOP_BREAK`：对应原来逐页循环里的 `continue` / `break`。
+
+| 方法 | 做什么 |
+| --- | --- |
+| `_enter_tab_content` | 停止检查、SSO、内容哈希与去重、Publish 分流、官方答案预查、低分重做准备 |
+| `_process_tab_page` | 按顺序跑下面各阶段，返回第一个非 `None` 的结果 |
+| `_prepare_tab_page` | 每页开始：停止检查、中途掉到 SSO 时重新登录（每个任务最多一次）、音视频预处理 |
+| `_parse_tab_page` | 解析题目与阅读材料、题目签名去重、登记进度 |
+| `_run_special_handlers` | 内容处理器（音视频、讨论区、闪卡）与自评 |
+| `_split_page_questions` | 分成普通题、录音题、跳过的录音题 |
+| `_answer_record_questions` | 逐条录音（需要时先补词汇表） |
+| `_answer_normal_questions` | 普通题的入口，依次调用下面 5 个方法 |
+| ├ `_answer_from_official_api` | 官方答案命中整页时直接填写，跳过 AI |
+| ├ `_prepare_ai_context` | 要问 AI 时才补抓原文、词汇表和音视频转写 |
+| ├ `_answer_large_fills` | 超过 8 个空的填空题分块作答 |
+| ├ `_get_ai_response` | 用预取结果或同步问 AI，结果存进 `run.ai_response`（每页先清空） |
+| └ `_write_answers` | 用 `_prepare_answer` 逐题取答案（写作题扩写在这里），然后写入，失败的走二次修正 |
+| `_submit_self_check_page` | 只有自评时直接提交 |
+| `_go_to_next_page` | 有「下一题」按钮就翻页 |
+| `_submit_or_finish_tab` | 最后一页：提交（或交给「我的作业」的专用提交）；没有可答内容时判定为跳过、出错或重新登录 |
+
+拆出来的阶段方法都登记在 `REAL_METHODS` 里。新增阶段方法时也要登记，否则桩驱动的测试会把它吞掉。`tests/test_page_flow_paths.py` 固定了各条提前返回、翻页和提交的路径，其中「在每个停止检查点停下」那组测试要求停止之后不再解析、点击、作答或提交。
 
 ## 核心边界
 

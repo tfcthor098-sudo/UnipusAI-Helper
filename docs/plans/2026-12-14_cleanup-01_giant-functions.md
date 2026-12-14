@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-14
 - **基线**：`feat/fast-startup-and-study-features` @ `8e34084`
-- **状态**：只有方案，未改代码
+- **状态**：4.1 已完成（`9cb1f34`、`ab9ffaf`、`06f5f66`、`08de563`，见文末「执行记录」与 [交接记录](../handoff/2026-12-14_06_split-process-current-tab-content.md)），待真实账号实测；4.2 不排期；4.3、4.4 未开始
 - **系列**：本文（01）→ [02 AISolver mixin 的跳转与测试桩](2026-12-14_cleanup-02_solver-mixin-lookup.md) → [03 换行符不统一](2026-12-14_cleanup-03_line-endings.md)
 - **建议顺序**：03 → 02 → 01。03 最小且独立；02 决定了本文拆出来的方法怎么调用（见 4.1 的「测试桩陷阱」），所以要在本文之前做。
 
@@ -142,3 +142,32 @@ for f in [pathlib.Path('UnipusAI_Helper.py'), *pathlib.Path('unipus_helper').rgl
 - **patch 目标失效**：目前没有测试 patch `unipus_helper.solver.page_flow` 的模块全局名（已确认），拆出的方法只要留在 `page_flow.py` 就不涉及这个问题。如果挪到别的模块，要检查调用方模块上的 patch。
 - **与其他会话冲突**：大块搬家会和任何正在改 `page_flow.py` / `answer_executor.py` 的会话冲突（包括 Gemini）。动手前先确认没有其他会话在改这两个文件。每步都要尽快提交，不要长时间留着未提交的改动。
 - **回退**：每步一个提交，出问题就 `git revert` 那一步，不影响前面的步骤。
+
+## 7. 执行记录（2026-12-14，4.1）
+
+| 步骤 | 提交 | 内容 | 全量单测 |
+| --- | --- | --- | ---: |
+| 1 补覆盖 | `9cb1f34` | 新增 `tests/test_page_flow_paths.py`（73 项）；`page_flow.py` 覆盖率 40% → 60%，函数内只剩个别单行分支没覆盖 | 664 |
+| 2 状态对象 | `ab9ffaf` | 引入 `_TabRun`，局部变量和 `note` 等 3 个闭包收进去（`track_blank_progress` 仍是闭包，改调 `run.note`）；改写时漏了 3 处 `prefetch = None`，其中 2 处原有测试抓不到，为此补了 2 项测试 | 666 |
+| 3 抽阶段方法 | `06f5f66` | 主函数 589 → 25 行，拆出 11 个阶段方法 | 666 |
+| 4 拆普通题 | `08de563` | `_answer_normal_questions` 212 → 13 行，拆成 5 个子方法加 `_prepare_answer`；录音题、普通题外层的 `if` 改为提前返回；补 2 项测试 | 668 |
+
+**和方案不同的地方**
+
+- **只用一个 `_TabRun`，没有另建 `_PageRun`**：页面级字段每页都会重新赋值，分成两个对象反而要多传一个参数。
+- **结果值沿用 `None`、`True`/`False` 加两个循环常量**，没有改成 `'next'`、`'stop'`：
+  - `True` 和 `False` 本来就是这个函数的返回值，直接透传，不需要再翻译一层；
+  - `_LOOP_CONTINUE` / `_LOOP_BREAK` 只对应逐页循环这一层的 3 处 `continue` 和 2 处 `break`（内层 `for` 里的不变）。
+- **拆出的方法比方案多**：
+  - 翻页与提交拆成 `_submit_self_check_page`、`_go_to_next_page`、`_submit_or_finish_tab`；
+  - 普通题拆成 5 个子方法加 `_prepare_answer`，不是 3 个；
+  - 第 5 步（入口和每页准备）在第 3 步里一起做了。
+- **`coverage` 没装进 `.venv`**：用 `pip install --target` 装在临时目录，通过 `PYTHONPATH` 使用，不改项目依赖。
+- **没用 `git diff --color-moved` 检查**，改用更严格的办法：
+  - 把新旧代码去掉缩进后按行做多重集比对；
+  - 第 3、4 步的差异只有方法头、文档字符串、`return None` / 循环常量、阶段分派，以及参数改读 `run` 字段。
+- **故意改坏代码，确认测试能发现**：
+  - 第 1 步：把 4 处停止检查后的 `return False` 改成 `pass`，都有测试失败；
+  - 第 4 步：去掉每页清空 `run.ai_response`、去掉 `_prepare_ai_context` 的提前返回、去掉录音题的提前返回、`_prepare_answer` 不登记进 `REAL_METHODS`，都有测试失败。
+
+**拆完后**：最长的方法是 `_answer_record_questions`，69 行。改普通题写入逻辑时，只需要读 `_write_answers` 和 `_prepare_answer`（约 85 行）。
