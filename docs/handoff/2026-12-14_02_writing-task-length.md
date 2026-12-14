@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-14
 - **分支 / 基线提交**：`feat/fast-startup-and-study-features` @ `0ac590b`
-- **工作区状态**：已提交并推送（提交号见 `git log`）；exe 待重打（用户当时程序正在运行）
+- **工作区状态**：代码已提交并推送 `d78faf3`；用户关闭程序后已重打 exe 并通过 `--smoke-test`
 - **记录人**：Claude
 
 ## 1. 背景与问题
@@ -43,9 +43,8 @@
 - `.venv\Scripts\python.exe -m unittest discover -s tests -p "test_writing_requirements.py"`：20 项通过。
 - 全量 `.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"`（设置了 `UNIPUS_TEST_CHROMEDRIVER`）：559 项通过（原 539 + 新增 20）。
 - 手动打印了该写作题的实际提示词，确认含「【写作题】」「正文不少于 150 个英文单词」「写作题: 1.完整正文」，不含「简洁」。
-- **未运行**：
-  - 重打 exe 与 `--smoke-test`：用户当时打包版正在运行（会占用文件），待关闭后再打包。
-  - 真实账号实测。该写作任务已提交得 46 分且页面没有重做入口，能否再次提交、新分数是否覆盖未知；需要在其他单元的 Writing task 上看日志「写作题字数 N 词」「写作题只有 N 词…请 AI 扩写」与最终得分。
+- 重打 exe：备份发布目录 `logs\` 与 `config.json` 到 `logs\dist-backup\FastStartup-logs-20261214-writing\`，运行 `build_windows.ps1 -DistributionName UnipusAI-Helper-Redo-FastStartup`（构建日志 `logs\build-20261214-writing.log`，脚本内 EXE 自检通过），`config.json` 与备份一致，`logs\` 已恢复；`--smoke-test` 退出码 0、stderr 为空；读 `build\UnipusAI-Helper\PYZ-00.pyz` 确认 `writing_rules`、`prompt_builder`、`reading_context`、`answer_executor` 均为新代码。
+- **未运行**：真实账号实测。该写作任务已提交得 46 分且页面没有重做入口，能否再次提交、新分数是否覆盖未知；需要在其他单元的 Writing task 上看日志「写作题字数 N 词」「写作题只有 N 词…请 AI 扩写」与最终得分。
 
 ## 5. 后续注意事项与待办
 
