@@ -280,6 +280,16 @@ class RecordQuestionTests(PageFlowPathTests):
         self.assertTrue(self.run_tab())
         self.assertEqual(self.solver.parser.parse_all.call_count, 2)
 
+    def test_vocabulary_tab_switch_drops_prefetch_for_remaining_questions(self):
+        # 只有录音题需要词汇表：后面的 AI 题不会再切一次词汇页，丢弃预取只能发生在录音题这一步。
+        self.solver._needs_vocabulary.side_effect = lambda qs: any(q.q_type == QT.RECORD for q in qs)
+        self.solver._harvest_from_vocabulary_tab.return_value = True
+        self.solver.parser.parse_all.return_value = self.page(self.record(), question(2))
+        prefetch = MagicMock(materials=(), elapsed=0.0)
+        self.assertTrue(self.run_tab(prefetch=prefetch, prefetch_signature='page-one'))
+        prefetch.wait.assert_not_called()
+        self.solver.ai_client.ask.assert_called_once()
+
     def test_vocabulary_tab_switch_failure_stops(self):
         self.solver._needs_vocabulary.return_value = True
         self.solver._harvest_from_vocabulary_tab.return_value = None
@@ -312,6 +322,13 @@ class NormalQuestionTests(PageFlowPathTests):
         self.solver.ai_client.ask.assert_not_called()
         self.assertFalse(self.solver.executor._exact_official_mode)
         self.solver._question_screenshot.assert_called_once_with([])
+
+    def test_official_answers_drop_prefetch(self):
+        self.solver.answer_api = SimpleNamespace(enabled=True, abandoned=False)
+        self.solver._answer_api_page_answers.return_value = ['B']
+        prefetch = MagicMock(materials=(), elapsed=0.0)
+        self.assertTrue(self.run_tab(prefetch=prefetch, prefetch_signature='page-one'))
+        prefetch.wait.assert_not_called()
 
     def test_abandoned_answer_api_is_not_used(self):
         self.solver.answer_api = SimpleNamespace(enabled=True, abandoned=True)
