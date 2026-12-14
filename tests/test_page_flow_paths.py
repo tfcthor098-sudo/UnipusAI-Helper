@@ -330,6 +330,16 @@ class NormalQuestionTests(PageFlowPathTests):
         self.assertTrue(self.run_tab(prefetch=prefetch, prefetch_signature='page-one'))
         prefetch.wait.assert_not_called()
 
+    def test_official_answers_skip_ai_context(self):
+        # 官方答案填满整页就不再补材料，也不要求配置 AI。
+        self.solver.answer_api = SimpleNamespace(enabled=True, abandoned=False)
+        self.solver._answer_api_page_answers.return_value = ['B']
+        self.solver._ai_available.return_value = False
+        self.assertTrue(self.run_tab())
+        self.solver._ensure_reading_context_for_ai.assert_not_called()
+        self.assertEqual(self.solver._extract_passage.call_count, 1)  # 只有解析阶段那一次
+        self.solver.ai_client.add_passage_if_new.assert_not_called()
+
     def test_abandoned_answer_api_is_not_used(self):
         self.solver.answer_api = SimpleNamespace(enabled=True, abandoned=True)
         self.run_tab()
@@ -569,6 +579,16 @@ class PageTurnAndSubmitTests(PageFlowPathTests):
         self.assertIn('最后一页', self.solver._track_question_coverage.call_args.args[0])
         self.assertIn(('第1页#1', 'filled'), self.statuses())
         self.assertIn(('第2页#2', 'done'), self.statuses())
+
+    def test_each_page_asks_ai_for_its_own_answer(self):
+        # 第 2 页不能沿用第 1 页的 AI 回答。
+        self.two_pages(self.page(question(1)), self.page(question(2)))
+        self.solver.ai_client.ask.side_effect = ['1. A', '2. B']
+        with patch.object(WebDriverHelper, 'safe_click', return_value=True):
+            self.assertTrue(self.run_tab())
+        self.assertEqual(self.solver.ai_client.ask.call_count, 2)
+        self.assertEqual([c.args for c in self.solver._extract_single_answer.call_args_list],
+                         [('1. A', 1), ('2. B', 2)])
 
     def test_click_failure_stops(self):
         self.solver._find_next_question_button.return_value = object()

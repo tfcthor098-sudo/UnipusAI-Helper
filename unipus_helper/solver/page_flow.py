@@ -57,6 +57,7 @@ class _TabRun:
     all_self_submitting: bool = False
     record_answered: int = 0
     success_count: int = 0
+    ai_response: Optional[str] = None
 
     def note(self, question, status, detail):
         """登记一道题的进度；已填写的题在提交确认前保持 filled，不被 pending 覆盖。"""
@@ -524,285 +525,312 @@ class PageFlowMixin:
 
     def _answer_record_questions(self, run: _TabRun):
         """逐条录音；需要时先切到词汇页补词汇表。有录音没完成就停止本页。"""
-        if run.active_records:
-            if run.page_num == 1 and not len(self._vocab()) and self._needs_vocabulary(run.active_records):
-                switched = self._harvest_from_vocabulary_tab()
-                if switched is None:
-                    return False
-                if switched:
-                    run.questions, run.directions = self.parser.parse_all()
-                    if self.parser.incomplete or self._should_stop():
-                        if self.parser.incomplete:
-                            self._track_question_coverage("重新读取时有题目未能识别，列表不完整。")
-                        return False
-                    run.refresh_page_keys()
-                    run.normal_questions = [q for q in run.questions if q.q_type not in [
-                        QuestionType.VOCABULARY_FLASHCARD,
-                        QuestionType.VIDEO,
-                        QuestionType.AUDIO,
-                        QuestionType.SELF_CHECK,
-                        QuestionType.DISCUSSION_BOARD
-                    ]]
-                    record_questions = [q for q in run.normal_questions
-                                        if q.q_type in (QuestionType.RECORD, QuestionType.ORAL_ALOUD)]
-                    skipped_records = [q for q in record_questions
-                                       if should_skip_record_question(q, run.skip_mode)]
-                    run.active_records = [q for q in record_questions if q not in skipped_records]
-                    run.normal_questions = [q for q in run.normal_questions if q not in skipped_records]
-                    run.total_questions = len(run.normal_questions)
-                    run.prefetch = None
-            print(f"    本页 {len(run.active_records)} 道录音题，开始逐条录音...")
-            for q in run.active_records:
-                if self._should_stop():
-                    return False
-                needs_tts = q.needs_speech_script or q.q_type == QuestionType.ORAL_ALOUD
-                if needs_tts and not self._tts().enabled:
-                    run.note(q, 'pending', '录音题缺少原声，且语音合成已关闭。')
-                    print("    录音题没有原声，TTS 已关闭，跳过该题")
-                    continue
-                script = ""
-                if q.q_type == QuestionType.RECORD and q.needs_speech_script:
-                    if not self._ai_available():
-                        run.note(q, 'pending', '未配置 AI，未生成口语稿。')
-                        print("    主观口语题需要 AI 写稿，但未配置 AI 接口，跳过该任务")
-                        self._last_tab_outcome = 'skipped_no_ai'
-                        return False
-                    script = self._speaking_script_for(q, run.directions)
-                    if not script:
-                        run.note(q, 'pending', '没有获得口语稿。')
-                        continue
-                if self.executor.execute(q, script):
-                    run.record_answered += 1
-                    if q.is_self_submitting_record:
-                        run.note(q, 'done', '已确认录音上传或评分。')
-                    else:
-                        run.note(q, 'filled', '已录制，等待提交确认。')
-                else:
-                    run.note(q, 'unknown', '未确认录音完成。')
-            print(f"    录音题完成 {run.record_answered}/{len(run.active_records)}")
-            if run.record_answered < len(run.active_records):
-                print("    录音题未完成，停止当前页")
+        if not run.active_records:
+            return None
+        if run.page_num == 1 and not len(self._vocab()) and self._needs_vocabulary(run.active_records):
+            switched = self._harvest_from_vocabulary_tab()
+            if switched is None:
                 return False
-            run.normal_questions = [q for q in run.normal_questions
-                                if q.q_type not in (QuestionType.RECORD,
-                                                    QuestionType.ORAL_ALOUD)]
-            if not run.normal_questions:
-                run.total_answered += run.record_answered
-                print(f"    本页成功填写 {run.record_answered}/{run.total_questions} 题")
+            if switched:
+                run.questions, run.directions = self.parser.parse_all()
+                if self.parser.incomplete or self._should_stop():
+                    if self.parser.incomplete:
+                        self._track_question_coverage("重新读取时有题目未能识别，列表不完整。")
+                    return False
+                run.refresh_page_keys()
+                run.normal_questions = [q for q in run.questions if q.q_type not in [
+                    QuestionType.VOCABULARY_FLASHCARD,
+                    QuestionType.VIDEO,
+                    QuestionType.AUDIO,
+                    QuestionType.SELF_CHECK,
+                    QuestionType.DISCUSSION_BOARD
+                ]]
+                record_questions = [q for q in run.normal_questions
+                                    if q.q_type in (QuestionType.RECORD, QuestionType.ORAL_ALOUD)]
+                skipped_records = [q for q in record_questions
+                                   if should_skip_record_question(q, run.skip_mode)]
+                run.active_records = [q for q in record_questions if q not in skipped_records]
+                run.normal_questions = [q for q in run.normal_questions if q not in skipped_records]
+                run.total_questions = len(run.normal_questions)
+                run.prefetch = None
+        print(f"    本页 {len(run.active_records)} 道录音题，开始逐条录音...")
+        for q in run.active_records:
+            if self._should_stop():
+                return False
+            needs_tts = q.needs_speech_script or q.q_type == QuestionType.ORAL_ALOUD
+            if needs_tts and not self._tts().enabled:
+                run.note(q, 'pending', '录音题缺少原声，且语音合成已关闭。')
+                print("    录音题没有原声，TTS 已关闭，跳过该题")
+                continue
+            script = ""
+            if q.q_type == QuestionType.RECORD and q.needs_speech_script:
+                if not self._ai_available():
+                    run.note(q, 'pending', '未配置 AI，未生成口语稿。')
+                    print("    主观口语题需要 AI 写稿，但未配置 AI 接口，跳过该任务")
+                    self._last_tab_outcome = 'skipped_no_ai'
+                    return False
+                script = self._speaking_script_for(q, run.directions)
+                if not script:
+                    run.note(q, 'pending', '没有获得口语稿。')
+                    continue
+            if self.executor.execute(q, script):
+                run.record_answered += 1
+                if q.is_self_submitting_record:
+                    run.note(q, 'done', '已确认录音上传或评分。')
+                else:
+                    run.note(q, 'filled', '已录制，等待提交确认。')
+            else:
+                run.note(q, 'unknown', '未确认录音完成。')
+        print(f"    录音题完成 {run.record_answered}/{len(run.active_records)}")
+        if run.record_answered < len(run.active_records):
+            print("    录音题未完成，停止当前页")
+            return False
+        run.normal_questions = [q for q in run.normal_questions
+                            if q.q_type not in (QuestionType.RECORD,
+                                                QuestionType.ORAL_ALOUD)]
+        if not run.normal_questions:
+            run.total_answered += run.record_answered
+            print(f"    本页成功填写 {run.record_answered}/{run.total_questions} 题")
         return None
 
     def _answer_normal_questions(self, run: _TabRun):
-        """普通题：官方答案 → 补材料 → 大块填空 → 预取或问 AI → 写入 → 失败修正。"""
-        if run.normal_questions:
-            print(f"    共 {run.total_questions} 道题目需要回答")
-            run.success_count = run.record_answered
-            mark_whole_text_answer(run.normal_questions)
+        """普通题：官方答案 → 补材料 → 大块填空 → 预取或问 AI → 写入与失败修正。"""
+        if not run.normal_questions:
+            return None
+        print(f"    共 {run.total_questions} 道题目需要回答")
+        run.success_count = run.record_answered
+        mark_whole_text_answer(run.normal_questions)
+        for phase in (self._answer_from_official_api, self._prepare_ai_context,
+                      self._answer_large_fills, self._get_ai_response, self._write_answers):
+            result = phase(run)
+            if result is not None:
+                return result
+        return None
 
-            # 官方答案接口命中时跳过 AI。
-            official_answers = None
-            api_provider = getattr(self, 'answer_api', None)
-            if api_provider is not None and getattr(api_provider, 'enabled', False) \
-                    and not getattr(api_provider, 'abandoned', False):
-                official_answers = self._answer_api_page_answers(run.normal_questions)
-            if official_answers is not None:
-                filled_official = 0
-                self.executor._exact_official_mode = True
-                try:
-                    for question, answer in zip(run.normal_questions, official_answers):
-                        if self._should_stop():
-                            return False
-                        if answer and self.executor.execute(question, answer):
-                            filled_official += 1
-                            run.note(question, 'filled', '已填写，等待提交确认。')
-                        elif answer:
-                            run.note(question, 'unknown', '未确认写入成功。')
-                finally:
-                    self.executor._exact_official_mode = False
-                if filled_official == len(run.normal_questions):
-                    print(f"    本页 {filled_official} 题已使用官方答案填写，跳过 AI")
-                    run.success_count += filled_official
-                    run.normal_questions = []
-                    run.prefetch = None
-                else:
-                    print(f"    官方答案仅写入 {filled_official}/{len(run.normal_questions)} 题，"
-                          f"本页改回 AI 流程")
-
-            # 仅在未命中官方答案、确实要走 AI 流程时，才补抓隔壁原文 / 词汇表 / 音视频转写
-            if run.normal_questions:
-                if not self._ai_available():
-                    for question in run.normal_questions:
-                        run.note(question, 'pending', '未配置 AI，未继续作答。')
-                    print("    本页需要 AI 作答，但未配置 AI 接口，跳过该任务")
-                    self._last_tab_outcome = 'skipped_no_ai'
-                    return False
-                dom_refreshed = False
-                if self._ensure_reading_context_for_ai():
-                    dom_refreshed = True
-                if self._should_stop():
-                    return False
-                if run.page_num == 1 and not len(self._vocab()) and self._needs_vocabulary(run.normal_questions):
-                    switched = self._harvest_from_vocabulary_tab()
-                    if switched is None:
-                        return False
-                    if switched:
-                        dom_refreshed = True
-                if dom_refreshed:
-                    run.questions, run.directions = self.parser.parse_all()
-                    if self.parser.incomplete:
-                        self._track_question_coverage("重新读取时有题目未能识别，列表不完整。")
-                        print("    本页有交互题未能解析，停止当前任务")
-                        return False
+    def _answer_from_official_api(self, run: _TabRun):
+        """官方答案接口命中时直接填写；全部写入就清空普通题，跳过后面的 AI 流程。"""
+        official_answers = None
+        api_provider = getattr(self, 'answer_api', None)
+        if api_provider is not None and getattr(api_provider, 'enabled', False) \
+                and not getattr(api_provider, 'abandoned', False):
+            official_answers = self._answer_api_page_answers(run.normal_questions)
+        if official_answers is not None:
+            filled_official = 0
+            self.executor._exact_official_mode = True
+            try:
+                for question, answer in zip(run.normal_questions, official_answers):
                     if self._should_stop():
                         return False
-                    run.refresh_page_keys()
-                    run.normal_questions = [q for q in run.questions if q.q_type not in [
-                        QuestionType.VOCABULARY_FLASHCARD,
-                        QuestionType.VIDEO,
-                        QuestionType.AUDIO,
-                        QuestionType.SELF_CHECK,
-                        QuestionType.DISCUSSION_BOARD,
-                        QuestionType.RECORD,
-                        QuestionType.ORAL_ALOUD,
-                    ]]
-                    if run.prefetch is not None:
-                        print("    上下文页面切换后，放弃预取答案")
-                        run.prefetch = None
-                if self._has_video_on_page():
-                    if not self._preprocess_video_if_needed(run.tab_name, run.l1_idx, run.l2_idx,
-                                                           skip_transcription=False):
-                        return False
-                    if self._should_stop():
-                        return False
-                if self._has_audio_on_page():
-                    if not self._preprocess_audio_if_needed(run.tab_name, run.l1_idx, run.l2_idx,
-                                                           skip_transcription=False):
-                        return False
-                    if self._should_stop():
-                        return False
-                fallback_passage = self._extract_passage()
-                if fallback_passage:
-                    self.ai_client.add_passage_if_new(fallback_passage)
+                    if answer and self.executor.execute(question, answer):
+                        filled_official += 1
+                        run.note(question, 'filled', '已填写，等待提交确认。')
+                    elif answer:
+                        run.note(question, 'unknown', '未确认写入成功。')
+            finally:
+                self.executor._exact_official_mode = False
+            if filled_official == len(run.normal_questions):
+                print(f"    本页 {filled_official} 题已使用官方答案填写，跳过 AI")
+                run.success_count += filled_official
+                run.normal_questions = []
+                run.prefetch = None
+            else:
+                print(f"    官方答案仅写入 {filled_official}/{len(run.normal_questions)} 题，"
+                      f"本页改回 AI 流程")
+        return None
 
-            large_fills = [q for q in run.normal_questions
-                           if q.q_type in (QuestionType.FILL_IN, QuestionType.BANKED_CLOZE)
-                           and len(q.inputs) > 8
-                           and not is_expression_bank_question(q)]
-            for q in large_fills:
-                if self._should_stop():
-                    return False
-                def track_blank_progress(filled, total, question=q):
-                    run.note(question, 'filled' if filled == total else 'partial', f'已校验 {filled}/{total} 空。')
-
-                if self._answer_chunked_fill(q, run.directions, on_progress=track_blank_progress):
-                    run.success_count += 1
-                    run.note(q, 'filled', '所有空已填写，等待提交确认。')
-            run.normal_questions = [q for q in run.normal_questions if q not in large_fills]
-
-            ai_response = None
-            used_prefetch = (run.prefetch is not None and run.page_num == 1
-                             and run.current_signature == run.prefetch_signature
-                             and not self._retry_hint
-                             and run.prefetch.materials == tuple(
-                                 (m['role'], m['content']) for m in self.ai_client.material_messages))
-            if used_prefetch:
-                print(f"    等待播放期间的 AI 预取答案（已运行 {run.prefetch.elapsed:.1f}s）...")
-                ai_response = run.prefetch.wait(timeout=180)
-                if ai_response:
-                    print(f"    预取答案已就绪（总耗时 {run.prefetch.elapsed:.1f}s）")
-                else:
-                    print("    预取未返回，改为同步请求")
-            if not ai_response:
-                prompt = self.prompt_builder.build(run.normal_questions, run.directions) if run.normal_questions else ""
-                if prompt and self._retry_hint:
-                    prompt = AISolver._with_retry_answers(self, prompt)
-                if self._should_stop():
-                    return False
-                shot = self._question_screenshot(run.normal_questions)
-                ai_response = self.ai_client.ask(
-                    prompt, stop_requested=self.stop_requested, screenshot=shot,
-                    require_image=self._requires_image_context(run.normal_questions),
-                    **({'remember': False} if self._retry_hint else {})
-                ) if run.normal_questions else None
+    def _prepare_ai_context(self, run: _TabRun):
+        """仅在未命中官方答案、确实要走 AI 流程时，才补抓隔壁原文 / 词汇表 / 音视频转写；页面切换过就重新解析。"""
+        if not run.normal_questions:
+            return None
+        if not self._ai_available():
+            for question in run.normal_questions:
+                run.note(question, 'pending', '未配置 AI，未继续作答。')
+            print("    本页需要 AI 作答，但未配置 AI 接口，跳过该任务")
+            self._last_tab_outcome = 'skipped_no_ai'
+            return False
+        dom_refreshed = False
+        if self._ensure_reading_context_for_ai():
+            dom_refreshed = True
+        if self._should_stop():
+            return False
+        if run.page_num == 1 and not len(self._vocab()) and self._needs_vocabulary(run.normal_questions):
+            switched = self._harvest_from_vocabulary_tab()
+            if switched is None:
+                return False
+            if switched:
+                dom_refreshed = True
+        if dom_refreshed:
+            run.questions, run.directions = self.parser.parse_all()
+            if self.parser.incomplete:
+                self._track_question_coverage("重新读取时有题目未能识别，列表不完整。")
+                print("    本页有交互题未能解析，停止当前任务")
+                return False
             if self._should_stop():
                 return False
-            if ai_response:
-                failed_questions = []
-                prepared_items = []
-                mark_whole_text_answer(run.normal_questions)
-
-                for q in run.normal_questions:
-                    if self._should_stop():
-                        return False
-                    if q.q_type in [QuestionType.SINGLE_CHOICE, QuestionType.LISTENING_CHOICE,
-                                    QuestionType.VIDEO_CHOICE, QuestionType.MULTIPLE_CHOICE,
-                                    QuestionType.VOCABULARY_TEST]:
-                        ans = self._extract_single_answer(ai_response, q.number)
-                    elif q.q_type in [QuestionType.BANKED_CLOZE, QuestionType.FILL_IN,
-                                      QuestionType.DROPDOWN_SELECT]:
-                        ans = ai_response
-                    elif q.q_type == QuestionType.SORTING and len(run.normal_questions) > 1:
-                        ans = self._extract_single_answer(ai_response, q.number)
-                    else:
-                        ans = ai_response
-
-                    if ans and q.q_type == QuestionType.SORTING:
-                        letters = [opt.letter for opt in q.options]
-                        order = self.executor._parse_sorting_order(ans, letters)
-                        corrected = self._reorder_sorting_by_transcript(q, order)
-                        if corrected and corrected != order:
-                            ans = ' '.join(corrected)
-                    if ans and q.q_type == QuestionType.TEXT and q.whole_text_answer:
-                        ans = AISolver._ensure_writing_length(self, q, ans, run.directions)
-                    prepared_items.append((q, ans or ""))
-
-                for q, ans in prepared_items:
-                    if self._should_stop():
-                        return False
-                    if ans:
-                        if self.executor.execute(q, ans):
-                            run.success_count += 1
-                            run.note(q, 'filled', '已填写，等待提交确认。')
-                        elif getattr(self.executor, 'last_text_write_failed', False) is True:
-                            # 答案本身已有，只是写进输入框后回读不一致（执行器已打诊断并试过兜底），
-                            # 重新请求 AI 换一份答案也写不进去，反而白等一轮逐字输入。
-                            run.note(q, 'unknown', '答案写入输入框后校验不一致。')
-                            print(f"    题目 {q.number} 答案写入后校验不一致，不再重新请求 AI")
-                        elif getattr(self.executor, 'last_dropdown_open_failed', False) is True:
-                            # 下拉菜单打不开是页面交互问题，换一份答案也选不上；本页不提交、任务保留未完成。
-                            run.note(q, 'unknown', '下拉菜单打不开，未能选上答案。')
-                            print(f"    题目 {q.number} 下拉菜单打不开，不再重新请求 AI")
-                        else:
-                            run.note(q, 'unknown', '未确认写入成功。')
-                            failed_questions.append(q)
-                    else:
-                        run.note(q, 'pending', '未获取到这道题的答案。')
-                        print(f"    题目 {q.number} 无答案")
-                        failed_questions.append(q)
-
-                if failed_questions:
-                    repaired = self._repair_questions(failed_questions, run.directions, on_repaired=(
-                        lambda question: run.note(question, 'filled', '重试填写成功，等待提交确认。')
-                    ))
-                    run.success_count += repaired
-                    print(f"    二次修正成功 {repaired}/{len(failed_questions)} 题")
-
-                run.total_answered += run.success_count
-                print(f"    本页成功填写 {run.success_count}/{run.total_questions} 题")
-                if run.success_count != run.total_questions:
-                    print("    本页未完整填写，停止当前任务，请检查答案和选项状态")
-                    return False
-            elif run.normal_questions:
-                for question in run.normal_questions:
-                    run.note(question, 'pending', 'AI 未返回答案。')
-                print("    AI 未返回答案，停止当前任务")
+            run.refresh_page_keys()
+            run.normal_questions = [q for q in run.questions if q.q_type not in [
+                QuestionType.VOCABULARY_FLASHCARD,
+                QuestionType.VIDEO,
+                QuestionType.AUDIO,
+                QuestionType.SELF_CHECK,
+                QuestionType.DISCUSSION_BOARD,
+                QuestionType.RECORD,
+                QuestionType.ORAL_ALOUD,
+            ]]
+            if run.prefetch is not None:
+                print("    上下文页面切换后，放弃预取答案")
+                run.prefetch = None
+        if self._has_video_on_page():
+            if not self._preprocess_video_if_needed(run.tab_name, run.l1_idx, run.l2_idx,
+                                                   skip_transcription=False):
                 return False
-            else:
-                run.total_answered += run.success_count
-                print(f"    本页成功填写 {run.success_count}/{run.total_questions} 题")
-                if run.success_count != run.total_questions:
-                    print("    本页未完整填写，停止当前任务，请检查答案和选项状态")
-                    return False
+            if self._should_stop():
+                return False
+        if self._has_audio_on_page():
+            if not self._preprocess_audio_if_needed(run.tab_name, run.l1_idx, run.l2_idx,
+                                                   skip_transcription=False):
+                return False
+            if self._should_stop():
+                return False
+        fallback_passage = self._extract_passage()
+        if fallback_passage:
+            self.ai_client.add_passage_if_new(fallback_passage)
         return None
+
+    def _answer_large_fills(self, run: _TabRun):
+        """超过 8 个空的填空题分块问 AI、逐块填写，然后从普通题里移走。"""
+        large_fills = [q for q in run.normal_questions
+                       if q.q_type in (QuestionType.FILL_IN, QuestionType.BANKED_CLOZE)
+                       and len(q.inputs) > 8
+                       and not is_expression_bank_question(q)]
+        for q in large_fills:
+            if self._should_stop():
+                return False
+            def track_blank_progress(filled, total, question=q):
+                run.note(question, 'filled' if filled == total else 'partial', f'已校验 {filled}/{total} 空。')
+
+            if self._answer_chunked_fill(q, run.directions, on_progress=track_blank_progress):
+                run.success_count += 1
+                run.note(q, 'filled', '所有空已填写，等待提交确认。')
+        run.normal_questions = [q for q in run.normal_questions if q not in large_fills]
+        return None
+
+    def _get_ai_response(self, run: _TabRun):
+        """本页的 AI 回答存进 run.ai_response：第 1 页且题目和材料都没变时用预取结果，否则同步问 AI。"""
+        run.ai_response = None
+        used_prefetch = (run.prefetch is not None and run.page_num == 1
+                         and run.current_signature == run.prefetch_signature
+                         and not self._retry_hint
+                         and run.prefetch.materials == tuple(
+                             (m['role'], m['content']) for m in self.ai_client.material_messages))
+        if used_prefetch:
+            print(f"    等待播放期间的 AI 预取答案（已运行 {run.prefetch.elapsed:.1f}s）...")
+            run.ai_response = run.prefetch.wait(timeout=180)
+            if run.ai_response:
+                print(f"    预取答案已就绪（总耗时 {run.prefetch.elapsed:.1f}s）")
+            else:
+                print("    预取未返回，改为同步请求")
+        if not run.ai_response:
+            prompt = self.prompt_builder.build(run.normal_questions, run.directions) if run.normal_questions else ""
+            if prompt and self._retry_hint:
+                prompt = AISolver._with_retry_answers(self, prompt)
+            if self._should_stop():
+                return False
+            shot = self._question_screenshot(run.normal_questions)
+            run.ai_response = self.ai_client.ask(
+                prompt, stop_requested=self.stop_requested, screenshot=shot,
+                require_image=self._requires_image_context(run.normal_questions),
+                **({'remember': False} if self._retry_hint else {})
+            ) if run.normal_questions else None
+        if self._should_stop():
+            return False
+        return None
+
+    def _write_answers(self, run: _TabRun):
+        """按 AI 回答逐题准备答案并写入，写不进的交给二次修正；本页没答全或 AI 没回答就停止任务。"""
+        ai_response = run.ai_response
+        if ai_response:
+            failed_questions = []
+            prepared_items = []
+            mark_whole_text_answer(run.normal_questions)
+
+            for q in run.normal_questions:
+                if self._should_stop():
+                    return False
+                prepared_items.append((q, self._prepare_answer(run, q, ai_response) or ""))
+
+            for q, ans in prepared_items:
+                if self._should_stop():
+                    return False
+                if ans:
+                    if self.executor.execute(q, ans):
+                        run.success_count += 1
+                        run.note(q, 'filled', '已填写，等待提交确认。')
+                    elif getattr(self.executor, 'last_text_write_failed', False) is True:
+                        # 答案本身已有，只是写进输入框后回读不一致（执行器已打诊断并试过兜底），
+                        # 重新请求 AI 换一份答案也写不进去，反而白等一轮逐字输入。
+                        run.note(q, 'unknown', '答案写入输入框后校验不一致。')
+                        print(f"    题目 {q.number} 答案写入后校验不一致，不再重新请求 AI")
+                    elif getattr(self.executor, 'last_dropdown_open_failed', False) is True:
+                        # 下拉菜单打不开是页面交互问题，换一份答案也选不上；本页不提交、任务保留未完成。
+                        run.note(q, 'unknown', '下拉菜单打不开，未能选上答案。')
+                        print(f"    题目 {q.number} 下拉菜单打不开，不再重新请求 AI")
+                    else:
+                        run.note(q, 'unknown', '未确认写入成功。')
+                        failed_questions.append(q)
+                else:
+                    run.note(q, 'pending', '未获取到这道题的答案。')
+                    print(f"    题目 {q.number} 无答案")
+                    failed_questions.append(q)
+
+            if failed_questions:
+                repaired = self._repair_questions(failed_questions, run.directions, on_repaired=(
+                    lambda question: run.note(question, 'filled', '重试填写成功，等待提交确认。')
+                ))
+                run.success_count += repaired
+                print(f"    二次修正成功 {repaired}/{len(failed_questions)} 题")
+
+            run.total_answered += run.success_count
+            print(f"    本页成功填写 {run.success_count}/{run.total_questions} 题")
+            if run.success_count != run.total_questions:
+                print("    本页未完整填写，停止当前任务，请检查答案和选项状态")
+                return False
+        elif run.normal_questions:
+            for question in run.normal_questions:
+                run.note(question, 'pending', 'AI 未返回答案。')
+            print("    AI 未返回答案，停止当前任务")
+            return False
+        else:
+            run.total_answered += run.success_count
+            print(f"    本页成功填写 {run.success_count}/{run.total_questions} 题")
+            if run.success_count != run.total_questions:
+                print("    本页未完整填写，停止当前任务，请检查答案和选项状态")
+                return False
+        return None
+
+    def _prepare_answer(self, run: _TabRun, q: Question, ai_response: str) -> str:
+        """从整页 AI 回答里取这道题的答案：选择题按题号截取，排序题按原文顺序校正，写作题字数不够就扩写。"""
+        if q.q_type in [QuestionType.SINGLE_CHOICE, QuestionType.LISTENING_CHOICE,
+                        QuestionType.VIDEO_CHOICE, QuestionType.MULTIPLE_CHOICE,
+                        QuestionType.VOCABULARY_TEST]:
+            ans = self._extract_single_answer(ai_response, q.number)
+        elif q.q_type in [QuestionType.BANKED_CLOZE, QuestionType.FILL_IN,
+                          QuestionType.DROPDOWN_SELECT]:
+            ans = ai_response
+        elif q.q_type == QuestionType.SORTING and len(run.normal_questions) > 1:
+            ans = self._extract_single_answer(ai_response, q.number)
+        else:
+            ans = ai_response
+
+        if ans and q.q_type == QuestionType.SORTING:
+            letters = [opt.letter for opt in q.options]
+            order = self.executor._parse_sorting_order(ans, letters)
+            corrected = self._reorder_sorting_by_transcript(q, order)
+            if corrected and corrected != order:
+                ans = ' '.join(corrected)
+        if ans and q.q_type == QuestionType.TEXT and q.whole_text_answer:
+            ans = AISolver._ensure_writing_length(self, q, ans, run.directions)
+        return ans
 
     def _submit_self_check_page(self, run: _TabRun):
         """只有自评勾选、没有其他要答的题时，直接提交本页。"""
