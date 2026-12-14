@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-14
 - **分支 / 基线提交**：`feat/fast-startup-and-study-features` @ `2663b5d`
-- **工作区状态**：已提交并推送（本记录随同一提交）；exe 待重打（开始时用户的程序正在运行）
+- **工作区状态**：已提交并推送 `aebe270`；用户关闭程序后已重打 exe 并通过 `--smoke-test`
 - **记录人**：Claude
 
 ## 1. 背景与问题
@@ -47,7 +47,13 @@
 - 临时仓库实验（`core.autocrlf=true`）：
   - 只改换行符的文件，`git status` 可能显示 `M`，但 `git diff --name-only` 按内容判断，不会列出它。所以脚本用 `git diff` 判断「有没有未提交改动」是可靠的。
   - checkout 出来的 CRLF 文件加上 `eol=lf` 规则后，同样不会被误判为有改动。
-- **未运行**：重打 exe 与 `--smoke-test`。开始时用户的程序正在运行，需要等用户关闭后再打包。Python 源码换行变化理论上不影响编译结果，QML 也不在乎换行符，但仍按惯例重打一次。
+- 重打 exe（用户关闭程序后）：
+  - 先把发布目录的 `logs\` 和 `config.json` 备份到 `logs\dist-backup\FastStartup-logs-20261214-eol\`。
+  - 运行 `build_windows.ps1 -DistributionName UnipusAI-Helper-Redo-FastStartup`（构建日志 `logs\build-20261214-eol.log`），退出码 0，脚本内 EXE 自检通过。
+  - `config.json` 与备份一致，`logs\` 已恢复。
+  - `--smoke-test` 退出码 0，stderr 为空。
+  - 包内 `_internal\unipus_helper\qml\` 的 `Main.qml`、`qmldir`、`icons\app.svg` 都不含 `\r`，说明打进包的是转换后的 LF 文件。
+- **未运行**：真实账号实测。这次只动了换行符，不涉及程序逻辑。
 
 ## 5. 后续注意事项与待办
 
