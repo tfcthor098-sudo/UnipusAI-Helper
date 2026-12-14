@@ -75,7 +75,7 @@ UnipusAI_Helper.py (__main__)
 
 ## AISolver 方法分布（`unipus_helper/solver/`）
 
-`AISolver` 继承下面的 mixin，所有方法仍挂在 `AISolver` 上，`self.xxx()` 互相调用、`patch.object(AISolver, ...)` 都照常可用。找方法时按名字 `grep -n "def 方法名" unipus_helper/solver/*.py`。
+`AISolver` 继承下面的 mixin，所有方法仍挂在 `AISolver` 上，`self.xxx()` 互相调用、`patch.object(AISolver, ...)` 都照常可用。下表只按职责说明；要查方法的具体位置，运行 `python scripts/solver_method_map.py 名字片段`，会输出「方法名  文件:行号  类名」（只读源码，不导入应用）。
 
 | 文件 | 类 | 内容 |
 | --- | --- | --- |
@@ -91,6 +91,12 @@ UnipusAI_Helper.py (__main__)
 | `submit_wait.py` | `SubmitWaitMixin` | `_wait_for_submit_complete`、`_find_visible_submit_button`、`_wait_for_content_change` |
 
 注意：方法体里写死的 `AISolver.xxx(...)`（测试会传 `MagicMock(spec=AISolver)` 作 `self` 直接调用，所以不能改成 `type(self).xxx`）在 mixin 模块里按模块全局名 `AISolver` 查找。这些模块和 `publish/frame.py`、`publish/executor.py`、`page_waits.py` 不能在顶层 import `solver.py`（循环导入），模块级 `AISolver` 先占位 `None`，由 `solver.py` 末尾统一赋值。测试里替换名字类的 patch（如 `PublishFrameContext`、`WebDriverWait`、`select_course_unit`）要打到**调用方方法所在的 mixin 模块**。
+
+`tests/test_solver_wiring.py` 是这套接线的护栏，以下任一情况都会让单测失败：
+- 写了 `AISolver.xxx` 却没加占位；
+- 加了占位却没登记进 `solver.py` 末尾的赋值列表；
+- 两个 mixin 定义了同名方法（按 MRO 只有一个生效）；
+- `solver_method_map.py` 的输出与运行时的类对不上。
 
 ## 核心边界
 
