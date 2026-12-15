@@ -10,10 +10,11 @@
 
 - **最后更新**：2026-12-15；**当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**（只留最近 3 条；更早的见下方索引和 [archive/README_snapshot_2026-12-14.md](archive/README_snapshot_2026-12-14.md)）：
+  - `86a0062`：生成内容标识不再逐个等待说明节点：`page_nav.py` 新增不等待的 `_visible_direction_now`，`_generate_content_hash_from_direction` / `_generate_content_hash` 改用它，纯讲解页（`Learning` / `Sample`）不再在「新增材料」与「内容标识」之间空等 15 秒（见 [2026-12-15_09_content-hash-no-wait.md](2026-12-15_09_content-hash-no-wait.md)）。
   - `49cff7d`：写作/翻译题 iCorrect 提交确认：钩子判定顺序修复（`icorrectId` 不再遮蔽 `GradeStatus:1` 与 `/submit` 成功）、超时诊断补 `submit=/grade=/last=`、智能评测等待上限 60→120s（见 [2026-12-15_08_icorrect-submit-wait.md](2026-12-15_08_icorrect-submit-wait.md)）。
   - `fe90107`：内置写作题质量提示词（`writing_rules.py` 文体识别 `detect_writing_genre`、`prompt_builder.py` 分文体结构/通顺度自查/去模板化与写作页可选词表、`reading_context.py` 扩写防拼接；见 [2026-12-15_05_writing-quality-prompts.md](2026-12-15_05_writing-quality-prompts.md)）。
-  - `98592e9`：代码体量预算护栏：文件 1000 行、函数 150 行，存量超标项登记在 `scripts/size_budget.json`，`tests/test_code_size_budget.py` 核对，`scripts/size_report.py` 列拆分候选；超预算处理见 AGENTS.md「代码体量与拆分」，拆分流程见 [../SPLITTING.md](../SPLITTING.md)（见 [2026-12-15_07_code-size-budget.md](2026-12-15_07_code-size-budget.md)）。
 - **当前未提交改动**：无。
+  - 内容标识不等待（`86a0062`）：804 项单测通过（含无头 Chrome）、反证有效（换回旧写法实测空等 15.2 秒）、已重打 exe 并通过自检；待真实账号跑到讲解页时确认两行日志之间不再停 15 秒。
   - iCorrect 提交确认修复（`49cff7d`）：793 项单测通过（含无头 Chrome）、反证有效、已重打 exe 并通过自检；待真实账号重跑 Unit 1 的 3 项写作/翻译题（看是否 120s 内确认并出分；仍超时就把「超时现场诊断」整行发回）。
   - 写作题质量提示词（`fe90107`）：已提交、已重打 exe 并通过自检；待真实账号写作题实测观察流畅度与得分。
   - 多题组漏识别选词填空（`2e79433`）：全量 766 项单测通过（含无头 Chrome）、反证有效、已重打 exe 并通过自检；待真实账号实测（日志出现「解析第 1/4 大题（1~10题）」「BankedClozeStrategy」「找到 10 个填空位置」「共 4 个大题块」，题卡 1~30 全部已作答）。
@@ -39,6 +40,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-15 | [2026-12-15_09_content-hash-no-wait.md](2026-12-15_09_content-hash-no-wait.md) | 纯讲解页（`Learning` / `Sample`）在「新增材料」与「内容标识」之间空等 15 秒（Gemini 方案里推迟的低优项）：`_generate_content_hash_from_direction` 用 `safe_find_element` 对 3 个选择器各等 5 秒。改为不等待的 `_visible_direction_now`（按优先级取第一个可见节点），「处理当前页面」的 `_generate_content_hash` 同一问题一并修改；选择器、哈希算法与返回值不变 | `unipus_helper/solver/page_nav.py`, `tests/test_content_hash_no_wait.py`, `docs/CODEBASE_GUIDE.md` | 804 项单测通过（含无头 Chrome）、反证有效、已提交 `86a0062`、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-15 | [2026-12-15_08_icorrect-submit-wait.md](2026-12-15_08_icorrect-submit-wait.md) | 写作/翻译题 3 项提交确认 60s 超时、成绩不落库（Gemini 方案）：提交网络钩子 `inspectResponse` 里 `icorrectId` 抢先 return，遮蔽 `GradeStatus:1` 且 `/submit` 成功永不记录；改为先记 `submitSucceeded`、再按评测完成 > 评测中 > 排队 > 普通完成更新状态，新增 `gradingCompleted`；确认抽成 `_is_network_submit_confirmed`（仍要求结果页）；诊断补两接口次数与最后一次返回摘要（只留路径与短状态字段）、按钮禁用态与页面状态词；评测等待默认上限 120s | `unipus_helper/page_waits.py`, `unipus_helper/solver/submit_wait.py`, `tests/test_submit_wait_hook.py`, `docs/CODEBASE_GUIDE.md` | 793 项单测通过（含无头 Chrome）、反证有效、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-15 | [2026-12-15_07_code-size-budget.md](2026-12-15_07_code-size-budget.md) | 用户担心代码持续膨胀，要求固定再拆分的规则：新增体量预算护栏（文件 1000 / 函数 150 行，存量超标登记、上限只收不放）、按「行数 × 近期修改次数」列候选的报告脚本、拆分手册与 AGENTS 规则；超预算时当次照常交付、调高预算写原因并报告，拆不拆由用户定 | `scripts/{size_report.py,size_budget.json}`, `tests/test_code_size_budget.py`, `docs/SPLITTING.md`, `AGENTS.md`, `.claude/skills/split-module/SKILL.md`, `docs/CODEBASE_GUIDE.md` | 780 项单测通过、反证有效（6 种改坏方式都报错）；未改运行时代码，不需重打 exe |
 | 2026-12-15 | [2026-12-15_06_homework-banked-cloze-block-fix.md](2026-12-15_06_homework-banked-cloze-block-fix.md) | 「阅读5-Book 1」只发现 3 个大题块、1~10 题选词填空整块漏掉：平台只有 Basic 题型带 `.question-basic`，选词填空外层是 `.question-abs-material-banked-cloze`。块识别改认 `.question-abs-question`（`QUESTION_BLOCK_SELECTOR`、`block_label`、`question_block_scope` 取最外层并按顶层块计数）；`VocabularyTestStrategy` 对词库/空位容器直接放弃（可见 `div.option` 曾卡 10 分钟）；选词填空【全文】标【空N】、去掉重复词库，每空上下文不再带隐藏的 0 起题号；10 空分批按原题空号、总是告知已用词、写入词库原词 | `unipus_helper/{question_parser,parser_base,prompt_builder}.py`, `unipus_helper/parser_strategies/{choice,fill}.py`, `unipus_helper/solver/reading_context.py`, `tests/test_multiblock_homework.py`, `docs/CODEBASE_GUIDE.md` | 766 项单测通过（含无头 Chrome）、反证有效、已提交 `2e79433`、已重打 exe 并通过自检；待真实账号实测 |

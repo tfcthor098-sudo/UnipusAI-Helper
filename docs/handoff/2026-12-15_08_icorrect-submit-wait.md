@@ -53,5 +53,5 @@
 - 打包坑：打包会清空整个 `dist\UnipusAI-Helper-Redo-FastStartup`（含 `logs\`），打包版运行中会因文件占用失败且已删掉部分文件；先确认程序已关闭，并先备份 `config.json` 与 `logs\`。
 - **待真实账号实测**：保留勾选重跑 Unit 1 的 `Structured writing / Practicing`、`Sentence translation`、`Paragraph translation / Task 2`。看日志：① 是否 120s 内「提交按钮已消失」或「提交接口已返回成功，页面已显示作答结果」并出分；② 若仍超时，`超时现场诊断` 里的 `submit=` / `grade=` / `last=` 会给出两个接口的次数和最后一次返回摘要，据此再定下一步。
 - 平台真实 `/grade/content` 返回格式未抓到实样，判定按方案推测的字段（`GradeStatus`、`code:10`、`icorrectId`）。若实测发现别的完成标志，改 `_SUBMIT_MONITOR_JS` 的 `inspectResponse` 并在 `SubmitNetworkHookBrowserTests` 补用例。
-- 方案里的低优项没做：`_generate_content_hash_from_direction()` 在纯 `Learning` 页空等 15 秒（`page_nav.py`）。
+- 方案里的低优项没做：`_generate_content_hash_from_direction()` 在纯 `Learning` 页空等 15 秒（`page_nav.py`）。已在 `86a0062` 单独处理，见 [2026-12-15_09_content-hash-no-wait.md](2026-12-15_09_content-hash-no-wait.md)。
 - 日志开头 `[作业 1/1] 写作2-Book 1` 题卡显示「已作答 0 题」与本次无关，提醒用户手动提交前核对。
