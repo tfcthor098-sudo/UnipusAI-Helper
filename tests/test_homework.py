@@ -306,6 +306,73 @@ class LegacyFlowSubmitOverrideTests(QuietTests):
         self.assertEqual(solver._last_tab_outcome, 'error')
         solver.executor.submit.assert_not_called()
 
+    def test_manual_submit_override_ends_tab_without_submitting(self):
+        solver = solver_stub()
+        solver._page_submit_override = MagicMock(return_value=homework.MANUAL_SUBMIT)
+        self.assertFalse(app.AISolver._process_current_tab_content(solver, 'homework', 'hw', 0, 0))
+        self.assertEqual(solver._last_tab_outcome, homework.MANUAL_SUBMIT)
+        solver.executor.submit.assert_not_called()
+        solver._wait_for_submit_complete.assert_not_called()
+
+    def test_self_check_page_is_not_submitted_directly_for_homework(self):
+        solver = solver_stub()
+        solver._page_submit_override = MagicMock(return_value=homework.MANUAL_SUBMIT)
+        run = SimpleNamespace(self_check_handled=True, normal_questions=[])
+        self.assertIsNone(app.AISolver._submit_self_check_page(solver, run))
+        solver.executor.submit.assert_not_called()
+
+
+class ManualSubmitTests(unittest.TestCase):
+    """作业作答完毕后不自动提交：不点「提交」、保留作答页、结果为 'filled'。"""
+
+    def test_hold_never_clicks_submit(self):
+        logs = []
+        driver = FakeSubmitDriver([dialog('提交后答案将无法修改，确定提交吗？')])
+        self.assertEqual(homework.hold_for_manual_submit(driver, logs.append), homework.MANUAL_SUBMIT)
+        driver.button.click.assert_not_called()
+        self.assertTrue(any('手动点击「提交」' in line for line in logs))
+
+    def test_hold_warns_about_undone_questions(self):
+        logs = []
+        driver = Mock()
+        driver.execute_script.return_value = {'total': 30, 'undone': 2}
+        self.assertEqual(homework.hold_for_manual_submit(driver, logs.append), homework.MANUAL_SUBMIT)
+        self.assertTrue(any('还有 2 题未作答' in line for line in logs))
+
+    def answer(self, outcome):
+        driver = Mock()
+        driver.current_window_handle = 'origin'
+        driver.window_handles = ['origin', 'hw-tab']
+        solver = Mock()
+        solver.driver = driver
+        solver.processed_hashes = set()
+        seen = {}
+
+        def process(*_args):
+            seen['hook'] = solver._page_submit_override
+            solver._last_tab_outcome = outcome
+            return False
+
+        solver._process_current_tab_content.side_effect = process
+        with patch.object(homework, 'open_homework', return_value=(True, 'hw-tab')), \
+                patch.object(homework.window_guard, 'switch_to_window'), \
+                patch.object(homework, 'submit_homework') as submit:
+            result = homework.answer_homework(solver, {'l1_title': 'HW'}, log=lambda *_: None)
+        submit.assert_not_called()
+        return result, driver, seen
+
+    def test_filled_homework_keeps_answer_tab_open(self):
+        result, driver, seen = self.answer(homework.MANUAL_SUBMIT)
+        self.assertEqual(result, 'filled')
+        driver.close.assert_not_called()
+        with patch.object(homework, 'log_answer_card'):
+            self.assertEqual(seen['hook'](), homework.MANUAL_SUBMIT)
+
+    def test_failed_homework_still_closes_answer_tab(self):
+        result, driver, _ = self.answer('error')
+        self.assertEqual(result, 'error')
+        driver.close.assert_called_once()
+
 
 class ControllerHomeworkTests(unittest.TestCase):
     def setUp(self):
@@ -385,6 +452,21 @@ class ControllerHomeworkTests(unittest.TestCase):
         self.assertNotIn('hw-0', self.controller._selected)
         self.assertTrue(self.logs('已提交作业：听力5-Book 1'))
         self.assertTrue(self.logs('作业未提交，保留勾选'))
+
+    def test_filled_homework_is_not_marked_submitted(self):
+        hw = build_homework_tasks([CARD_READING])[0]
+        hw['id'] = 'hw-0'
+        self.controller._tasks = [hw]
+        self.controller._selected = {'hw-0'}
+        with patch('unipus_helper.workbench_controller.answer_homework', return_value='filled'), \
+                patch.object(WorkbenchController, '_refresh_task_grades'):
+            self.controller.start_action('run')
+            self.wait()
+        self.assertEqual(hw['status'], 'doing')
+        self.assertFalse(is_submitted_homework(hw))
+        self.assertNotIn('hw-0', self.controller._selected)
+        self.assertTrue(self.logs('作业已作答完毕，未自动提交：大学英语I-仔细阅读总复习'))
+        self.assertFalse(self.logs('已提交作业'))
 
     def test_rescore_unsubmitted_homework_is_refused_upfront(self):
         hw = build_homework_tasks([CARD_LISTENING])[0]

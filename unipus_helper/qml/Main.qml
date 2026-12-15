@@ -269,7 +269,7 @@ ApplicationWindow {
                 }
                 ActionButton {
                     objectName: "scanHomework"; visible: window.currentPage === 0; text: "扫描我的作业"; iconName: "list"; implicitHeight: window.compactHeight ? 36 : 40
-                    hint: "读取「我的作业」的待作答、批阅中、已批阅，已批阅的同时读取分数；作业提交后无法修改，扫描后默认不勾选"; enabled: window.appState.ready && !window.busy; onClicked: workbench.start("scan_homework")
+                    hint: "读取「我的作业」的待作答、批阅中、已批阅，已批阅的同时读取分数；作业提交后无法修改，扫描后默认不勾选；作答完毕后不自动提交，需在浏览器中手动提交"; enabled: window.appState.ready && !window.busy; onClicked: workbench.start("scan_homework")
                 }
                 ActionButton {
                     objectName: "processPage"; visible: window.currentPage === 0; text: "处理当前页"; iconName: "page"; implicitHeight: window.compactHeight ? 36 : 40

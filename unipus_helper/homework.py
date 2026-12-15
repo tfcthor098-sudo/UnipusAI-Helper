@@ -3,6 +3,9 @@
 作答页（/app/homework/my-homework/do/<id>）使用与旧版教材相同的题目组件，
 题目解析与 AI 作答复用 AISolver 的旧版流程；这里只负责列表、打开和提交。
 提交只能进行一次：平台提示有未作答题目时一律取消，不交白卷。
+
+限制（2026-12-15 用户要求）：作答完成后一律不自动提交，作答页保持打开，由用户核对后手动点击「提交」。
+`submit_homework` 保留但不在作答流程中使用。
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ TAB_LABELS = dict(HOMEWORK_TABS)
 TAB_SCORE_REASONS = {'pending': 'HOMEWORK', 'reviewing': 'HOMEWORK_REVIEWING', 'reviewed': 'HOMEWORK_REPORT'}
 CARD_FIELDS = {'发布课程': 'course', '发布班级': 'classes', '发布教师': 'teacher', '提交截止': 'deadline',
                '提交时间': 'submitted_at'}
+# 作答流程的提交钩子返回它，表示「已作答完毕，留给用户手动提交」（page_flow 据此结束任务但不算完成）。
+MANUAL_SUBMIT = 'manual_submit'
 QUESTION_READY_CSS = ('.question-common-abs-question-container, .layoutBody-container, '
                       '.question-common-abs-reply')
 
@@ -806,11 +811,20 @@ def submit_homework(driver, stop_event=None, log=print, timeout=40):
     return False
 
 
-def answer_homework(solver, task, log=print):
-    """打开作业，用旧版答题流程作答，并用 submit_homework 提交。
+def hold_for_manual_submit(driver, log=print):
+    """作答完毕后的提交钩子：只打印题卡完成度，不点击「提交」，返回 MANUAL_SUBMIT。"""
+    card = log_answer_card(driver, log)
+    if card and card[1]:
+        log(f'    注意：题卡显示还有 {card[1]} 题未作答，请先补全再提交')
+    log('    已作答完毕，按限制不自动提交：请在浏览器作答页核对答案后手动点击「提交」')
+    return MANUAL_SUBMIT
 
-    返回 'done'（已确认提交）、'skipped_no_ai'（未配置 AI）或 'error'。
-    作答页若在新标签页打开，结束后关闭它并回到原标签页。
+
+def answer_homework(solver, task, log=print):
+    """打开作业，用旧版答题流程作答；作答完毕后不自动提交，留给用户手动提交。
+
+    返回 'filled'（已作答完毕、等待手动提交）、'skipped_no_ai'（未配置 AI）或 'error'。
+    'filled' 时保留作答页（不关闭标签页），驱动切回原标签页以便继续下一项；其他结果关闭新开的作答页。
     """
     driver = solver.driver
     stop_event = getattr(solver, 'stop_requested', None)
@@ -820,6 +834,7 @@ def answer_homework(solver, task, log=print):
     except Exception:
         pass
     handle = None
+    outcome = 'error'
     try:
         recover_login = getattr(solver, '_recover_sso_login', None)
         opened, handle = open_homework(driver, task, stop_event, log, recover_login=recover_login)
@@ -841,20 +856,22 @@ def answer_homework(solver, task, log=print):
         solver._last_question_types = set()
         solver._question_progress = QuestionProgress(task)
         solver.ai_client.force_reset(tab_name)
-        solver._page_submit_override = lambda: submit_homework(driver, stop_event, log)
+        solver._page_submit_override = lambda: hold_for_manual_submit(driver, log)
         try:
-            success = solver._process_current_tab_content('homework', tab_name, 0, 0)
+            solver._process_current_tab_content('homework', tab_name, 0, 0)
         finally:
             solver._page_submit_override = None
             solver._question_progress = None
-        if success:
-            return 'done'
-        if getattr(solver, '_last_tab_outcome', '') == 'skipped_no_ai':
-            return 'skipped_no_ai'
-        return 'error'
+        last = getattr(solver, '_last_tab_outcome', '')
+        if last == MANUAL_SUBMIT:
+            outcome = 'filled'
+        elif last == 'skipped_no_ai':
+            outcome = 'skipped_no_ai'
+        return outcome
     finally:
         try:
-            if handle and origin and handle != origin and handle in driver.window_handles:
+            keep_open = outcome == 'filled'
+            if not keep_open and handle and origin and handle != origin and handle in driver.window_handles:
                 window_guard.switch_to_window(driver, handle)
                 driver.close()
             if origin and origin in driver.window_handles:

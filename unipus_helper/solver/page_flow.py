@@ -15,6 +15,7 @@ from unipus_helper.web_helper import WebDriverHelper
 from unipus_helper.answer_executor import mark_whole_text_answer, AnswerExecutor
 from unipus_helper.answer_prefetch import AnswerPrefetch
 from unipus_helper.page_waits import _dismiss_known_info_overlays, _install_submit_network_hook
+from unipus_helper.homework import MANUAL_SUBMIT
 from unipus_helper.solver.tab_run import _TabRun, _LOOP_CONTINUE, _LOOP_BREAK
 
 # 方法体里写死的 AISolver.xxx 在运行时按本模块的全局名查找（测试会传 MagicMock(spec=AISolver) 作 self
@@ -592,6 +593,8 @@ class PageFlowMixin:
         if self._should_stop():
             return False
         if run.self_check_handled and not run.normal_questions:
+            if callable(getattr(self, '_page_submit_override', None)):
+                return None  # 「我的作业」不在这里直接提交，交给提交阶段的专用钩子
             _dismiss_known_info_overlays(self.driver)
             _install_submit_network_hook(self.driver)
             if not self.executor.submit() or not self._wait_for_submit_complete():
@@ -636,13 +639,18 @@ class PageFlowMixin:
         if self._should_stop():
             return False
         submit_override = getattr(self, '_page_submit_override', None)
-        custom_submit = bool(run.total_questions) and callable(submit_override)
+        custom_submit = bool(run.total_questions or run.self_check_handled) and callable(submit_override)
         if run.total_questions and not custom_submit:
             _dismiss_known_info_overlays(self.driver)
             _install_submit_network_hook(self.driver)
         if custom_submit:
-            # 「我的作业」只能提交一次：交给专用提交流程按平台弹窗确认，不重复点击提交。
-            if not submit_override():
+            # 「我的作业」只能提交一次：交给专用钩子处理（目前只检查题卡、留给用户手动提交）。
+            result = submit_override()
+            if result == MANUAL_SUBMIT:
+                run.update_submit_state('filled', '已填写，等待手动提交。')
+                self._last_tab_outcome = MANUAL_SUBMIT
+                return False
+            if not result:
                 run.update_submit_state('filled', '已填写，未确认提交。')
                 self._last_tab_outcome = 'error'
                 return False

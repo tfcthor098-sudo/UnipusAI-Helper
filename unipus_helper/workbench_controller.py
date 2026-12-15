@@ -742,6 +742,13 @@ class WorkbenchController(CourseCatalogMixin):
                 outcome = "error"
             if outcome == "done":
                 self._task_done(task)
+            elif outcome == "filled":
+                # 作业作答完毕后不自动提交：取消勾选防止重复作答，作答页留在浏览器里等用户手动提交。
+                with self._lock:
+                    task["status"] = "doing"
+                    self._selected.discard(task["id"])
+                self._add_log(f"作业已作答完毕，未自动提交：{title}。请在浏览器中打开的作答页核对答案后"
+                              "手动点击「提交」；提交后重新扫描任务即可在作业列表中查看批阅状态。", "warning", section="task")
             elif outcome == "skipped_no_ai":
                 task["skip_reason"] = "no_ai"
                 self._task_skipped(task)

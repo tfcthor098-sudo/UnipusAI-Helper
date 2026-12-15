@@ -87,7 +87,7 @@ UnipusAI_Helper.py (__main__)
 | `unipus_helper/workbench_controller.py` | 工作台状态、任务选择、异步扫描/执行、停止/重启、日志与脱敏 | 任务调度、停止后续跑、状态/日志不一致、浏览器重启 |
 | `unipus_helper/log_sections.py` | 日志五个分区与归类、按区/所选/单行/上下文/时间线复制格式、文本模式纯文本、AI 排查包（`format_ai_diagnostic_bundle`，超长时按「最新 → 错误窗口 → 开头 → 提醒窗口」裁剪）、异常诊断报告 | 日志进错分区、复制内容或排查包格式不对 |
 | `unipus_helper/qml/LogView.qml` 等日志组件 | `LogView`（列表：框选、行尾悬停复制、右键菜单）、`LogTextPane`（文本模式：有选区或不在底部时不覆写，只提示刷新）、`LogMenu`/`LogMenuItem`/`LogMenuSeparator`（暗色菜单）、`IconButton`；工具栏的列表/文本切换与分裂复制按钮在 `Main.qml`，按宽度分档（`logToolsTier`） | 日志复制交互、工具栏溢出 |
-| `unipus_helper/homework.py` | 「我的作业」：待作答/批阅中/已批阅三个列表扫描、通过平台列表接口读取状态与分数（接口不可用时退回读卡片）、打开作答页（新标签页）、按平台弹窗确认提交；答题复用 `AISolver._process_current_tab_content()`，经 `_page_submit_override` 换成作业专用提交 | 作业扫不到、打不开、提交弹窗没处理 |
+| `unipus_helper/homework.py` | 「我的作业」：待作答/批阅中/已批阅三个列表扫描、通过平台列表接口读取状态与分数（接口不可用时退回读卡片）、打开作答页（新标签页）；答题复用 `AISolver._process_current_tab_content()`，经 `_page_submit_override` 换成 `hold_for_manual_submit`：**作答完毕不自动提交**，只打印题卡完成度并返回 `MANUAL_SUBMIT`，作答页保持打开等用户手动提交（`submit_homework` 保留未用） | 作业扫不到、打不开、提交弹窗没处理 |
 | `unipus_helper/course_catalog.py` | 扫描课程目录、单元切换、任务状态和目录 DOM 读取 | 扫描不到课/任务、单元切换错误、课程目录结构变化 |
 | `unipus_helper/task_grading.py` | 将学习记录匹配到扫描任务，汇总计分、得分、进度及筛选条件 | 计分/得分/进度显示不正确，计分任务筛选异常 |
 | `unipus_helper/browser.py` | Edge/Chrome 规格、安装路径探测、Selenium 后端选择和退出 | 浏览器选择、路径探测或后端切换 |
@@ -162,7 +162,7 @@ UnipusAI_Helper.py (__main__)
 | └ `_write_answers` | 用 `_prepare_answer` 逐题取答案（写作题扩写在这里），然后写入，失败的走二次修正 |
 | `_submit_self_check_page` | 只有自评时直接提交 |
 | `_go_to_next_page` | 有「下一题」按钮就翻页 |
-| `_submit_or_finish_tab` | 最后一页：提交（或交给「我的作业」的专用提交）；没有可答内容时判定为跳过、出错或重新登录 |
+| `_submit_or_finish_tab` | 最后一页：提交（或交给「我的作业」的专用钩子，钩子返回 `MANUAL_SUBMIT` 时记 `_last_tab_outcome = MANUAL_SUBMIT`、不提交）；没有可答内容时判定为跳过、出错或重新登录 |
 
 **多题组页面**（`multi_block.py`；「我的作业」整卷 `unipus-test-layout`：`.question-wrap` 下平铺多个 `.question-basic.question-abs-question`，各有自己的指示、材料和题型；2026-12-14 方案 04）：
 
