@@ -16,8 +16,8 @@ UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，�
 
 **测试**
 
-- **桩会吞调用**：`solver_stub()`（`tests/test_task_safety.py`）是 `MagicMock(spec=AISolver)`，没登记进 `REAL_METHODS` 的 `self.xxx()` 返回 MagicMock——它是真值，`len()` 却为 0。判断「是不是列表」用 `isinstance(x, (list, tuple))`，不要只看真假（参照 `page_flow._find_page_blocks`）。
-- **静态方法不能登记进 `REAL_METHODS`**：`functools.partial(getattr(AISolver, name), solver)` 会把 solver 当第一个参数传进去。纯逻辑辅助函数写成模块级函数（如 `page_flow._block_directions`、`_passage_embedded`），不要写成 mixin 的静态方法。
+- **桩会吞调用**：`solver_stub()`（`tests/test_task_safety.py`）是 `MagicMock(spec=AISolver)`，没登记进 `REAL_METHODS` 的 `self.xxx()` 返回 MagicMock——它是真值，`len()` 却为 0。判断「是不是列表」用 `isinstance(x, (list, tuple))`，不要只看真假（参照 `multi_block._find_page_blocks`）。
+- **静态方法不能登记进 `REAL_METHODS`**：`functools.partial(getattr(AISolver, name), solver)` 会把 solver 当第一个参数传进去。纯逻辑辅助函数写成模块级函数（如 `multi_block._block_directions`、`_passage_embedded`），不要写成 mixin 的静态方法。
 - **`_find_containers` 的测试替身是无参 lambda**（`test_task_safety.py` 约第 297、630、650 行）：整页解析必须调用无参的 `self._find_containers()`，只有按块解析才传 `root`（`question_parser.py` `_parse_all_once`）。
 - **跑测试**：在仓库根目录用 `discover -s tests`（测试会 `from test_task_safety import ...`，在 `tests/` 里跑或用 `tests.xxx` 模块名都会找不到模块）；无头 Chrome 用例要设 `UNIPUS_TEST_CHROMEDRIVER`；夹具用 `'data:text/html;charset=utf-8,' + quote(html)` 加载。命令见下文「调试与验证建议」。
 
@@ -59,7 +59,7 @@ UnipusAI_Helper.py (__main__)
 | 位置 | 主要职责 | 常见修改场景 |
 | --- | --- | --- |
 | `UnipusAI_Helper.py` | 主程序入口 `start_application()`；已搬走的名字都保留转发导入，`UnipusAI_Helper.X` 仍可用；设置 `UCampusBot.app_globals = globals()` | 启动参数、启动失败提示 |
-| `unipus_helper/solver/` | 批量求解 `AISolver`（`solver.py`）及其 9 个 mixin，方法分布见下方「AISolver 方法分布」 | 任务流程、提交确认、重做、媒体处理 |
+| `unipus_helper/solver/` | 批量求解 `AISolver`（`solver.py`）及其 12 个 mixin，方法分布见下方「AISolver 方法分布」 | 任务流程、提交确认、重做、媒体处理 |
 | `unipus_helper/app_runtime.py` | 公共运行时：`BASE_DIR`、`ensure_writable_temp_dir()`、`_selenium_offline_env()`、`gui_log_queue`、`logger`/`setup_logging()`、`APP_VERSION`、`DEBUG_MODE`、`Config`、`_parse_auth_token()` | 配置字段/校验、日志初始化、临时目录、版本号；`DEBUG_MODE` 要读 `app_runtime.DEBUG_MODE`（`Config.from_json`/`from_dict` 改写的是这里）；热更新与冷启动共用 `Config.from_dict` 校验 |
 | `unipus_helper/ucampus_bot.py` | 登录与课程浏览器：`UCampusBot`（启动工作台、按账号创建浏览器、`_login()`、会话 cookie 保存/恢复、SSO 过期判断）和 `PopupWatcher` | 浏览器打不开、登录失败、会话恢复、弹窗处理 |
 | `unipus_helper/web_helper.py` | 页面选择器 `Selectors` 与通用 DOM 操作 `WebDriverHelper`（查找、点击、输入、聚焦） | 通用点击/输入不稳定 |
@@ -111,7 +111,11 @@ UnipusAI_Helper.py (__main__)
 | `solver.py` | `AISolver` 本体 | `__init__`、停止（`request_stop`/`_should_stop`）、驱动错误判断（`_is_fatal_driver_error`/`_is_window_closed_error`/`_is_driver_timeout_error`）、`_ensure_active_window`、`_run_tracked_tab`、题目进度跟踪 `_track_*`、`_execute_publish_question` |
 | `task_flow.py` | `TaskFlowMixin` | `process_selected_tabs`（批量处理、低分重做）、读分（`_read_task_score`、`read_task_page_score`、`_read_publish_scope_score`）、重做入口（`REDO_ENTRY_JS`、`_prepare_completed_task_redo`、`_prepare_selected_low_score_redo`；旧版播放器直接可作答页用只读的 `DIRECT_REDO_READY_JS` / `_check_direct_editable_redo_page`，不点「提交」）、`_click_directory_task`、`_process_selected_tab` |
 | `reading_context.py` | `ReadingContextMixin` | `_answer_chunked_fill`、阅读材料（`_load_reading_context*`、`_ensure_reading_context_for_ai`、`_load_learning_inline`）、词汇（`_vocab`、`_harvest_vocabulary`）、口语稿 `_speaking_script_for`、`_repair_questions`、写作题写入前字数核对与扩写 `_ensure_writing_length` |
-| `page_flow.py` | `PageFlowMixin` | `_process_tab_with_accumulation`、素材预取、排序题对齐、`_process_current_tab_content`（一般播放器当前页，拆成阶段方法，见下文「一般播放器当前页的处理流程」）、`solve_current_page`、内容哈希、一二级 Tab、`_handle_confirm_dialog`、`_page_needs_answer` |
+| `page_flow.py` | `PageFlowMixin` | `_process_current_tab_content`（一般播放器当前页，拆成阶段方法，见下文「一般播放器当前页的处理流程」）、`_prepare_answer`、`_extract_single_answer`、`_generate_questions_signature`、本页阅读材料 `_extract_passage` |
+| `tab_run.py` | （非 mixin） | 页面流程状态 `_TabRun`、阶段返回值 `_LOOP_CONTINUE` / `_LOOP_BREAK`；`page_flow`、`multi_block` 都从这里导入 |
+| `multi_block.py` | `MultiBlockMixin` | 多题组页面：`_find_page_blocks`、`_process_multi_block_page`、`_block_label`、`_answer_question_block`；模块函数 `_block_directions`、`_passage_embedded` |
+| `accumulation.py` | `AccumulationMixin` | 累积作答 `_process_tab_with_accumulation`、`_is_skipped_record_only_page`、音视频与答案预取（`_prepare_media_prefetch`、`_start_answer_prefetch`）、排序题按转写对齐（`_reorder_sorting_by_transcript` 等） |
+| `page_nav.py` | `PageNavMixin` | `solve_current_page`、`_find_next_question_button`、内容哈希（`_generate_content_hash*`）、一二级 Tab、`_handle_confirm_dialog`、`_page_needs_answer` |
 | `answer_api_mixin.py` | `AnswerApiMixin` | 官方答案接口 `_answer_api_*`：准备、转换、对齐、覆盖判断、报告 |
 | `publish_flow.py` | `PublishFlowMixin` | `_is_publish_page`、`_process_publish_content`、任务媒体播放、任务范围与题组遍历（`_publish_prepare_scope`、`_publish_process_next_group`、`_publish_answer_group`）、字幕/转写、AI 题目准备与提示、填空答案整理、翻页 |
 | `publish_quiz.py` | `PublishQuizMixin` | 新版课程测验：`_publish_process_quiz`、`_publish_submit_quiz`、确认弹窗 `_QUIZ_CONFIRM_JS`、进度等待 |
@@ -131,7 +135,7 @@ UnipusAI_Helper.py (__main__)
 - 新加的纯逻辑方法（不碰浏览器、AI、文件）登记进 `REAL_METHODS`，生产代码就可以直接写 `self.xxx(...)`；
 - 没登记的方法，在桩驱动的测试里仍然要写 `AISolver.xxx(self, ...)` 才会执行真实代码。
 
-### 一般播放器当前页的处理流程（`page_flow.py`）
+### 一般播放器当前页的处理流程（`page_flow.py`，状态在 `tab_run.py`）
 
 `_process_current_tab_content` 只负责逐页循环（2026-12-14 整理方案 01 拆分）。一次调用的状态都放在 `_TabRun` 里：任务级计数跨页保留，页面级字段每页重新赋值。`note` / `update_submit_state` / `refresh_page_keys` 负责登记题目进度。
 
@@ -160,7 +164,7 @@ UnipusAI_Helper.py (__main__)
 | `_go_to_next_page` | 有「下一题」按钮就翻页 |
 | `_submit_or_finish_tab` | 最后一页：提交（或交给「我的作业」的专用提交）；没有可答内容时判定为跳过、出错或重新登录 |
 
-**多题组页面**（「我的作业」整卷 `unipus-test-layout`：`.question-wrap` 下平铺多个 `.question-basic.question-abs-question`，各有自己的指示、材料和题型；2026-12-14 方案 04）：
+**多题组页面**（`multi_block.py`；「我的作业」整卷 `unipus-test-layout`：`.question-wrap` 下平铺多个 `.question-basic.question-abs-question`，各有自己的指示、材料和题型；2026-12-14 方案 04）：
 
 - `QuestionParser.find_question_blocks()` 找出大题块（不足 2 个返回 `[]`，走上表原路径）；兜底认多个顶层 `.layout-container`，但要求页面有多篇材料或选择题与其他题型混排，录音页不认。
 - `_process_multi_block_page` 先对每块 `parse_block()`，任一块 `incomplete` 就停止，不问 AI、不提交；全部认全后逐块 `_answer_question_block`：`_extract_passage(root=block)` 取本块材料并按学习节奏等待，进入 `ai_client.isolated_context(本块文章, inject=...)`：原地清空材料列表后只注入本块文章（题干已内嵌全文的段落匹配/选词填空 `inject=False`，不重复注入；本块没有文字材料时保留外层音视频转写），对话历史清空；退出时（含异常）恢复外层上下文，保留块内新增的音视频转写。每块跑 `_run_special_handlers` → `_split_page_questions` → `_answer_record_questions` → `_answer_normal_questions`，进度位置是 `第N页·21~25题`。全部完成后再交给 `_go_to_next_page` / `_submit_or_finish_tab` 统一提交。

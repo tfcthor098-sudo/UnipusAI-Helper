@@ -19,7 +19,8 @@ from urllib.parse import quote
 import UnipusAI_Helper as m
 from unipus_helper.ai_client import OpenAICompatibleClient
 from unipus_helper.question_parser import QuestionParser
-from unipus_helper.solver.page_flow import PageFlowMixin, _block_directions, _passage_embedded
+from unipus_helper.solver.page_flow import PageFlowMixin
+from unipus_helper.solver.multi_block import _block_directions, _passage_embedded
 from test_task_safety import QuietTests, solver_stub
 
 QT = m.QuestionType

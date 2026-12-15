@@ -33,6 +33,9 @@ from unipus_helper.content_handlers import (
 )
 from unipus_helper.solver.task_flow import TaskFlowMixin
 from unipus_helper.solver.page_flow import PageFlowMixin
+from unipus_helper.solver.multi_block import MultiBlockMixin
+from unipus_helper.solver.accumulation import AccumulationMixin
+from unipus_helper.solver.page_nav import PageNavMixin
 from unipus_helper.solver.reading_context import ReadingContextMixin
 from unipus_helper.solver.answer_api_mixin import AnswerApiMixin
 from unipus_helper.solver.publish_flow import PublishFlowMixin
@@ -42,7 +45,8 @@ from unipus_helper.solver.media import MediaMixin
 from unipus_helper.solver.submit_wait import SubmitWaitMixin
 
 
-class AISolver(TaskFlowMixin, PageFlowMixin, ReadingContextMixin, AnswerApiMixin, PublishFlowMixin,
+class AISolver(TaskFlowMixin, PageFlowMixin, MultiBlockMixin, AccumulationMixin, PageNavMixin,
+               ReadingContextMixin, AnswerApiMixin, PublishFlowMixin,
                PublishQuizMixin, SsoRecoveryMixin, MediaMixin, SubmitWaitMixin):
     def __init__(self, driver, config: Config):
         self.driver = driver
@@ -291,10 +295,10 @@ class AISolver(TaskFlowMixin, PageFlowMixin, ReadingContextMixin, AnswerApiMixin
 # 让 mixin 模块和第 3 步搬出的模块里写死的 AISolver.xxx 查到这个类（它们不能 import 本模块，会循环导入）。
 from unipus_helper import page_waits as _page_waits
 from unipus_helper.publish import executor as _publish_executor, frame as _publish_frame
-from unipus_helper.solver import (page_flow as _page_flow, publish_flow as _publish_flow,
-                                  publish_quiz as _publish_quiz, sso_recovery as _sso_recovery,
-                                  task_flow as _task_flow)
+from unipus_helper.solver import (page_flow as _page_flow, page_nav as _page_nav,
+                                  publish_flow as _publish_flow, publish_quiz as _publish_quiz,
+                                  sso_recovery as _sso_recovery, task_flow as _task_flow)
 
-for _module in (_task_flow, _page_flow, _publish_flow, _publish_quiz, _sso_recovery,
+for _module in (_task_flow, _page_flow, _page_nav, _publish_flow, _publish_quiz, _sso_recovery,
                 _publish_frame, _publish_executor, _page_waits):
     _module.AISolver = AISolver
