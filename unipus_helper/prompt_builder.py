@@ -38,7 +38,7 @@ class PromptBuilder:
             lines.append(f"【题目指示】{effective_directions}")
             lines.append("")
 
-        lines.extend(self._vocabulary_block(questions))
+        lines.extend(self._vocabulary_block(questions, effective_directions))
 
         type_counts = {}
         for q in questions:
@@ -90,18 +90,31 @@ class PromptBuilder:
                     return True
         return False
 
-    def _vocabulary_block(self, questions: List[Question]) -> List[str]:
+    def _vocabulary_block(self, questions: List[Question], directions: str = "") -> List[str]:
         if not self.vocab_store or not len(self.vocab_store):
             return []
-        if not self._needs_vocabulary(questions):
-            return []
-        lines = ["【Vocabulary 对照表（来自本单元 Vocabulary 页，填空/口语稿的用词以它为准）】"]
-        lines.extend(self.vocab_store.prompt_lines())
-        lines.append("【要求】中文括注的空位若在下表里出现，用词必须取自表里的英文写法，不要自己意译或换同义词。")
-        lines.append("【词形】词形由你按句子语法判断——该用 -ing / -ed / 复数 / 首字母大写时就改，"
-                     "但词干必须与表里一致；改完要保证整句读起来通顺。")
-        lines.append("")
-        return lines
+        non_writing = []
+        has_writing = False
+        for q in questions:
+            if q.q_type == QuestionType.TEXT and question_writing_requirement(q, directions) is not None:
+                has_writing = True
+            else:
+                non_writing.append(q)
+        if self._needs_vocabulary(non_writing):
+            lines = ["【Vocabulary 对照表（来自本单元 Vocabulary 页，填空/口语稿的用词以它为准）】"]
+            lines.extend(self.vocab_store.prompt_lines())
+            lines.append("【要求】中文括注的空位若在下表里出现，用词必须取自表里的英文写法，不要自己意译或换同义词。")
+            lines.append("【词形】词形由你按句子语法判断——该用 -ing / -ed / 复数 / 首字母大写时就改，"
+                         "但词干必须与表里一致；改完要保证整句读起来通顺。")
+            lines.append("")
+            return lines
+        if has_writing:
+            lines = ["【本单元参考词汇（仅供自然选用）】"]
+            lines.extend(self.vocab_store.prompt_lines(20))
+            lines.append("【说明】仅在语义和语域自然贴合时融入 2-4 个上述表达；不要为了塞词牺牲句子通顺度，不贴合就不用。")
+            lines.append("")
+            return lines
+        return []
 
     def _vocabulary_test_hints(self) -> List[str]:
         return [
@@ -460,13 +473,39 @@ class PromptBuilder:
         lines.append("")
         return lines
 
-    @staticmethod
-    def _writing_instructions(requirement: WritingRequirement) -> List[str]:
+    _WRITING_GENRE_HINTS = {
+        "practical": (
+            "文体与结构：按英文应用文规范分段（必要时带简明主题行或称呼、开篇点明目的、"
+            "中间 1-2 段分条理交代关键信息与后续安排、结尾礼貌致谢或说明联系/配合方式并落款），"
+            "语气专业得体、直截了当，不写空泛抒情或议论套话"
+        ),
+        "essay": (
+            "文体与结构：分 2-3 个自然段（开篇切题亮明观点、主体段用具体理由或事例展开、结尾自然收束），"
+            "每段围绕清晰主题句推进，段间用语义自然过渡，不堆砌空洞口号"
+        ),
+        "narrative": (
+            "文体与结构：分 2-3 个自然段按时间或体验顺序展开具体细节，语气自然真实，避免生硬公文腔"
+        ),
+        "general": (
+            "文体与结构：按题目情境分 2-3 个自然段展开，开篇切题、主体有具体细节支撑、结尾自然收束"
+        ),
+    }
+
+    @classmethod
+    def _writing_instructions(cls, requirement: WritingRequirement) -> List[str]:
         source = "题目要求" if requirement.explicit else "题目没写明字数，按常规写作题"
+        genre_hint = cls._WRITING_GENRE_HINTS.get(requirement.genre, cls._WRITING_GENRE_HINTS["general"])
         return [
             f"   （写作题：{source}，正文不少于 {requirement.min_words} 个英文单词，"
             f"目标 {requirement.min_words}-{requirement.max_words} 词，宁多勿少；字数不足会被扣分）",
-            "   （逐条覆盖材料里的全部信息要点，并补充原因、影响、后续安排、致谢等合理细节，写成完整、得体的英文成稿）",
+            "   （内容完整：逐条覆盖材料里的全部信息要点，并结合情境补充原因、影响、后续安排或致谢等合理细节，写成完整成稿）",
+            f"   （{genre_hint}）",
+            "   （语言地道通顺：优先保证每句话语法准确、主谓一致、时态统一、冠词和介词搭配地道；"
+            "避免中式直译、逗号拼接句和过长绕口的从句套娃，长短句自然交替；写完先在心里通读检查一遍，"
+            "把生硬、重复或指代不清的句子改顺后再输出）",
+            "   （去模板化与用词：避免高频套话和机械过渡词，如 In today's fast-paced world、"
+            "plays a vital role、delve into、It is undeniable that、Firstly/Secondly/In conclusion 的生硬套用；"
+            "同一概念适当换用自然同义词，不要反复重复同一高频词，也不要硬塞生僻词）",
             "   （直接输出可提交的正文纯文本：不要用 Markdown（不要 **、#、列表符号），不要写字数统计或解释；"
             "材料没给出的人名、公司名不要编造，署名用材料里的身份或职务）",
         ]

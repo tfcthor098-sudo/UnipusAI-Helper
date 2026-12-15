@@ -11,8 +11,9 @@ import UnipusAI_Helper as app
 from unipus_helper.answer_executor import AnswerExecutor
 from unipus_helper.parser_strategies import GenericReplyStrategy
 from unipus_helper.prompt_builder import PromptBuilder
+from unipus_helper.vocabulary import VocabularyStore
 from unipus_helper.writing_rules import (
-    count_english_words, extract_word_range, strip_markdown, writing_requirement,
+    count_english_words, detect_writing_genre, extract_word_range, strip_markdown, writing_requirement,
 )
 from test_task_safety import QuietTests, solver_stub
 
@@ -93,6 +94,22 @@ class WritingRequirementTests(unittest.TestCase):
         text = TASK_TEXT + " Our translation services remain unchanged."
         self.assertIsNotNone(writing_requirement(text, DIRECTIONS))
 
+    def test_detects_writing_genre_and_ignores_passage_noise(self):
+        self.assertEqual(writing_requirement(TASK_TEXT, DIRECTIONS).genre, "practical")
+        self.assertEqual(writing_requirement("Write an email of about 120 words to your client.").genre, "practical")
+        self.assertEqual(writing_requirement("Write a 150-word essay about AI.").genre, "essay")
+        self.assertEqual(writing_requirement("请根据提示写一篇不少于120词的作文").genre, "essay")
+        self.assertEqual(writing_requirement("Write a short review of a movie you watched.").genre, "narrative")
+        self.assertEqual(writing_requirement("Write at least 150 words on this topic.").genre, "general")
+        # 材料正文里偶然提到 letter / story 时，不应覆盖题干指示里的 essay
+        self.assertEqual(
+            detect_writing_genre(
+                "Passage: She wrote a letter and told a story about her trip.",
+                "Write an essay of at least 150 words discussing the passage.",
+            ),
+            "essay",
+        )
+
 
 class WordCountAndMarkdownTests(unittest.TestCase):
     def test_count_is_not_above_platform_count(self):
@@ -108,8 +125,8 @@ class WordCountAndMarkdownTests(unittest.TestCase):
 
 
 class PromptTests(unittest.TestCase):
-    def builder(self):
-        return PromptBuilder(SimpleNamespace(accumulated_passages=set()))
+    def builder(self, vocab_store=None):
+        return PromptBuilder(SimpleNamespace(accumulated_passages=set()), vocab_store=vocab_store)
 
     def test_writing_prompt_requires_length_and_drops_concise(self):
         prompt = self.builder().build([writing_question()], DIRECTIONS)
@@ -117,8 +134,51 @@ class PromptTests(unittest.TestCase):
         self.assertIn("正文不少于 150 个英文单词", prompt)
         self.assertIn("写作题: 1.完整正文", prompt)
         self.assertIn("不要用 Markdown", prompt)
+        self.assertIn("按英文应用文规范分段", prompt)
+        self.assertIn("语言地道通顺", prompt)
+        self.assertIn("去模板化与用词", prompt)
         self.assertNotIn("简洁", prompt)
         self.assertNotIn("简答题: 1.", prompt)
+
+    def test_writing_prompt_adapts_structure_hint_by_genre(self):
+        essay_q = app.Question(1, "Write an essay of 150 words about online learning.",
+                               app.QuestionType.TEXT, None, inputs=[object()])
+        essay_prompt = self.builder().build([essay_q], "")
+        self.assertIn("开篇切题亮明观点", essay_prompt)
+        self.assertNotIn("简洁", essay_prompt)
+
+        review_q = app.Question(1, "Write a review of your favorite book.",
+                                app.QuestionType.TEXT, None, inputs=[object()])
+        review_prompt = self.builder().build([review_q], "")
+        self.assertIn("按时间或体验顺序展开具体细节", review_prompt)
+
+        general_q = app.Question(1, "Write at least 150 words on this topic.",
+                                 app.QuestionType.TEXT, None, inputs=[object()])
+        general_prompt = self.builder().build([general_q], "")
+        self.assertIn("按题目情境分 2-3 个自然段展开", general_prompt)
+
+    def test_writing_page_uses_optional_vocab_hint_while_fill_keeps_strict_rule(self):
+        store = VocabularyStore()
+        store.add("implement", "实施；贯彻")
+        store.add("sustainable", "可持续的")
+
+        # 带中文标签的写作题（含【题目要求】）和纯英文写作题都只用「仅供自然选用」，不强制塞词
+        for q, dirs in (
+            (writing_question(), DIRECTIONS),
+            (app.Question(1, "Write an essay of 150 words about green energy.",
+                          app.QuestionType.TEXT, None, inputs=[object()]), ""),
+        ):
+            prompt = self.builder(vocab_store=store).build([q], dirs)
+            self.assertIn("【本单元参考词汇（仅供自然选用）】", prompt)
+            self.assertIn("implement", prompt)
+            self.assertIn("不要为了塞词牺牲句子通顺度", prompt)
+            self.assertNotIn("用词必须取自表里的英文写法", prompt)
+
+        # 非写作的中文括注填空题仍保留严格照表用词的要求
+        fill_q = app.Question(1, "We should ___ (实施) the plan.", app.QuestionType.FILL_IN, None, inputs=[object()])
+        fill_prompt = self.builder(vocab_store=store).build([fill_q], "")
+        self.assertIn("【Vocabulary 对照表", fill_prompt)
+        self.assertIn("用词必须取自表里的英文写法", fill_prompt)
 
     def test_plain_text_question_keeps_short_answer_prompt(self):
         question = app.Question(1, "Why did prices rise?", app.QuestionType.TEXT, None, inputs=[object()])
@@ -186,6 +246,7 @@ class EnsureWritingLengthTests(QuietTests):
         self.assertFalse(call.kwargs['remember'])
         self.assertIn("【扩写要求】", call.args[0])
         self.assertIn("少于要求的 150 词", call.args[0])
+        self.assertIn("整篇自然重写衔接", call.args[0])
         self.assertIn("Dear Purchasing Team,", call.args[0])
         self.assertNotIn("**", call.args[0])
 

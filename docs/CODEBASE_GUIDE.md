@@ -70,7 +70,7 @@ UnipusAI_Helper.py (__main__)
 | `unipus_helper/question_parser.py` | 一般播放器解析入口 `QuestionParser`（`strategies` 顺序、`parse_all()`、容器查找步骤表 `CONTAINER_STEPS`）；基类 `QuestionParserStrategy` 在 `parser_base.py` | 题目识别错类型、漏题、重复题 |
 | `unipus_helper/parser_strategies/` | 各题型 `*Strategy`（`can_parse()`/`parse()`），按题型分子模块，见下文「解析策略分布」；`from unipus_helper.parser_strategies import XxxStrategy` 照常可用 | 某一题型解析错误 |
 | `unipus_helper/prompt_builder.py` | `PromptBuilder`：按题型组织发给模型的提示词 | AI 答案格式或内容不对 |
-| `unipus_helper/writing_rules.py` | 写作题规则：`writing_requirement` / `question_writing_requirement`（是否写作题、要多少词）、`extract_word_range`、`count_english_words`、`strip_markdown`、`WORD_HINT_PATTERN` | 写作题字数不够、提交内容带 Markdown 星号 |
+| `unipus_helper/writing_rules.py` | 写作题规则：`writing_requirement` / `question_writing_requirement`（是否写作题、要多少词、文体分类 `detect_writing_genre`）、`extract_word_range`、`count_english_words`、`strip_markdown`、`WORD_HINT_PATTERN` | 写作题字数不够、文体/语言质量、提交内容带 Markdown 星号 |
 | `unipus_helper/ai_client.py` | `OpenAICompatibleClient`：模型请求、材料上下文、重试；临时隔离上下文 `isolated_context`，阅读材料标签 `READING_LABEL` | 模型请求失败、上下文丢失 |
 | `unipus_helper/tts.py` | `TTSEngine`、`SAPI_TTS_SCRIPT`：录音题用的文本转语音 | TTS 合成失败、声音选择 |
 | `unipus_helper/vocabulary.py` | `VocabularyStore`、`_similarity`：词汇题本地词表 | 词汇题匹配 |

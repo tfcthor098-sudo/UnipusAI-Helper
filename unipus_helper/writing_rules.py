@@ -41,13 +41,18 @@ _AT_MOST_PATTERNS = (
     re.compile(rf'{_NUM}\s*{_CN_WORDS}\s*以内'),
 )
 
-_WRITING_GENRES = (
-    r'announcement|notice|letter|e-?mail|memo(?:randum)?|essay|composition|report|proposal|article|'
-    r'speech|invitation|review|blog|paragraph|introduction|advertisement|press\s+release|'
-    r'complaint|inquiry|enquiry|message|description|story'
+_PRACTICAL_GENRES = (
+    r'announcement|notice|letter|e-?mail|memo(?:randum)?|report|proposal|'
+    r'invitation|advertisement|press\s+release|complaint|inquiry|enquiry|message'
 )
+_ESSAY_GENRES = r'essay|composition|article|speech|paragraph'
+_NARRATIVE_GENRES = r'review|blog|introduction|description|story'
+_WRITING_GENRES = f'{_PRACTICAL_GENRES}|{_ESSAY_GENRES}|{_NARRATIVE_GENRES}'
 _WRITING_TASK_PATTERN = re.compile(
-    rf'\b(?:write|draft|compose)\b[^.\n。]{{0,60}}?\b(?:{_WRITING_GENRES})s?\b|写作|作文', re.I)
+    rf'\b(?:write|draft|compose)\b[^.\n。]{{0,60}}?\b(?P<genre>{_WRITING_GENRES})s?\b|(?P<cn_genre>写作|作文)', re.I)
+_PRACTICAL_GENRE_PATTERN = re.compile(rf'\b(?:{_PRACTICAL_GENRES})s?\b', re.I)
+_ESSAY_GENRE_PATTERN = re.compile(rf'\b(?:{_ESSAY_GENRES})s?\b|写作|作文', re.I)
+_NARRATIVE_GENRE_PATTERN = re.compile(rf'\b(?:{_NARRATIVE_GENRES})s?\b', re.I)
 _SHORT_PATTERN = re.compile(r'\b(?:short|brief)\b|简短', re.I)
 _SENTENCE_LIMIT_PATTERN = re.compile(
     r'\b(?:in|within|using|write)\s+(?:\d+|one|two|three|four|five)\s*'
@@ -67,6 +72,36 @@ class WritingRequirement:
     min_words: int
     max_words: int
     explicit: bool
+    genre: str = "general"
+
+
+def _classify_genre_token(token: str) -> str:
+    if not token:
+        return "general"
+    if _PRACTICAL_GENRE_PATTERN.search(token):
+        return "practical"
+    if _ESSAY_GENRE_PATTERN.search(token):
+        return "essay"
+    if _NARRATIVE_GENRE_PATTERN.search(token):
+        return "narrative"
+    return "general"
+
+
+def detect_writing_genre(text: str, instructions: str = "") -> str:
+    """判断写作题所属文体类别：practical（应用文）、essay（议论/文章）、narrative（记叙/评论）或 general。
+
+    优先看题目指示和「write/draft/compose ... <文体>」短语，避免把阅读材料正文里偶然出现的 letter/story 当成写作体裁。
+    """
+    instructions = instructions or ''
+    combined = f"{instructions}\n{text or ''}"
+    for source in (instructions, combined):
+        match = _WRITING_TASK_PATTERN.search(source)
+        if match:
+            token = match.group('genre') or match.group('cn_genre') or ''
+            genre = _classify_genre_token(token)
+            if genre != "general":
+                return genre
+    return _classify_genre_token(instructions)
 
 
 def _valid(value: int) -> bool:
@@ -112,14 +147,16 @@ def writing_requirement(text: str, instructions: str = "") -> Optional[WritingRe
     combined = f"{instructions}\n{text}"
     words = extract_word_range(combined)
     if words:
-        return WritingRequirement(words[0], words[1], explicit=True)
+        return WritingRequirement(words[0], words[1], explicit=True,
+                                  genre=detect_writing_genre(text, instructions))
     if _SENTENCE_LIMIT_PATTERN.search(combined) or _SUMMARY_PATTERN.search(instructions):
         return None
     match = _WRITING_TASK_PATTERN.search(combined)
     if not match:
         return None
     low, high = DEFAULT_SHORT_WRITING_WORDS if _SHORT_PATTERN.search(match.group(0)) else DEFAULT_WRITING_WORDS
-    return WritingRequirement(low, high, explicit=False)
+    return WritingRequirement(low, high, explicit=False,
+                              genre=detect_writing_genre(text, instructions))
 
 
 def question_writing_requirement(question, directions: str = "") -> Optional[WritingRequirement]:

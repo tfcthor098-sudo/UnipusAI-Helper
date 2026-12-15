@@ -643,6 +643,7 @@ class ReadingContextMixin:
                 f"【扩写要求】下面这版正文只有 {words} 个英文单词，少于要求的 {requirement.min_words} 词。"
                 f"请保留原有信息、语气和格式，扩写到 {requirement.min_words}-{requirement.max_words} 词："
                 "补充原因、影响、具体安排、联系方式或致谢等合理细节，不要编造材料里没有的人名和公司名；"
+                "扩写时要整篇自然重写衔接，不要生硬拼接句子，保证语法准确、时态一致、读起来自然地道，避免套话堆砌；"
                 "只输出扩写后的完整正文纯文本，不要题号、说明、Markdown 或字数统计。\n"
                 f"【上一版正文】\n{body}"
             )
