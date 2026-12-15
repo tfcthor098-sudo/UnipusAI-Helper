@@ -11,9 +11,14 @@ from selenium.webdriver.common.by import By
 from unipus_helper.question_models import Question
 
 
-# 多题组页面（「我的作业」整卷）里每个 .question-basic 是一个独立大题块，各有自己的指示和材料。
-QUESTION_BLOCK_XPATH = ('ancestor-or-self::div[contains(concat(" ", normalize-space(@class), " "), '
-                        '" question-basic ")][1]')
+# 多题组页面（「我的作业」整卷）里每个 .question-abs-question 是一个独立大题块，各有自己的指示和材料。
+# 只有 Basic 题型带 .question-basic，选词填空（.question-abs-material-banked-cloze）等题型没有；
+# 旧夹具/旧页面可能只写 .question-basic，一并兼容。取最外层，和 QuestionParser._outermost 一致。
+_BLOCK_CLASS_TEST = ('contains(concat(" ", normalize-space(@class), " "), " question-abs-question ") '
+                     'or contains(concat(" ", normalize-space(@class), " "), " question-basic ")')
+QUESTION_BLOCK_XPATH = f'ancestor-or-self::div[{_BLOCK_CLASS_TEST}][last()]'
+# 页面上的顶层大题块（不被另一个大题块包含），用来判断是不是多题组页面。
+TOP_QUESTION_BLOCKS_XPATH = f'//div[{_BLOCK_CLASS_TEST}][not(ancestor::div[{_BLOCK_CLASS_TEST}])]'
 
 
 def question_block_scope(driver, container):
@@ -23,7 +28,7 @@ def question_block_scope(driver, container):
     except Exception:
         return None
     try:
-        blocks = driver.find_elements(By.CSS_SELECTOR, '.question-basic.question-abs-question')
+        blocks = driver.find_elements(By.XPATH, TOP_QUESTION_BLOCKS_XPATH)
     except Exception:
         return None
     if not isinstance(blocks, (list, tuple)) or len(blocks) < 2:

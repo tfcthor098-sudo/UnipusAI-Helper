@@ -217,7 +217,9 @@ class QuestionParser:
 
     # ---- 多题组页面（「我的作业」/测试整卷：一页平铺多个独立大题块） ----
 
-    QUESTION_BLOCK_SELECTOR = ('.question-wrap .question-basic.question-abs-question, '
+    # 平台所有题型组件外层都有 .question-abs-question；只有 Basic 题型才带 .question-basic，
+    # 选词填空（.question-abs-material-banked-cloze）等其他题型没有，不能只认 .question-basic。
+    QUESTION_BLOCK_SELECTOR = ('.question-wrap .question-abs-question, '
                                '.question-wrap > .question-basic')
     NON_CHOICE_WIDGET_SELECTOR = ('.fe-scoop, .question-common-abs-textmatch, .option-wrapper, '
                                   '.comp-abs-input input, textarea')
@@ -308,7 +310,7 @@ class QuestionParser:
                         if (String(prev.className || '').indexOf('order-') >= 0) {
                             return (prev.innerText || prev.textContent || '').trim();
                         }
-                        if (prev.matches && prev.matches('.question-basic, .layout-container')) break;
+                        if (prev.matches && prev.matches('.question-abs-question, .question-basic, .layout-container')) break;
                         prev = prev.previousElementSibling;
                     }
                     node = node.parentElement;
@@ -556,7 +558,10 @@ class QuestionParser:
                     root, '.layoutBody-container.has-material.has-reply') if c.is_displayed()]
         valid_banked = []
         for container in banked_containers:
-            has_options = container.find_elements(By.CSS_SELECTOR, '.option-wrapper .option')
+            has_options = (
+                container.find_elements(By.CSS_SELECTOR, '.option-wrapper .option')
+                or container.find_elements(By.CSS_SELECTOR, '.option-wrapper .option-placeholder')
+            )
             has_blanks = container.find_elements(By.CSS_SELECTOR, '.fe-scoop, .comp-abs-input input')
             if has_options and has_blanks:
                 valid_banked.append(container)

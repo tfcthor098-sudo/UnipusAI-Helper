@@ -290,7 +290,7 @@ class PromptBuilder:
                 material = line[len("【全文】"):].strip()
                 break
         if material:
-            lines.append(f"   全文: {material[:1800]}")
+            lines.append(f"   全文: {material[:2600]}")
         lines.append("   注意：题干里的词库一般每个词只能用一次，且必须按语法改变词形。")
         if (q.directions or '').strip():
             lines.append(f"   Directions: {q.directions.strip()[:400]}")
@@ -310,9 +310,11 @@ class PromptBuilder:
         lines.append("")
 
         for i, blank in enumerate(q.banked_blanks, 1):
+            # 分批作答时 banked_blanks 是原题的一段，空号要用原题编号（index 从 0 起），和「本批第 9-10 空」一致。
+            blank_no = blank['index'] + 1 if isinstance(blank.get('index'), int) else i
             context = blank['context'][:400] + "..." if len(blank['context']) > 400 else blank['context']
             context = re.sub(r'<[^>]+>', '', context)
-            lines.append(f"   空{i}: {context}")
+            lines.append(f"   空{blank_no}: {context}")
 
         lines.append("")
         lines.append("   要求：")

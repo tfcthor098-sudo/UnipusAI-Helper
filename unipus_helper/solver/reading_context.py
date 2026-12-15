@@ -11,7 +11,7 @@ from unipus_helper.course_catalog import select_course_unit
 from unipus_helper.answer_executor import AnswerExecutor
 from unipus_helper.app_runtime import logger
 from unipus_helper.question_models import QuestionType, Question
-from unipus_helper.text_rules import blank_cjk_hints
+from unipus_helper.text_rules import blank_cjk_hints, is_expression_bank_question
 from unipus_helper.vocabulary import VocabularyStore
 from unipus_helper.web_helper import WebDriverHelper, is_driver_unrecoverable_error, pause_popup_watcher
 from unipus_helper.page_scripts import VOCAB_PAIRS_JS
@@ -37,6 +37,7 @@ class ReadingContextMixin:
         except Exception:
             pass
         corpus_words = re.findall(r"[A-Za-z][A-Za-z'-]{2,}", corpus)
+        word_bank = q.q_type == QuestionType.BANKED_CLOZE and bool(q.banked_options)
         while pending:
             if self._should_stop():
                 return False
@@ -69,7 +70,9 @@ class ReadingContextMixin:
                 continue
             prompt += (f"\n本批只包含第 {start + 1}-{end} 空，请按这些空号作答，"
                        f"格式：{start + 1}.答案 {start + 2}.答案 ...")
-            if used_answers and re.search(r'\b(?:only\s+once|once\s+only)\b', q.directions or '', re.I):
+            # 选词填空词库默认每词只用一次；作业页常常没有指示（directions 为空），也要告诉后面批次用过哪些。
+            if used_answers and (word_bank or re.search(r'\b(?:only\s+once|once\s+only)\b',
+                                                        q.directions or '', re.I)):
                 prompt += ("\n【已用答案】前面批次已填入：" + "；".join(used_answers) +
                            "。词库里的每个表达只能用一次，本批不得重复使用，"
                            "请优先选取尚未使用的表达。")
@@ -108,6 +111,13 @@ class ReadingContextMixin:
                     continue
                 hint = chunk_hints[offset]
                 ans = self.executor._strip_given_prefix(hint, ans)
+                if word_bank and not getattr(self.executor, '_exact_official_mode', False):
+                    # 和 AnswerExecutor._fill_banked_cloze 一致：写入词库里的原词。
+                    matched = self.executor._match_to_option(
+                        ans.strip().rstrip('.,;:'), q.banked_options, q.is_phrase_mode,
+                        allow_rewrite=not is_expression_bank_question(q))
+                    if isinstance(matched, str) and matched:
+                        ans = matched
                 try:
                     if self.executor._fill_text_input_verified(inp, ans):
                         filled += 1

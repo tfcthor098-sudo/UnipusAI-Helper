@@ -2,14 +2,19 @@
 
 复现 2026-12-14「阅读5-Book 1」：30 题只认出最后 10 道单选、AI 拿到的是另一篇文章。
 - 离线部分用 solver_stub 固定逐块流程：全量预解析、按块隔离材料与对话、任一块没认全就不问 AI 不提交；
-- 设置 UNIPUS_TEST_CHROMEDRIVER 后用无头 Chrome 跑真实 DOM 夹具（unipus-test-layout + 4 个 .question-basic）。
+- 设置 UNIPUS_TEST_CHROMEDRIVER 后用无头 Chrome 跑真实 DOM 夹具（unipus-test-layout + 4 个大题块）。
+
+2026-12-15 复现：1~10 题选词填空外层是 .question-abs-material-banked-cloze（没有 .question-basic），
+整块被漏掉、题卡 1~10 全空。READING_PAGE 第 1 块按平台真实 DOM 搭建（词库 div.option + React Portal 空位）。
 """
 from __future__ import annotations
 
 import contextlib
 import io
 import os
+import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +23,9 @@ from urllib.parse import quote
 
 import UnipusAI_Helper as m
 from unipus_helper.ai_client import OpenAICompatibleClient
+from unipus_helper.executor.choice import ChoiceFillMixin
+from unipus_helper.parser_base import question_block_scope
+from unipus_helper.prompt_builder import PromptBuilder
 from unipus_helper.question_parser import QuestionParser
 from unipus_helper.solver.page_flow import PageFlowMixin
 from unipus_helper.solver.multi_block import _block_directions, _passage_embedded
@@ -232,6 +240,70 @@ class BlockHelperTests(unittest.TestCase):
         self.assertFalse(_passage_embedded('', [embedded]))
 
 
+class BankedClozeChunkTests(QuietTests):
+    """10 空选词填空拆成两批作答：第 2 批空号、已用词提示、写入词库原词。"""
+
+    WORDS = ['abandon', 'benefit', 'capture', 'decline', 'eager', 'feature', 'genuine', 'harsh',
+             'impose', 'justify', 'keen', 'launch']
+
+    def banked(self, directions=''):
+        blanks = [{'index': i, 'context': f'Sentence {i + 1} has a ____ here.', 'input': object()}
+                  for i in range(10)]
+        return m.Question(1, '选词填空（10个空）\n【全文】Passage text.', QT.BANKED_CLOZE, None,
+                          inputs=[b['input'] for b in blanks], banked_blanks=blanks,
+                          banked_options=list(self.WORDS), directions=directions)
+
+    def test_prompt_numbers_blanks_by_original_index(self):
+        q = self.banked()
+        sub = m.Question(1, q.text, QT.BANKED_CLOZE, None, inputs=q.inputs[8:],
+                         banked_blanks=q.banked_blanks[8:], banked_options=q.banked_options)
+        lines = PromptBuilder(SimpleNamespace(accumulated_passages=[]))._build_banked_cloze(sub)
+        text = '\n'.join(lines)
+        self.assertIn('空9: Sentence 9 has', text)
+        self.assertIn('空10: Sentence 10 has', text)
+        self.assertNotIn('空1:', text)
+        self.assertNotIn('空2:', text)
+
+    def run_chunked(self, q, responses):
+        solver = object.__new__(m.AISolver)
+        solver.stop_requested = MagicMock(is_set=MagicMock(return_value=False))
+        solver._should_stop = lambda: False
+        solver.ai_client = MagicMock(material_messages=[])
+        solver.ai_client.ask.side_effect = responses
+        solver.prompt_builder = MagicMock()
+        solver.prompt_builder.build.return_value = 'prompt'
+        solver._question_screenshot = lambda questions: None
+        executor = MagicMock(_exact_official_mode=False)
+        executor._strip_given_prefix.side_effect = lambda hint, answer: answer
+        executor._fill_text_input_verified.return_value = True
+        executor._match_to_option.side_effect = (
+            lambda *args, **kwargs: ChoiceFillMixin._match_to_option(executor, *args, **kwargs))
+        solver.executor = executor
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok = solver._answer_chunked_fill(q)
+        return ok, solver
+
+    def test_second_batch_gets_used_words_and_answers_are_normalized(self):
+        first = '\n'.join(f'{i}. {word}' for i, word in enumerate(self.WORDS[:8], 1))
+        ok, solver = self.run_chunked(self.banked(), [first, '9. Impose.\n10. JUSTIFY'])
+        self.assertTrue(ok)
+        prompts = [call.args[0] for call in solver.ai_client.ask.call_args_list]
+        self.assertNotIn('【已用答案】', prompts[0])
+        self.assertIn('【已用答案】', prompts[1])  # directions 为空也要提示
+        self.assertIn('abandon', prompts[1])
+        written = [call.args[1] for call in solver.executor._fill_text_input_verified.call_args_list]
+        self.assertEqual(written, self.WORDS[:10])
+
+    def test_plain_fill_in_without_only_once_gets_no_used_words(self):
+        q = self.banked()
+        q.q_type = QT.FILL_IN
+        first = '\n'.join(f'{i}. word{i}' for i in range(1, 9))
+        ok, solver = self.run_chunked(q, [first, '9. x\n10. y'])
+        self.assertTrue(ok)
+        self.assertNotIn('【已用答案】', solver.ai_client.ask.call_args_list[1].args[0])
+        solver.executor._match_to_option.assert_not_called()
+
+
 class Node:
     """_extract_passage 用到的最小元素：按选择器返回子元素，video / 音频壳 / 文字材料单独标记。"""
 
@@ -324,13 +396,59 @@ FRIEND_MATERIAL = f'<div class="component-htmlview"><p>Friendship and Health</p>
 MATCH_REPLY = '<div class="question-common-abs-textmatch">' + ''.join(
     f'<div class="input-wrapper"><div class="component-htmlview">{i}. Statement {i} about friends.</div>'
     f'<input class="textbox"></div>' for i in range(1, 11)) + '</div>'
+# 平台选词填空（AbsMaterialBankedCloze）：外层没有 .question-basic；词库 div.option 默认 opacity:0，
+# 旁边是同文字的 .option-placeholder；空位里的输入框由 React Portal 挂进 .fe-scoop，含隐藏的从 0 起编的题号。
+CLOZE_WORDS = ['abandoning', 'process', 'cordially', 'drain', 'eventually', 'fragile', 'gradually', 'hollow',
+               'immense', 'joint', 'kindle', 'linger', 'mortal', 'nurture', 'overwhelm']
+# 10 个空分布在 6 段里，有的段落有两个空。
+CLOZE_PARAGRAPHS = [[0], [1, 2], [3], [4, 5], [6, 7], [8, 9]]
+
+
+def material_banked_cloze_html(qid, label, option_style='opacity: 0;'):
+    words = ''.join(
+        f'<div class="option-wrapper"><div class="option" data-rbd-draggable-id="options-{i}" '
+        f'style="{option_style}">{word}</div><div class="option-placeholder">{word}</div></div>'
+        for i, word in enumerate(CLOZE_WORDS))
+    paragraphs = ''.join(
+        '<p>' + ' and then '.join(f'Cloze sentence part {n + 1} goes <span class="fe-scoop" data-scoop-index="{n}">'
+                                  f'</span> onwards' for n in blanks) + '.</p>'
+        for blanks in CLOZE_PARAGRAPHS)
+    return (f'<span class="order-{qid}-{label}">{label}.</span>'
+            f'<div class="question-abs-material-banked-cloze question-abs-question ques-{qid}">'
+            '<div class="layout-container "><div class="layout-divider"></div>'
+            '<div class="layoutBody-container has-material has-reply"><div class="content-wrapper">'
+            f'<div class="question-material-banked-cloze-reply clearfix">{words}</div>'
+            f'<div class="reply-wrapper no-material"><div class="question-material-banked-cloze-scoop">{paragraphs}'
+            '</div></div></div></div></div></div>')
+
+
+# Portal 挂载：<div> 不能直接写进 <p> 的 HTML（解析器会提前闭合 <p>），只能像 React 一样用 DOM API 插入。
+MOUNT_SCOOPS_JS = """
+    document.querySelectorAll('.question-material-banked-cloze-scoop .fe-scoop').forEach(function (scoop) {
+        var make = function (tag, cls) { var el = document.createElement(tag); if (cls) el.className = cls; return el; };
+        var wrapper = make('span', 'scoop-wrapper');
+        var number = make('span', 'question-number');
+        number.style.display = 'none';
+        number.textContent = scoop.getAttribute('data-scoop-index') + '.';
+        var inputWrapper = make('span', 'input-wrapper');
+        var comp = make('div', 'comp-abs-input');
+        comp.appendChild(make('div', 'placeholder'));
+        var input = make('input');
+        input.value = '';
+        comp.appendChild(input);
+        inputWrapper.appendChild(comp);
+        wrapper.appendChild(number);
+        wrapper.appendChild(inputWrapper);
+        scoop.appendChild(wrapper);
+    });
+"""
+
 INSURANCE_HTML = '<p>' + 'An insurance company once told its customers about risk. ' * 4 + '</p>'
 LEADERSHIP_HTML = '<p>' + 'Leadership is about listening before deciding anything. ' * 4 + '</p>'
 CHOICE_DIRECTION = 'Directions: Read the passage and choose the best answer to each question.'
 
 READING_PAGE = page_html([
-    block_html('101', '1~10', 'Directions: Select one word for each blank from a list of choices given in a word bank.',
-               f'<div class="component-htmlview">{BANKED_SENTENCES}</div>', BANKED_REPLY),
+    material_banked_cloze_html('101', '1~10'),
     block_html('102', '11~20', 'Directions: Identify the paragraph from which the information is derived.',
                FRIEND_MATERIAL, MATCH_REPLY),
     block_html('103', '21~25', CHOICE_DIRECTION, INSURANCE_HTML,
@@ -364,6 +482,7 @@ class MultiBlockBrowserTests(QuietTests):
 
     def load(self, html):
         self.driver.get('data:text/html;charset=utf-8,' + quote(html))
+        self.driver.execute_script(MOUNT_SCOOPS_JS)
         return QuestionParser(self.driver)
 
     def test_reading_homework_blocks_parse_in_dom_order_with_isolated_passages(self):
@@ -382,6 +501,7 @@ class MultiBlockBrowserTests(QuietTests):
         banked, matching, insurance, leadership = (questions for questions, _ in parsed)
         self.assertEqual([q.q_type for q in banked], [QT.BANKED_CLOZE])
         self.assertEqual(len(banked[0].inputs), 10)
+        self.assertEqual(banked[0].banked_options, CLOZE_WORDS)
         self.assertEqual([q.q_type for q in matching], [QT.PARAGRAPH_MATCH])
         self.assertEqual(len(matching[0].inputs), 10)
         for letter in 'ABCDEFGHIJ':
@@ -395,13 +515,80 @@ class MultiBlockBrowserTests(QuietTests):
 
         solver = SimpleNamespace(driver=self.driver)
         passages = [PageFlowMixin._extract_passage(solver, root=block) for block in blocks]
-        self.assertIn('Sentence 1 of the cloze', passages[0])
+        self.assertNotIn('Friendship', passages[0])  # 选词填空全文在题干【全文】里，块内不会串进别的文章
         self.assertIn('Friendship and Health', passages[1])
         self.assertIn('insurance company', passages[2])
         self.assertNotIn('Leadership', passages[2])
         self.assertNotIn('friendship', passages[2])
         self.assertIn('Leadership is about', passages[3])
         self.assertNotIn('insurance', passages[3])
+
+    def test_material_banked_cloze_block_text_and_blank_contexts(self):
+        parser = self.load(READING_PAGE)
+        block = parser.find_question_blocks()[0]
+        (q,), _ = parser.parse_block(block)
+        self.assertFalse(parser.incomplete)
+        material = q.text.split('【全文】', 1)[1].split('\n', 1)[0]
+        for n in (1, 2, 3, 10):
+            self.assertIn(f'【空{n}】', material)
+        self.assertNotIn('【空11】', material)
+        self.assertTrue(material.startswith('Cloze sentence part 1 goes 【空1】'), material[:80])
+        for word in ('abandoning', 'overwhelm'):
+            self.assertNotIn(word, material)  # 词库不再重复拼进全文
+        self.assertNotIn('abandoning abandoning', q.text)
+        self.assertEqual(len(q.banked_blanks), 10)
+        for blank in q.banked_blanks:
+            self.assertIsNone(re.search(r'\d\.\s*(?:____|【空)', blank['context']), blank['context'])
+            self.assertEqual(blank['context'].count('____'), 1, blank['context'])
+        second = q.banked_blanks[1]['context']
+        self.assertIn('part 2 goes ____ onwards', second)
+        self.assertIn('part 3 goes 【空3】 onwards', second)
+        self.assertIn('part 3 goes ____', q.banked_blanks[2]['context'])
+
+        inner = block.find_element(m.By.CSS_SELECTOR, '.layoutBody-container')
+        self.assertEqual(question_block_scope(self.driver, inner), block)
+
+    def test_visible_word_bank_options_do_not_stall_parsing(self):
+        # div.option 可见时词汇题策略曾逐个等 5 秒找 caption：15 个选项卡 10 分钟。
+        parser = self.load(page_html([
+            material_banked_cloze_html('601', '1~10', option_style='opacity: 1;'),
+            block_html('602', '11~12', CHOICE_DIRECTION, INSURANCE_HTML, choice_html(1, 'Why') + choice_html(2, 'How')),
+        ]))
+        block = parser.find_question_blocks()[0]
+        started = time.monotonic()
+        questions, _ = parser.parse_block(block)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual([q.q_type for q in questions], [QT.BANKED_CLOZE])
+        self.assertEqual(len(questions[0].inputs), 10)
+
+    def test_non_basic_question_types_are_detected_as_blocks(self):
+        def abs_block(qid, label, kind, reply):
+            return (f'<span class="order-{qid}-{label}">{label}.</span>'
+                    f'<div class="{kind} question-abs-question ques-{qid}"><div class="layout-container ">'
+                    f'<div class="layoutBody-container has-reply"><div class="layout-reply-container">{reply}'
+                    '</div></div></div></div>')
+
+        parser = self.load(page_html([
+            abs_block('701', '1~2', 'question-abs-basic-scoop-content', choice_html(1, 'Why') + choice_html(2, 'How')),
+            abs_block('702', '3~4', 'question-sequence', choice_html(1, 'Where') + choice_html(2, 'When')),
+            block_html('703', '5~6', CHOICE_DIRECTION, INSURANCE_HTML, choice_html(1, 'Who') + choice_html(2, 'What')),
+        ]))
+        blocks = parser.find_question_blocks()
+        labels = [QuestionParser.block_label(self.driver, block, i) for i, block in enumerate(blocks, 1)]
+        self.assertEqual(labels, ['1~2题', '3~4题', '5~6题'])
+        # 只有 1 个 .question-basic 时，策略也要能拿到非 Basic 题块作为查找范围，不能退回整页。
+        for block in blocks:
+            inner = block.find_element(m.By.CSS_SELECTOR, '.layout-reply-container')
+            self.assertEqual(question_block_scope(self.driver, inner), block)
+
+    def test_single_non_basic_block_page_is_not_split(self):
+        parser = self.load(page_html([material_banked_cloze_html('801', '1~10')]))
+        self.assertEqual(parser.find_question_blocks(), [])
+        inner = self.driver.find_element(m.By.CSS_SELECTOR, '.layoutBody-container')
+        self.assertIsNone(question_block_scope(self.driver, inner))
+        questions, _ = parser.parse_all()
+        self.assertEqual([q.q_type for q in questions], [QT.BANKED_CLOZE])
+        self.assertFalse(parser.incomplete)
 
     def test_whole_page_parse_flags_uncovered_blocks(self):
         # 原来的 bug：整页解析被选择题短路，只认出 10 道单选，却没标记不完整。

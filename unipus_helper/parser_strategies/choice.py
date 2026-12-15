@@ -69,6 +69,10 @@ class SortingStrategy(QuestionParserStrategy):
 class VocabularyTestStrategy(QuestionParserStrategy):
 
     def can_parse(self, container, driver) -> bool:
+        # 选词填空/填空容器不是词汇选择题；词库的 div.option 可见时，_extract_options 会逐个等 5 秒找 caption，
+        # 15 个选项能卡 10 分钟。
+        if container.find_elements(By.CSS_SELECTOR, '.option-wrapper, .banked-options, .fe-scoop'):
+            return False
         if self._is_multiple_choice(container):
             return False
         options = self._extract_options(container, driver)

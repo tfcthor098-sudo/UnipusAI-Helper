@@ -23,7 +23,7 @@ UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，�
 
 **页面与解析**
 
-- **`WebDriverHelper.safe_find_element` 每个选择器等 5 秒**（`web_helper.py` `WebDriverWait(search_context, 5)`，共 10 处调用）。`VocabularyTestStrategy._extract_options`（`parser_strategies/choice.py`）对每个选项依次找 `OPTION_CAPTION`（3 个选择器）和 `OPTION_CONTENT`（5 个）；`div.option` 没有 `.caption` 时 15 个选项要等好几分钟。测试夹具的词库选项用 `span.option` 避开；真实页面在选词填空前停很久，先查这里。
+- **`WebDriverHelper.safe_find_element` 每个选择器等 5 秒**（`web_helper.py` `WebDriverWait(search_context, 5)`，共 10 处调用）。`VocabularyTestStrategy._extract_options`（`parser_strategies/choice.py`）对每个选项依次找 `OPTION_CAPTION`（3 个选择器）和 `OPTION_CONTENT`（5 个）；`div.option` 没有 `.caption` 时 15 个选项要等好几分钟。`VocabularyTestStrategy.can_parse` 开头已对含 `.option-wrapper, .banked-options, .fe-scoop` 的容器直接返回 `False`（2026-12-15）；别的策略再对词库 `div.option` 逐个 `safe_find_element` 时同样会卡，真实页面在选词填空前停很久，先查这里。
 - **多题组页面**：块级 `_TabRun.scoped_material=True` 时不能整页重新解析，也不能补抓整页材料，见下文「一般播放器当前页的处理流程」的「多题组页面」。
 - **下拉选择填空**：任何兜底都不得自己改写 `.user-answer-text` 或选中样式再拿它当校验依据（2026-12-14 因此交白卷得 0 分）；是否选上只看页面自己渲染出的文字。需要页面真正出帧的交互包在 `window_guard.allow_interaction(driver)` 里。
 
@@ -164,7 +164,9 @@ UnipusAI_Helper.py (__main__)
 | `_go_to_next_page` | 有「下一题」按钮就翻页 |
 | `_submit_or_finish_tab` | 最后一页：提交（或交给「我的作业」的专用钩子，钩子返回 `MANUAL_SUBMIT` 时记 `_last_tab_outcome = MANUAL_SUBMIT`、不提交）；没有可答内容时判定为跳过、出错或重新登录 |
 
-**多题组页面**（`multi_block.py`；「我的作业」整卷 `unipus-test-layout`：`.question-wrap` 下平铺多个 `.question-basic.question-abs-question`，各有自己的指示、材料和题型；2026-12-14 方案 04）：
+**多题组页面**（`multi_block.py`；「我的作业」整卷 `unipus-test-layout`：`.question-wrap` 下平铺多个 `.question-abs-question`，各有自己的指示、材料和题型；2026-12-14 方案 04）：
+
+- **大题块认 `.question-abs-question`，不认 `.question-basic`**：平台所有题型组件外层都有 `.question-abs-question`，只有 Basic 题型才带 `.question-basic`；选词填空外层是 `.question-abs-material-banked-cloze`（词库 `div.option` 默认 `opacity:0` + 同文字 `.option-placeholder`，空位输入框由 React Portal 挂进 `.fe-scoop`，里面有隐藏的从 0 起编的 `.question-number`）。`QuestionParser.QUESTION_BLOCK_SELECTOR`、`block_label`、`parser_base.QUESTION_BLOCK_XPATH`（取最外层）/ `TOP_QUESTION_BLOCKS_XPATH` 三处要一致（2026-12-15）。
 
 - `QuestionParser.find_question_blocks()` 找出大题块（不足 2 个返回 `[]`，走上表原路径）；兜底认多个顶层 `.layout-container`，但要求页面有多篇材料或选择题与其他题型混排，录音页不认。
 - `_process_multi_block_page` 先对每块 `parse_block()`，任一块 `incomplete` 就停止，不问 AI、不提交；全部认全后逐块 `_answer_question_block`：`_extract_passage(root=block)` 取本块材料并按学习节奏等待，进入 `ai_client.isolated_context(本块文章, inject=...)`：原地清空材料列表后只注入本块文章（题干已内嵌全文的段落匹配/选词填空 `inject=False`，不重复注入；本块没有文字材料时保留外层音视频转写），对话历史清空；退出时（含异常）恢复外层上下文，保留块内新增的音视频转写。每块跑 `_run_special_handlers` → `_split_page_questions` → `_answer_record_questions` → `_answer_normal_questions`，进度位置是 `第N页·21~25题`。全部完成后再交给 `_go_to_next_page` / `_submit_or_finish_tab` 统一提交。

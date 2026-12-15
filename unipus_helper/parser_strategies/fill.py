@@ -20,6 +20,33 @@ from unipus_helper.parser_strategies.matching import MatchingStrategy
 
 class BankedClozeStrategy(QuestionParserStrategy):
 
+    # 本空所在段落的文字：本空写成 ____，同段其他空写成【空N】（全局编号）。整个 .fe-scoop 一起替换，
+    # 选词填空每个空里藏着从 0 起编的 <span class="question-number">0.</span>，留着会让 AI 题号错一位。
+    _BLANK_CONTEXT_JS = """
+        const p = arguments[0], blanks = arguments[1] || [], current = arguments[2];
+        const clone = p.cloneNode(true);
+        const all = [...p.querySelectorAll('*')];
+        const copies = [...clone.querySelectorAll('*')];
+        const marks = [];
+        blanks.forEach((el, k) => {
+            const copy = copies[all.indexOf(el)];
+            if (!copy) return;
+            const node = copy.closest('.fe-scoop') || copy.closest('.comp-abs-input') || copy;
+            marks.push([node, k === current ? ' ____ ' : ' 【空' + (k + 1) + '】 ']);
+        });
+        for (const [node, text] of marks) {
+            if (clone.contains(node)) node.replaceWith(document.createTextNode(text));
+        }
+        for (const el of clone.querySelectorAll('.fe-scoop, .comp-abs-input, input, textarea')) {
+            el.replaceWith(document.createTextNode(' ____ '));
+        }
+        for (const el of clone.querySelectorAll('.question-number')) { el.remove(); }
+        return (clone.textContent || '').trim();
+    """
+
+    # 词库区：拼进【全文】会把每个词重复两遍（.option 和 .option-placeholder 各一份）。
+    WORD_BANK_SELECTORS = ('.question-material-banked-cloze-reply', '.option-wrapper', '.banked-options')
+
     def can_parse(self, container, driver) -> bool:
         has_options = bool(
             container.find_elements(By.CSS_SELECTOR, '.option-wrapper .option, .option-wrapper .option-placeholder') or
@@ -66,14 +93,7 @@ class BankedClozeStrategy(QuestionParserStrategy):
             context = ""
             try:
                 context_elem = scoop.find_element(By.XPATH, './ancestor::p')
-                context = driver.execute_script("""
-                    const p = arguments[0];
-                    const clone = p.cloneNode(true);
-                    for (const el of clone.querySelectorAll('input, textarea')) {
-                        el.replaceWith(document.createTextNode(' ____ '));
-                    }
-                    return (clone.textContent || '').trim();
-                """, context_elem) or ""
+                context = driver.execute_script(self._BLANK_CONTEXT_JS, context_elem, scoops, i) or ""
                 context = re.sub(r'\s+', ' ', context).strip()
             except:
                 try:
@@ -100,7 +120,8 @@ class BankedClozeStrategy(QuestionParserStrategy):
 
         print(f"      找到 {len(banked_blanks)} 个填空位置")
 
-        material = FillInStrategy._page_material(container, limit=6000)
+        material = FillInStrategy._page_material(
+            container, limit=6000, inputs=inputs, exclude_selectors=self.WORD_BANK_SELECTORS)
         question_text = f"选词填空（{len(banked_blanks)}个空）"
         if material:
             question_text += f"\n【全文】{material}"
@@ -335,7 +356,8 @@ class FillInStrategy(QuestionParserStrategy):
         )
 
     @staticmethod
-    def _page_material(container, limit: int = 6000, inputs=None) -> str:
+    def _page_material(container, limit: int = 6000, inputs=None, exclude_selectors=()) -> str:
+        """容器全文，inputs 所在的空按顺序写成【空1】…；exclude_selectors 匹配的节点（如选词填空词库）不计入。"""
         try:
             text = container.parent.execute_script("""
                 const root = arguments[0];
@@ -349,9 +371,13 @@ class FillInStrategy(QuestionParserStrategy):
                         blank.replaceWith(document.createTextNode('【空' + (i + 1) + '】'));
                     }
                 });
+                const exclude = arguments[2] || '';
+                if (exclude) {
+                    for (const el of clone.querySelectorAll(exclude)) { el.remove(); }
+                }
                 for (const el of clone.querySelectorAll('input, textarea, .fe-scoop')) { el.remove(); }
                 return (clone.textContent || '').replace(/\\s+/g, ' ').trim();
-            """, container, inputs or []) or ""
+            """, container, inputs or [], ', '.join(exclude_selectors)) or ""
         except Exception:
             text = ""
         return text[:limit] if len(text) > limit else text
