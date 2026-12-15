@@ -9,11 +9,14 @@ from unipus_helper.app_runtime import logger
 from unipus_helper.answer_executor import AnswerExecutor
 from unipus_helper.page_waits import (
     _read_submit_network_state, _read_submit_progress_toast, _describe_submit_timeout_state,
+    _is_network_submit_confirmed,
 )
 
 
 class SubmitWaitMixin:
-    def _wait_for_submit_complete(self, timeout: int = 18, grading_timeout: int = 60) -> bool:
+    def _wait_for_submit_complete(self, timeout: int = 18, grading_timeout: int = 120) -> bool:
+        # 普通页面 18s 快失败；检测到平台提交/iCorrect 智能评测进行中才延长到 grading_timeout
+        # （长文写作、段落翻译高峰期排队常超过 60s，过早跳走会打断前端轮询、成绩不落库）。
         if self.stop_requested.wait(1.5):
             return False
         start = time.time()
@@ -105,10 +108,8 @@ class SubmitWaitMixin:
                     return True
 
                 net_state = _read_submit_network_state(self.driver)
-                # 提交接口已返回成功、没有在途请求，且页面已切到作答结果：只凭接口不算，必须页面也变了。
-                if (isinstance(net_state, dict) and net_state.get('submitSucceeded') is True
-                        and net_state.get('inFlight', 0) == 0 and not net_state.get('gradingPending')
-                        and re.search(r'继续学习|作答详情', body_text)):
+                # 提交/评测接口已确认、没有在途请求，且页面已切到作答结果：只凭接口不算，必须页面也变了。
+                if _is_network_submit_confirmed(net_state, body_text):
                     print("   提交接口已返回成功，页面已显示作答结果，提交完成")
                     return True
                 toast_text = _read_submit_progress_toast(self.driver)
