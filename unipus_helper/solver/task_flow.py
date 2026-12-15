@@ -148,8 +148,10 @@ class TaskFlowMixin:
                     print(f"  本次得分 {score:g} 偏低，检查平台重做入口（第 {retries}/3 次）")
                     logger.warning("分数异常重试 %s: %.1f", tab.get('display'), score)
                     self.processed_hashes.clear()
-                    if hasattr(self, '_publish_processed_groups'):
-                        self._publish_processed_groups.clear()
+                    # 视频预处理缓存也要清：否则重做时视频不再播放，弹题不会重新出现和作答。
+                    for cache_name in ('_publish_processed_groups', '_processed_video_tabs', '_skipped_video_tabs'):
+                        if hasattr(self, cache_name):
+                            getattr(self, cache_name).clear()
                     tab['_low_score_retry'] = True
                     tab['_low_score_retry_score'] = score
                     try:
@@ -501,23 +503,31 @@ class TaskFlowMixin:
             '.sequence-view', '.sortable-list-wrapper',
             '.record-icon.button-record', '.button-record', '.oral-record-btn'
         ].join(',');
-        const editableCount = Array.from(document.querySelectorAll(editableSelector)).filter(node => {
-            if (!visible(node) || node.closest('[role="dialog"], .ant-modal, nav, header')) return false;
+        const inPage = node => visible(node) && !node.closest('[role="dialog"], .ant-modal, nav, header');
+        const controls = Array.from(document.querySelectorAll(editableSelector)).filter(inPage);
+        const editableCount = controls.filter(node => {
             if (isDisabled(node)) return false;
             if (node.readOnly || node.getAttribute('readonly') !== null) return false;
             if (node.matches('input[type="hidden"], [contenteditable="false"]')) return false;
             return true;
         }).length;
+        // 计分视频弹题页（如 Critical thinking skill）：题目播放中才弹出，播放前页面上只有视频、没有任何作答控件。
+        // 有只读/禁用的作答控件时不算（那是已交卷的结果页），弹窗里的视频也不算。
+        const videoSelector = 'video, .video-js, .video-box, .question-video-player, .question-video-point-read';
+        const videoCount = Array.from(document.querySelectorAll(videoSelector)).filter(inPage).length;
+        const pureVideo = videoCount > 0 && controls.length === 0;
         const hasCourseButtons = !!(submitBtn && submitBtn.closest('.course-page-buttons'));
         const hasTipDetail = Array.from(document.querySelectorAll('.course-page-tip-detail')).some(visible);
         const hasQuestionShell = !!document.querySelector(
             '.question-common-course-page, .layoutBody-container, .layout-container, '
             + '.question-common-abs-question-container, .question-common-abs-reply');
         return {
-            ready: !!(submitBtn && editableCount > 0 && (hasCourseButtons || hasTipDetail || hasQuestionShell)),
+            ready: !!(submitBtn && (editableCount > 0 || pureVideo)
+                      && (hasCourseButtons || hasTipDetail || hasQuestionShell)),
             submitFound: !!submitBtn,
             submitText: submitBtn ? compact(labelOf(submitBtn)) : '',
             editableCount,
+            videoCount,
             hasCourseButtons,
             hasTipDetail,
             hasQuestionShell,
@@ -558,6 +568,7 @@ class TaskFlowMixin:
             # 旧版播放器「直接可作答」检测为什么没放行：提交按钮/可用作答控件数/题页外壳/作答详情
             direct_text = (f" direct=submit:{bool(direct.get('submitFound'))}"
                            f"/editable:{direct.get('editableCount', 0)}"
+                           f"/video:{direct.get('videoCount', 0)}"
                            f"/shell:{bool(direct.get('hasQuestionShell'))}"
                            f"/tip:{bool(direct.get('hasTipDetail'))}")
         logger.warning("重做入口未确认（%s）：url=%s iframe=%s 可见控件=%s%s",

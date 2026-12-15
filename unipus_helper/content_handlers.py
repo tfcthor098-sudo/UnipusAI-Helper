@@ -563,20 +563,18 @@ class VideoHandler(ContentHandler):
 
             if duration > 0:
                 print(f"      【播放】开始播放视频（{int(duration)} 秒，2 倍速）...")
-                self.driver.execute_script("""
-                    arguments[0].playbackRate = 2.0;
-                    arguments[0].muted = true;
-                    arguments[0].play();
-                """, video)
-
-                return self._wait_for_video_complete(video, duration)
-            else:
-                self.driver.execute_script("""
-                    arguments[0].playbackRate = 2.0;
-                    arguments[0].muted = true;
-                    arguments[0].play();
-                """, video)
-                return self._wait_for_video_complete(video, duration)
+            # 平台记住了上次进度、视频停在结尾时从头播：否则一开播就结束，中间的弹题都不会出现（低分重做时常见）。
+            self.driver.execute_script("""
+                const v = arguments[0];
+                if (v.ended || (Number.isFinite(v.duration) && v.duration > 0
+                                && v.currentTime >= v.duration - 2)) {
+                    v.currentTime = 0;
+                }
+                v.playbackRate = 2.0;
+                v.muted = true;
+                v.play();
+            """, video)
+            return self._wait_for_video_complete(video, duration)
 
         except Exception as e:
             print(f"       视频播放失败: {str(e)[:50]}")

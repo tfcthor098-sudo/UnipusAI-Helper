@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import UnipusAI_Helper as m
+from unipus_helper.homework import MANUAL_SUBMIT
 from unipus_helper.web_helper import WebDriverHelper
 from test_task_safety import QuietTests, solver_stub
 
@@ -185,6 +186,58 @@ class SpecialHandlerTests(PageFlowPathTests):
         self.assertEqual(self.solver.processed_hashes, {HASH})
         self.assertEqual(self.statuses(), [('第1页#1', 'done')])
         self.solver.executor.execute.assert_not_called()
+        self.solver.executor.submit.assert_not_called()
+
+    # 旧版播放器计分视频弹题页（如 Critical thinking skill）：底部有可用「提 交」，播完、答完弹题后要提交。
+    def scored_video(self):
+        handler = self.handler()
+        self.solver._has_video_page_submit_button.return_value = True
+        self.solver.parser.parse_all.return_value = self.page(question(1, QT.VIDEO))
+        return handler
+
+    def test_scored_video_page_is_submitted_after_playback(self):
+        handler = self.scored_video()
+        with patch('unipus_helper.solver.page_flow._install_submit_network_hook') as hook:
+            self.assertTrue(self.run_tab())
+        handler.handle.assert_called_once()
+        hook.assert_called_once_with(self.solver.driver)
+        self.solver.executor.submit.assert_called_once()
+        self.solver._wait_for_submit_complete.assert_called_once()
+        self.assertEqual(self.solver.processed_hashes, {HASH})
+        self.assertEqual(self.statuses(), [('第1页#1', 'done')])
+        self.solver.executor.execute.assert_not_called()
+
+    def test_scored_video_page_unconfirmed_submit_stays_retryable(self):
+        self.scored_video()
+        self.solver._wait_for_submit_complete.return_value = False
+        self.assertFalse(self.run_tab())
+        self.assertEqual(self.solver._last_tab_outcome, 'error')
+        self.assertFalse(self.solver.processed_hashes)
+        self.assertEqual(self.statuses(), [('第1页#1', 'filled')])
+
+    def test_scored_video_page_submit_click_failure_does_not_wait(self):
+        self.scored_video()
+        self.solver.executor.submit.return_value = False
+        self.assertFalse(self.run_tab())
+        self.solver._wait_for_submit_complete.assert_not_called()
+        self.assertEqual(self.solver._last_tab_outcome, 'error')
+        self.assertFalse(self.solver.processed_hashes)
+
+    def test_scored_video_page_in_homework_is_left_for_manual_submit(self):
+        self.scored_video()
+        self.solver._page_submit_override = MagicMock(return_value=MANUAL_SUBMIT)
+        self.assertFalse(self.run_tab())
+        self.solver._page_submit_override.assert_called_once()
+        self.solver.executor.submit.assert_not_called()
+        self.assertEqual(self.solver._last_tab_outcome, MANUAL_SUBMIT)
+        self.assertFalse(self.solver.processed_hashes)
+        self.assertEqual(self.statuses(), [('第1页#1', 'filled')])
+
+    def test_scored_video_page_failed_playback_is_not_submitted(self):
+        self.scored_video().handle.return_value = False
+        self.assertFalse(self.run_tab())
+        self.solver.executor.submit.assert_not_called()
+        self.assertEqual(self.statuses(), [('第1页#1', 'unknown')])
 
     def test_discussion_board_needs_ai(self):
         self.handler()

@@ -37,6 +37,7 @@ REAL_METHODS = (
     '_prepare_tab_page',
     '_parse_tab_page',
     '_run_special_handlers',
+    '_submit_scored_video_page',
     '_split_page_questions',
     '_answer_record_questions',
     '_answer_normal_questions',
@@ -92,6 +93,7 @@ def solver_stub():
     solver._extract_single_answer.return_value = 'A'
     solver._find_next_question_button.return_value = None
     solver._wait_for_submit_complete.return_value = True
+    solver._has_video_page_submit_button.return_value = False
     solver._handle_confirm_dialog.return_value = False
     solver.ai_client.material_messages = []
     solver.ai_client.ask.return_value = '1. A'
@@ -373,6 +375,38 @@ class TaskCompletionTests(QuietTests):
                 self.assertEqual(solver._read_answer_analysis.call_count, 1)
                 self.assertEqual(hints, ['', 'Platform hint'])
                 self.assertEqual(tab['score'], 85)
+
+    def test_low_score_retry_clears_video_preprocess_caches_so_video_replays(self):
+        # 同会话自动重做：视频预处理缓存不清的话，_preprocess_video_if_needed 直接跳过播放，弹题不会重新出现。
+        solver = solver_stub()
+        solver.config = SimpleNamespace(answer_api_enabled=False)
+        solver._last_question_types = {m.QuestionType.VIDEO}
+        solver._read_task_score.side_effect = [0, 90]
+        solver._read_current_attempt_score.side_effect = [0, 90]
+        solver._score_is_abnormal.side_effect = lambda score: score < 80
+        solver._prepare_completed_task_redo.return_value = True
+        solver._processed_video_tabs = set()
+        solver._skipped_video_tabs = set()
+        solver._publish_processed_groups = set()
+        tab = {'id': 'task-0', 'l1_title': 'Critical thinking skill', 'display': 'Critical thinking skill',
+               'is_scored': True}
+        seen = []
+
+        def attempt(*_args):
+            if not m.AISolver._prepare_selected_low_score_redo(solver, 'Critical thinking skill'):
+                return m.AISolver._tab_failure_status(solver)
+            seen.append((set(solver._processed_video_tabs), set(solver._skipped_video_tabs),
+                         set(solver._publish_processed_groups)))
+            solver._processed_video_tabs.add('https://example.test/critical.mp4')
+            solver._skipped_video_tabs.add('https://example.test/other.mp4')
+            solver._publish_processed_groups.add('group-1')
+            return 'done'
+
+        solver._process_selected_tab.side_effect = attempt
+        with self.assertLogs(m.logger, level='WARNING'):
+            self.assertTrue(m.AISolver.process_selected_tabs(solver, [tab]))
+        self.assertEqual(seen, [(set(), set(), set()), (set(), set(), set())])
+        self.assertEqual(tab['score'], 90)
 
     def test_completed_low_score_task_uses_redo_button_and_finishes_if_unavailable(self):
         solver = solver_stub()

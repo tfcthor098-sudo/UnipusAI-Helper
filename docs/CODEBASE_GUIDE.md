@@ -109,7 +109,7 @@ UnipusAI_Helper.py (__main__)
 | 文件 | 类 | 内容 |
 | --- | --- | --- |
 | `solver.py` | `AISolver` 本体 | `__init__`、停止（`request_stop`/`_should_stop`）、驱动错误判断（`_is_fatal_driver_error`/`_is_window_closed_error`/`_is_driver_timeout_error`）、`_ensure_active_window`、`_run_tracked_tab`、题目进度跟踪 `_track_*`、`_execute_publish_question` |
-| `task_flow.py` | `TaskFlowMixin` | `process_selected_tabs`（批量处理、低分重做）、读分（`_read_task_score`、`read_task_page_score`、`_read_publish_scope_score`）、重做入口（`REDO_ENTRY_JS`、`_prepare_completed_task_redo`、`_prepare_selected_low_score_redo`；旧版播放器直接可作答页用只读的 `DIRECT_REDO_READY_JS` / `_check_direct_editable_redo_page`，不点「提交」）、`_click_directory_task`、`_process_selected_tab` |
+| `task_flow.py` | `TaskFlowMixin` | `process_selected_tabs`（批量处理、低分重做）、读分（`_read_task_score`、`read_task_page_score`、`_read_publish_scope_score`）、重做入口（`REDO_ENTRY_JS`、`_prepare_completed_task_redo`、`_prepare_selected_low_score_redo`；旧版播放器直接可作答页用只读的 `DIRECT_REDO_READY_JS` / `_check_direct_editable_redo_page`，不点「提交」；计分视频弹题页播放前没有作答控件，按「可见视频 + 页面上没有任何作答控件」放行，返回 `videoCount`）、`_click_directory_task`、`_process_selected_tab` |
 | `reading_context.py` | `ReadingContextMixin` | `_answer_chunked_fill`、阅读材料（`_load_reading_context*`、`_ensure_reading_context_for_ai`、`_load_learning_inline`）、词汇（`_vocab`、`_harvest_vocabulary`）、口语稿 `_speaking_script_for`、`_repair_questions`、写作题写入前字数核对与扩写 `_ensure_writing_length` |
 | `page_flow.py` | `PageFlowMixin` | `_process_current_tab_content`（一般播放器当前页，拆成阶段方法，见下文「一般播放器当前页的处理流程」）、`_prepare_answer`、`_extract_single_answer`、`_generate_questions_signature`、本页阅读材料 `_extract_passage` |
 | `tab_run.py` | （非 mixin） | 页面流程状态 `_TabRun`、阶段返回值 `_LOOP_CONTINUE` / `_LOOP_BREAK`；`page_flow`、`multi_block` 都从这里导入 |
@@ -151,7 +151,7 @@ UnipusAI_Helper.py (__main__)
 | `_process_tab_page` | 按顺序跑下面各阶段，返回第一个非 `None` 的结果；本页有 2 个及以上独立大题块时改走 `_process_multi_block_page`（见下文「多题组页面」） |
 | `_prepare_tab_page` | 每页开始：停止检查、中途掉到 SSO 时重新登录（每个任务最多一次）、音视频预处理 |
 | `_parse_tab_page` | 解析题目与阅读材料、题目签名去重、登记进度 |
-| `_run_special_handlers` | 内容处理器（音视频、讨论区、闪卡）与自评 |
+| `_run_special_handlers` | 内容处理器（音视频、讨论区、闪卡）与自评；视频页底部有可用「提 交」（`_has_video_page_submit_button`，与 `DIRECT_REDO_READY_JS` 同一认定）时视为计分视频弹题页，播完后 `_submit_scored_video_page` 提交并确认（「我的作业」交给专用钩子），否则按学习内容直接完成 |
 | `_split_page_questions` | 分成普通题、录音题、跳过的录音题 |
 | `_answer_record_questions` | 逐条录音（需要时先补词汇表） |
 | `_answer_normal_questions` | 普通题的入口，依次调用下面 5 个方法 |

@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import quote
 
 from selenium import webdriver
+from selenium.common.exceptions import InvalidSessionIdException
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
@@ -201,6 +202,45 @@ class RedoOutcomeTests(unittest.TestCase):
                 self.assertEqual('direct=submit:True/editable:0' in logged,
                                  isinstance(script_result, dict) and script_result['ready'] is False)
 
+    def test_unconfirmed_diagnostics_report_video_count_after_editable(self):
+        solver = self._low_score_solver()
+        solver.REDO_ENTRY_WAIT_SECONDS = 0.03
+        solver.driver = Mock()
+        solver.driver.execute_script.return_value = {
+            'ready': False, 'submitFound': True, 'editableCount': 0, 'videoCount': 1,
+            'hasQuestionShell': True, 'hasTipDetail': True}
+        solver._is_currently_on_sso = Mock(return_value=False)
+        solver._is_publish_page = Mock(return_value=False)
+
+        def scan(*_args, **_kwargs):
+            solver._last_redo_entry_diag = {'url': 'pc.html', 'iframes': 1, 'matched': 0, 'controls': []}
+            return None
+
+        solver._prepare_completed_task_redo = Mock(side_effect=scan)
+        with patch('unipus_helper.solver.task_flow.logger') as log, patch('builtins.print'):
+            self.assertFalse(solver._prepare_selected_low_score_redo('Critical thinking skill'))
+        logged = ' '.join(str(arg) for arg in log.warning.call_args.args)
+        self.assertIn('direct=submit:True/editable:0/video:1/shell:True/tip:True', logged)
+
+    def test_video_page_submit_button_check_is_false_without_driver_or_on_script_error(self):
+        solver = object.__new__(AISolver)
+        self.assertIs(solver._has_video_page_submit_button(), False)
+        solver.driver = Mock()
+        for result in (None, Mock(), {'ready': False}, {'ready': True, 'submitFound': 'yes'},
+                       {'ready': False, 'submitFound': False}):
+            with self.subTest(result=result):
+                solver.driver.execute_script.return_value = result
+                self.assertIs(solver._has_video_page_submit_button(), False)
+        solver.driver.execute_script.return_value = {'ready': False, 'submitFound': True}
+        self.assertIs(solver._has_video_page_submit_button(), True)
+        solver.driver.execute_script.assert_called_with(AISolver.DIRECT_REDO_READY_JS)
+        solver.driver.execute_script.side_effect = RuntimeError('boom')
+        self.assertIs(solver._has_video_page_submit_button(), False)
+        # 超时/断连不能吞掉，交给上层熔断
+        solver.driver.execute_script.side_effect = InvalidSessionIdException('session deleted')
+        with self.assertRaises(InvalidSessionIdException):
+            solver._has_video_page_submit_button()
+
     def test_direct_check_without_driver_or_with_script_error_returns_none(self):
         solver = object.__new__(AISolver)
         self.assertIsNone(solver._check_direct_editable_redo_page())
@@ -371,6 +411,78 @@ class RedoControlsBrowserTests(unittest.TestCase):
             '<div class="layout-container"><textarea id="essay"></textarea></div>'
             '<div class="ant-modal"><button type="submit" id="modal-submit">提交</button></div>',
             expected=False)
+
+    # ---- 旧版播放器计分视频弹题页（Unit 2 · Critical thinking skill，2026-12-15 日志）----
+    # 播放前只有视频，题目播放中才以 .popupBox 弹出；页面上还挂着「我知道了」系统提示弹窗。
+    VIDEO_BODY = '<div class="layoutBody-container"><div class="video-box"><video id="video"></video></div></div>'
+    INFO_MODAL = ('<div class="ant-modal"><div class="ant-modal-confirm-btns">'
+                  '<button class="ant-btn ant-btn-primary system-info-cloud-ok-button" id="ok">我知道了</button>'
+                  '</div></div>')
+
+    def test_explorationpc_scored_video_popup_page_is_ready_without_clicking_anything(self):
+        solver = self.check_direct_redo(self.TIP_DETAIL + self.VIDEO_BODY + self.SUBMIT_BAR + self.INFO_MODAL,
+                                        expected=True)
+        direct = solver._check_direct_editable_redo_page()
+        self.assertEqual(direct['editableCount'], 0)
+        self.assertGreater(direct['videoCount'], 0)
+        self.assertIs(solver._has_video_page_submit_button(), True)
+        self.assertEqual(self.driver.execute_script('return window.clicked;'), [])
+
+    def test_explorationpc_video_pages_without_usable_page_submit_are_not_direct_editable(self):
+        for body in (
+            # 普通不计分纯视频页（Viewing）：没有提交按钮
+            self.TIP_DETAIL + self.VIDEO_BODY,
+            # 提交按钮禁用
+            self.TIP_DETAIL + self.VIDEO_BODY
+            + '<div class="course-page-buttons"><a class="btn disabled" id="submit">提 交</a></div>',
+            # 只有弹窗里的视频
+            self.TIP_DETAIL + '<div class="ant-modal"><video id="modal-video"></video></div>' + self.SUBMIT_BAR,
+            # 视频 + 只读/禁用的作答控件：已交卷的结果页，不能因为有视频就放行
+            self.TIP_DETAIL + self.VIDEO_BODY
+            + '<div class="layout-container"><textarea readonly>old</textarea>'
+            '<input type="radio" disabled></div>' + self.SUBMIT_BAR,
+        ):
+            with self.subTest(body=body):
+                self.check_direct_redo(body, expected=False)
+
+    def test_video_left_at_end_by_previous_attempt_restarts_from_beginning(self):
+        # 平台记住上次进度：重做时视频停在结尾，直接 play() 会瞬间结束，中间的弹题都不出现。
+        from unipus_helper.content_handlers import VideoHandler
+        for ended, current, expected_start in (('true', 30, 0), ('false', 29, 0), ('false', 12, 12)):
+            with self.subTest(ended=ended, current=current):
+                html = f'''<!doctype html><video id="video"></video><script>
+                const v = document.getElementById('video');
+                window.fake = {{ended: {ended}, currentTime: {current}, startedAt: null}};
+                Object.defineProperty(v, 'ended', {{get: () => window.fake.ended}});
+                Object.defineProperty(v, 'duration', {{get: () => 30}});
+                Object.defineProperty(v, 'currentTime', {{
+                    get: () => window.fake.currentTime, set: value => {{ window.fake.currentTime = value; }}}});
+                v.play = () => {{ window.fake.startedAt = window.fake.currentTime; return Promise.resolve(); }};
+                </script>'''
+                self.driver.get('data:text/html;charset=utf-8,' + quote(html))
+                handler = object.__new__(VideoHandler)
+                handler.driver = self.driver
+                handler.stop_requested = threading.Event()
+                with patch.object(VideoHandler, '_wait_for_video_complete', return_value=True), \
+                        patch('builtins.print'):
+                    self.assertTrue(handler._play_video(30))
+                self.assertEqual(self.driver.execute_script('return window.fake.startedAt;'), expected_start)
+
+    def test_video_page_submit_button_check_matches_page_submit_only(self):
+        solver = object.__new__(AISolver)
+        solver.driver = self.driver
+        for body, expected in (
+            (self.VIDEO_BODY + self.SUBMIT_BAR, True),
+            (self.VIDEO_BODY, False),
+            (self.VIDEO_BODY + '<div class="course-page-buttons"><a class="btn disabled">提 交</a></div>', False),
+            (self.VIDEO_BODY + '<div class="ant-modal"><button type="submit">提交</button></div>', False),
+            (self.VIDEO_BODY + '<div class="course-page-buttons"><a class="btn">继续学习</a></div>', False),
+        ):
+            with self.subTest(body=body):
+                html = '<!doctype html><meta charset="utf-8">' + re.sub(
+                    r'[^\x00-\x7f]', lambda match: f'&#{ord(match.group())};', body)
+                self.driver.get('data:text/html;charset=utf-8,' + quote(html))
+                self.assertIs(solver._has_video_page_submit_button(), expected)
 
 if __name__ == '__main__':
     unittest.main()

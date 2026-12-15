@@ -224,6 +224,9 @@ class PageFlowMixin:
                     if q.q_type == QuestionType.SELF_CHECK:
                         run.self_check_handled = True
                         run.note(q, 'filled', '已执行勾选，等待提交确认。')
+                    # 测试桩 MagicMock(spec=AISolver) 会返回 MagicMock，只认恰为 True。
+                    if q.q_type == QuestionType.VIDEO and self._has_video_page_submit_button() is True:
+                        return self._submit_scored_video_page(run, q)
                     if q.q_type in [QuestionType.VOCABULARY_FLASHCARD, QuestionType.VIDEO]:
                         run.note(q, 'done', '学习内容处理完成（不需要答题提交）。')
                         print(f"    特殊内容处理完成")
@@ -236,6 +239,39 @@ class PageFlowMixin:
                         return True
                     break
         return None
+
+    def _has_video_page_submit_button(self) -> bool:
+        """视频页底部有可用的页面「提 交」按钮（旧版播放器的计分视频弹题页）时返回 True；只读，不点击。
+
+        和低分重做的「直接可作答」检测共用同一段脚本，提交按钮的认定（选择器、文案、禁用态、弹窗内不算）完全一致；
+        没有浏览器或脚本出错时返回 False，超时/断连照常上抛。
+        """
+        direct = self._check_direct_editable_redo_page()
+        return isinstance(direct, dict) and direct.get('submitFound') is True
+
+    def _submit_scored_video_page(self, run: _TabRun, q: Question):
+        """计分视频弹题页：视频播完、弹题答完后还要点页面「提 交」，平台才记录本次作答和成绩。"""
+        submit_override = getattr(self, '_page_submit_override', None)
+        if callable(submit_override):
+            # 「我的作业」只能提交一次：交给专用钩子（目前只检查题卡、留给用户手动提交）。
+            result = submit_override()
+            if result == MANUAL_SUBMIT:
+                run.note(q, 'filled', '视频已播完，等待手动提交。')
+                self._last_tab_outcome = MANUAL_SUBMIT
+                return False
+            submitted = bool(result)
+        else:
+            _dismiss_known_info_overlays(self.driver)
+            _install_submit_network_hook(self.driver)
+            submitted = bool(self.executor.submit()) and bool(self._wait_for_submit_complete())
+        if not submitted:
+            run.note(q, 'filled', '视频已播完，未确认提交。')
+            self._last_tab_outcome = 'error'
+            return False
+        run.note(q, 'done', '视频播放并提交完成。')
+        print("    视频页面已提交完成")
+        self.processed_hashes.add(run.content_hash)
+        return True
 
     def _split_page_questions(self, run: _TabRun):
         """分出需要作答的题、录音题和按设置跳过的录音题。"""

@@ -11,6 +11,7 @@ from unipus_helper.app_runtime import logger
 from unipus_helper.web_helper import is_driver_unrecoverable_error, pause_popup_watcher
 from unipus_helper.question_models import QuestionType
 from unipus_helper.page_scripts import SKIP_ASR_TITLE_KEYWORDS, find_record_buttons
+from unipus_helper.page_waits import _dismiss_known_info_overlays
 from unipus_helper.parser_strategies import AudioStrategy
 
 
@@ -355,6 +356,8 @@ class MediaMixin:
                 if injected['done'] and on_transcript:
                     on_transcript(transcript)
 
+            # 先关掉「我知道了」系统提示弹窗（只点固定的两种按钮，不碰视频弹题），以免挡住播放器。
+            _dismiss_known_info_overlays(self.driver)
             completed = self.video_handler._play_video_and_handle_popups(
                 on_transcript=_inject_transcript_then_notify)
 
