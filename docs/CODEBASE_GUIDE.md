@@ -67,7 +67,7 @@ UnipusAI_Helper.py (__main__)
 | `unipus_helper/page_scripts.py` | 注入课程页面的 JS 常量与页面元素小工具：`BACKGROUND_GUARD_JS`、`RECORD_MIC_BOOTSTRAP_JS`/`RECORD_MIC_JS`、下拉菜单（`find_dropdown_triggers`、`_resolve_dropdown_trigger`、`_open_dropdown_for_trigger`、`_find_visible_dropdown_menus`、`_dismiss_open_dropdowns`、`_visible_dropdown_options`、现场快照 `DROPDOWN_DIAGNOSE_JS`）、选中态/可见性（`_is_selected_css_classes`、`_is_element_visible`）、词汇卡 `VOCAB_*_JS`、录音按钮与状态（`find_record_buttons`、`RECORD_*_JS`、`ORAL_ALOUD_STATE_JS`）、`PAGE_SCORE_JS` | 后台可见性守卫、录音麦克风注入、下拉菜单打不开/选不中、录音按钮找不到、页面得分读取 |
 | `unipus_helper/question_models.py` | 题目数据模型 `QuestionType`、`Option`、`Question` | 新增题型、题目字段 |
 | `unipus_helper/text_rules.py` | 纯文本规则：中文提示（`extract_cjk_hints`、`blank_cjk_hints`）、表达库题 `is_expression_bank_question`、半句翻译（`partial_translation_blanks`、`trim_partial_translation_answer`）、连线题序号清理 `link_label`、重做按钮文字（`REDO_LABELS`、`_is_redo_label`） | 提示/翻译题答案裁剪、重做按钮文字识别 |
-| `unipus_helper/question_parser.py` | 一般播放器解析入口 `QuestionParser`（`strategies` 顺序、`parse_all()` 容器筛选）；基类 `QuestionParserStrategy` 在 `parser_base.py` | 题目识别错类型、漏题、重复题 |
+| `unipus_helper/question_parser.py` | 一般播放器解析入口 `QuestionParser`（`strategies` 顺序、`parse_all()`、容器查找步骤表 `CONTAINER_STEPS`）；基类 `QuestionParserStrategy` 在 `parser_base.py` | 题目识别错类型、漏题、重复题 |
 | `unipus_helper/parser_strategies/` | 各题型 `*Strategy`（`can_parse()`/`parse()`），按题型分子模块，见下文「解析策略分布」；`from unipus_helper.parser_strategies import XxxStrategy` 照常可用 | 某一题型解析错误 |
 | `unipus_helper/prompt_builder.py` | `PromptBuilder`：按题型组织发给模型的提示词 | AI 答案格式或内容不对 |
 | `unipus_helper/writing_rules.py` | 写作题规则：`writing_requirement` / `question_writing_requirement`（是否写作题、要多少词）、`extract_word_range`、`count_english_words`、`strip_markdown`、`WORD_HINT_PATTERN` | 写作题字数不够、提交内容带 Markdown 星号 |
@@ -197,6 +197,32 @@ UnipusAI_Helper.py (__main__)
   - `executor/` 下有 mixin 没接到 `AnswerExecutor` 上；
   - mixin 模块里写了 `AnswerExecutor`。
 
+## 题目容器查找步骤表（`QuestionParser._find_containers`）
+
+`parse_all()` / `parse_block()` 先用 `_find_containers(root)` 找出题目容器，再逐个交给 `strategies` 解析。它按 `QuestionParser.CONTAINER_STEPS` 的顺序一步步找，**第一步找到就返回**，所以顺序就是优先级（2026-12-15 整理方案 05 第 5 项从一长串 if 拆成步骤表，行为不变）。整页解析（`root is None`）时先检查讨论板，是讨论板就直接返回空列表。
+
+| 顺序 | 步骤（方法 `_containers_<步骤>`） | 找什么 | 备注 |
+| --- | --- | --- | --- |
+| 1 | `role_play` | 带 `.role-play-wrapper` 的 `.layoutBody-container` | 不打印 |
+| 2 | `vocab_read_aloud` | `VOCAB_READ_ALOUD_SELECTOR` | |
+| 3 | `oral_aloud` | 带朗读按钮的 `.p-oral-aloud` | |
+| 4 | `video_dub` | `.question-video-dub-pc` | |
+| 5 | `record` | `_find_record_containers` | 整页时无参调用 |
+| 6 | `checklist` | 含「got it」、表格和勾选图标的自评清单 | |
+| 7 | `reading` | `_find_reading_question_containers`（共享材料的阅读问答） | 整页时无参调用 |
+| 8 | `sequence` | 带排序控件的 `.question-common-abs-reply` | |
+| 9 | `choice` | 独立选择题的 `.question-common-abs-reply` | **≥2 道才返回**，只有 1 道时交给后面 |
+| 10 | `banked_cloze` | 有选项也有空的 `.layoutBody-container.has-material.has-reply` | 按块时先 `safe_find_elements(parent=root)`，找不到再退回 `_scoped_candidates` |
+| 11 | `self_check` | 含「got it」和表格的 Self-check 勾选 | |
+| 12 | `pure_video` | 视频容器 | 只返回第一个**没有题目控件**的 |
+| 13 | `layout_container` | 有作答控件（含可见下拉）的 `.layout-container` | |
+| 14 | `fallback` | `.layoutBody-container` / `.layout-reply-container` / `.reply-wrap` | |
+| 15 | `reply_fallback` | 带 `textarea` 或填空输入的 `.question-common-abs-reply` | |
+
+- **加新题型**：写一个 `_containers_xxx(self, root) -> List`（找不到返回 `[]`），在表里插一行，并想清楚要排在哪一步前面，否则会被前面的步骤截走（例如混在选择题页面里的新控件要排在 `choice` 前面）。
+- 每步的打印文字（如「找到 N 道独立选择题」）是日志排查的依据，写在表的第三列，不要随手改。
+- `tests/test_find_containers_steps.py` 固定了表的顺序和几步自带的条件：改顺序要同时更新测试里的 `EXPECTED_ORDER` 和上表。
+
 ## 解析策略分布（`unipus_helper/parser_strategies/`）
 
 2026-12-14 整理方案 01 的 4.4 把原来的 `parser_strategies.py` 按题型原样拆成包。包的 `__init__.py` 重新导出全部 23 个类，并写了 `__all__`，所以 `question_parser.py`、`solver/media.py`、主模块的导入都没改。解析的优先顺序仍由 `QuestionParser.strategies` 决定，与类在哪个文件无关。
@@ -236,7 +262,7 @@ UnipusAI_Helper.py (__main__)
 | 浏览器打不开、登录失败、登录后未就绪 | 账号管理页「登录该账号」-> `WorkbenchController.login_account()` -> `UCampusBot.activate_account()`（`unipus_helper/ucampus_bot.py`）-> `UCampusBot._ensure_environment()` / `_create_driver()` / `_login()` -> `unipus_helper/browser.py` -> 环境检查；再看日志里的 Selenium 错误 |
 | 扫描不到课程、漏任务、重复任务 | `unipus_helper/course_catalog.py` 的 `scan_tasks()`、`_scan_course_directory()`、单元选择逻辑 -> 页面路由与 DOM 选择器 -> `unipus_helper/workbench_controller.py` 的扫描结果装载 |
 | 任务状态、计分、成绩显示错误 | `unipus_helper/task_grading.py` 的记录匹配与汇总 -> `course_catalog.py` 的数据采集 -> `WorkbenchController.snapshot()` -> `NativeBridge.refresh()` |
-| 某题识别错类型、漏识别或识别出重复题 | 先确定播放器类型；一般页面检查 `QuestionParser.strategies` 顺序及对应策略的 `can_parse()` / `parse()`，再看 `parse_all()` 的容器筛选；发布型页面检查 `PublishQuestionParser` 的题组和题型解析 |
+| 某题识别错类型、漏识别或识别出重复题 | 先确定播放器类型；一般页面检查 `QuestionParser.strategies` 顺序及对应策略的 `can_parse()` / `parse()`，再看 `_find_containers` 的步骤表（见「题目容器查找步骤表」）；发布型页面检查 `PublishQuestionParser` 的题组和题型解析 |
 | AI 答案内容不对或缺少材料上下文 | `PromptBuilder` 的题型构造 -> `OpenAICompatibleClient.ask()` -> `AISolver` 的阅读/音视频上下文准备与官方答案回退选择 |
 | 答案正确但网页没有正确填入 | 一般页面看 `AnswerExecutor.execute()` 和对应 `_fill_*()`（`unipus_helper/executor/` 下按题型分文件）；发布型页面看 `PublishAnswerExecutor` 对应填答方法；重点确认 `Question` 中的 DOM 元素、选项字母与空位顺序 |
 | 已填答但提交失败/未确认完成 | 对应播放器执行器的提交方法 -> `AISolver._wait_for_submit_complete()`（`solver/submit_wait.py`）、页面变化/提交确认逻辑；结合日志确认是按钮、异步评分还是网络状态问题 |

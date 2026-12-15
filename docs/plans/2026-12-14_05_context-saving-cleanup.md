@@ -15,7 +15,7 @@
 | 2 | 三、交接 README 瘦身（**2026-12-15 已完成**；170 → 80 行，原快照段在 `docs/handoff/archive/README_snapshot_2026-12-14.md`） | 只改文档 | 无 | 否 |
 | 3 | 一、AI 上下文隔离收进 `ai_client`（**2026-12-15 已完成**，见 [../handoff/2026-12-15_01_ai-context-isolation.md](../handoff/2026-12-15_01_ai-context-isolation.md)） | 改代码（小） | 低 | 是 |
 | 4 | 二、拆分 `page_flow.py`（**2026-12-15 已完成**，见 [../handoff/2026-12-15_02_split-page-flow.md](../handoff/2026-12-15_02_split-page-flow.md)） | 纯搬家 | 低～中 | 是 |
-| 5 | 五、`_find_containers` 改成步骤表 | 重构 | 中 | 是 |
+| 5 | 五、`_find_containers` 改成步骤表（**2026-12-15 已完成**，见 [../handoff/2026-12-15_03_find-containers-steps.md](../handoff/2026-12-15_03_find-containers-steps.md)；本方案全部完成） | 重构 | 中 | 是 |
 
 先做 1、2：零风险，而且之后每次开新对话都受益。3 做完后再做 4，因为 4 要搬的代码里就有 3 改过的 `_answer_question_block`，先做 3 可以少搬一次。
 

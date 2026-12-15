@@ -417,51 +417,78 @@ class QuestionParser:
             logger.error(f"详细错误: {error_msg}", exc_info=True)
             return False
 
+    # _find_containers 按顺序逐步找题目容器，第一步找到就返回（顺序就是优先级，前面的步骤会先截走页面）。
+    # 每项：(步骤名, 方法名, 找到后打印的说明；None 表示不打印)。方法签名 _containers_xxx(self, root) -> List，
+    # 返回空列表表示交给下一步；root 为 None 是整页解析，否则只在这个大题块里找。
+    # 新增题型时在表里插一行，并想清楚它必须排在哪一步之前（例如「独立选择题」要求 ≥2 个才返回）。
+    CONTAINER_STEPS = (
+        ('role_play', '_containers_role_play', None),
+        ('vocab_read_aloud', '_containers_vocab_read_aloud', '找到 {n} 个词汇跟读页'),
+        ('oral_aloud', '_containers_oral_aloud', '找到 {n} 个段落朗读题'),
+        ('video_dub', '_containers_video_dub', '找到 {n} 个视频配音题'),
+        ('record', '_containers_record', '找到 {n} 个跟读录音题容器'),
+        ('checklist', '_containers_checklist', '找到 {n} 个自评清单容器'),
+        ('reading', '_containers_reading', '找到 {n} 道阅读问答题（共享材料）'),
+        ('sequence', '_containers_sequence', '找到 {n} 道排序题'),
+        ('choice', '_containers_choice', '找到 {n} 道独立选择题'),
+        ('banked_cloze', '_containers_banked_cloze', '找到 {n} 个选词填空容器'),
+        ('self_check', '_containers_self_check', '找到 {n} 个Self-check词汇勾选容器'),
+        ('pure_video', '_containers_pure_video', '找到纯视频容器'),
+        ('layout_container', '_containers_layout_container', '找到 {n} 个有效题目容器（layout-container）'),
+        ('fallback', '_containers_fallback', '备用方案找到 {n} 个容器'),
+        ('reply_fallback', '_containers_reply_fallback', '兜底找到 {n} 个作答容器'),
+    )
+
     def _find_containers(self, root=None) -> List[Any]:
-        scope = root if root is not None else self.driver
+        """按 CONTAINER_STEPS 的顺序找本页（或本大题块）的题目容器；整页时先排除讨论板。"""
         if root is None and self._is_discussion_board_page():
             print("     检测到讨论板页面，跳过")
             return []
+        for _name, method, message in self.CONTAINER_STEPS:
+            found = getattr(self, method)(root)
+            if found:
+                if message:
+                    print(f"     {message.format(n=len(found))}")
+                return found
+        return []
 
-        role_play = [c for c in self._scoped_candidates(root, '.layoutBody-container')
-                     if c.is_displayed() and c.find_elements(By.CSS_SELECTOR, '.role-play-wrapper')]
-        if role_play:
-            return role_play
+    def _containers_role_play(self, root) -> List[Any]:
+        return [c for c in self._scoped_candidates(root, '.layoutBody-container')
+                if c.is_displayed() and c.find_elements(By.CSS_SELECTOR, '.role-play-wrapper')]
 
+    def _containers_vocab_read_aloud(self, root) -> List[Any]:
+        scope = root if root is not None else self.driver
         try:
             vocab_containers = [c for c in scope.find_elements(
                 By.CSS_SELECTOR, VOCAB_READ_ALOUD_SELECTOR) if c.is_displayed()]
         except Exception:
             vocab_containers = []
-        if vocab_containers:
-            print(f"     找到 {len(vocab_containers)} 个词汇跟读页")
-            return vocab_containers
+        return vocab_containers
 
+    def _containers_oral_aloud(self, root) -> List[Any]:
+        scope = root if root is not None else self.driver
         try:
             aloud_containers = [c for c in scope.find_elements(
                 By.CSS_SELECTOR, '.p-oral-aloud') if c.is_displayed()
                 and c.find_elements(By.CSS_SELECTOR, '.p-oral-aloud-button')]
         except Exception:
             aloud_containers = []
-        if aloud_containers:
-            print(f"     找到 {len(aloud_containers)} 个段落朗读题")
-            return aloud_containers
+        return aloud_containers
 
+    def _containers_video_dub(self, root) -> List[Any]:
+        scope = root if root is not None else self.driver
         try:
             dub_containers = [c for c in scope.find_elements(
                 By.CSS_SELECTOR, '.question-video-dub-pc') if c.is_displayed()]
         except Exception:
             dub_containers = []
-        if dub_containers:
-            print(f"     找到 {len(dub_containers)} 个视频配音题")
-            return dub_containers
+        return dub_containers
 
-        record_containers = self._find_record_containers() if root is None \
+    def _containers_record(self, root) -> List[Any]:
+        return self._find_record_containers() if root is None \
             else self._find_record_containers(root)
-        if record_containers:
-            print(f"     找到 {len(record_containers)} 个跟读录音题容器")
-            return record_containers
 
+    def _containers_checklist(self, root) -> List[Any]:
         checklist_containers = []
         for container in self._scoped_candidates(root, '.layoutBody-container'):
             try:
@@ -474,16 +501,14 @@ class QuestionParser:
                     checklist_containers.append(container)
             except Exception:
                 continue
-        if checklist_containers:
-            print(f"     找到 {len(checklist_containers)} 个自评清单容器")
-            return checklist_containers
+        return checklist_containers
 
-        reading_containers = self._find_reading_question_containers() if root is None \
+    def _containers_reading(self, root) -> List[Any]:
+        return self._find_reading_question_containers() if root is None \
             else self._find_reading_question_containers(root)
-        if reading_containers:
-            print(f"     找到 {len(reading_containers)} 道阅读问答题（共享材料）")
-            return reading_containers
 
+    def _containers_sequence(self, root) -> List[Any]:
+        scope = root if root is not None else self.driver
         sequence_containers = []
         for reply in scope.find_elements(By.CSS_SELECTOR, '.question-common-abs-reply'):
             try:
@@ -491,10 +516,11 @@ class QuestionParser:
                     sequence_containers.append(reply)
             except:
                 continue
-        if sequence_containers:
-            print(f"     找到 {len(sequence_containers)} 道排序题")
-            return sequence_containers
+        return sequence_containers
 
+    def _containers_choice(self, root) -> List[Any]:
+        """页面上有 ≥2 道独立选择题时才返回（只有 1 道时交给后面的步骤）。"""
+        scope = root if root is not None else self.driver
         choice_containers = scope.find_elements(
             By.CSS_SELECTOR,
             '.question-common-abs-reply > .question-common-abs-choice'
@@ -512,9 +538,11 @@ class QuestionParser:
                     pass
 
             if reply_containers:
-                print(f"     找到 {len(reply_containers)} 道独立选择题")
                 return reply_containers
+        return []
 
+    def _containers_banked_cloze(self, root) -> List[Any]:
+        """整页用 safe_find_elements；按块先 safe_find_elements(parent=root)，找不到再退回 _scoped_candidates。"""
         if root is None:
             banked_containers = WebDriverHelper.safe_find_elements(
                 self.driver,
@@ -532,11 +560,9 @@ class QuestionParser:
             has_blanks = container.find_elements(By.CSS_SELECTOR, '.fe-scoop, .comp-abs-input input')
             if has_options and has_blanks:
                 valid_banked.append(container)
+        return valid_banked
 
-        if valid_banked:
-            print(f"     找到 {len(valid_banked)} 个选词填空容器")
-            return valid_banked
-
+    def _containers_self_check(self, root) -> List[Any]:
         self_check_containers = []
         for container in self._scoped_candidates(root, '.layoutBody-container'):
             try:
@@ -546,11 +572,10 @@ class QuestionParser:
                     self_check_containers.append(container)
             except:
                 continue
+        return self_check_containers
 
-        if self_check_containers:
-            print(f"     找到 {len(self_check_containers)} 个Self-check词汇勾选容器")
-            return self_check_containers
-
+    def _containers_pure_video(self, root) -> List[Any]:
+        """只有视频、没有任何题目控件的容器（返回第一个）。"""
         video_containers = WebDriverHelper.safe_find_elements(
             self.driver,
             ['.layoutBody-container:has(video)', '.question-video-point-read', '.video-box'],
@@ -561,9 +586,10 @@ class QuestionParser:
                 has_questions = container.find_elements(By.CSS_SELECTOR,
                                                         '.question-common-abs-choice, .question-inputbox, .option, .fe-scoop')
                 if not has_questions:
-                    print(f"     找到纯视频容器")
                     return [container]
+        return []
 
+    def _containers_layout_container(self, root) -> List[Any]:
         containers = self._scoped_candidates(root, '.layout-container')
         valid_containers = []
         for c in containers:
@@ -580,20 +606,17 @@ class QuestionParser:
                     valid_containers.append(c)
             except:
                 continue
+        return valid_containers
 
-        if valid_containers:
-            print(f"     找到 {len(valid_containers)} 个有效题目容器（layout-container）")
-            return valid_containers
-
-        fallback = WebDriverHelper.safe_find_elements(
+    def _containers_fallback(self, root) -> List[Any]:
+        return WebDriverHelper.safe_find_elements(
             self.driver,
             ['.layoutBody-container', '.layout-reply-container', '.reply-wrap'],
             parent=root,
         )
-        if fallback:
-            print(f"     备用方案找到 {len(fallback)} 个容器")
-            return fallback
 
+    def _containers_reply_fallback(self, root) -> List[Any]:
+        scope = root if root is not None else self.driver
         reply_fallback = []
         for reply in scope.find_elements(By.CSS_SELECTOR, '.question-common-abs-reply'):
             try:
@@ -603,11 +626,7 @@ class QuestionParser:
                     reply_fallback.append(reply)
             except Exception:
                 continue
-        if reply_fallback:
-            print(f"     兜底找到 {len(reply_fallback)} 个作答容器")
-            return reply_fallback
-
-        return []
+        return reply_fallback
 
     def _find_record_containers(self, root=None) -> List[Any]:
         buttons = find_record_buttons(self.driver) if root is None else find_record_buttons(self.driver, scope=root)
