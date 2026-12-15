@@ -7,15 +7,35 @@ import hashlib
 import random
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional
 
 from openai import OpenAI
 
 from unipus_helper import app_runtime
 from unipus_helper.app_runtime import Config, logger
 
+# 阅读材料消息的标签：_add_context_if_new 写成「【阅读材料 N】」，isolated_context 靠它区分阅读材料和音视频转写。
+READING_LABEL = "阅读材料"
+
+
+def _context_hash(content: str) -> str:
+    """材料去重用的哈希（md5 前 16 位），accumulated_passages 里存的就是它。"""
+    return hashlib.md5(content.encode()).hexdigest()[:16]
+
 
 class OpenAICompatibleClient:
+    """模型请求与材料上下文。
+
+    上下文是三个字段：material_messages（材料消息对，user + assistant）、accumulated_passages（材料哈希）、
+    conversation_history（对话历史）。
+
+    约束：material_messages 只能原地修改（append / materials[:] = ...），不能重新赋值。下面两处用 `is` 判断上下文是否换过，
+    换成新列表会被当成换了上下文：
+    - solver/media.py 的 _preprocess_audio_if_needed（_processed_audio_context）：清空已转写记录，重复转写音频；
+    - solver/reading_context.py 的阅读原文加载（_loaded_reading_context）：重复加载隔壁原文。
+    只有 force_reset（换章节）有意换新对象。要临时隔离上下文，用 isolated_context。
+    """
 
     SYSTEM_PROMPT = """你是一个专业的英语教学助手，擅长分析英语题目。
 请根据题目要求给出准确答案，注意区分不同题型：
@@ -66,7 +86,7 @@ class OpenAICompatibleClient:
         print(f" 强制重置章节: {chapter_id[:50]}")
 
     def add_passage_if_new(self, passage: str) -> bool:
-        return self._add_context_if_new(passage, "阅读材料", "材料")
+        return self._add_context_if_new(passage, READING_LABEL, "材料")
 
     def add_audio_transcript_if_new(self, transcript: str) -> bool:
         return self._add_context_if_new(transcript, "听力音频转写", "音频转写")
@@ -75,16 +95,16 @@ class OpenAICompatibleClient:
         return self._add_context_if_new(transcript, "视频转写", "视频转写")
 
     def _add_context_if_new(self, content: str, label: str, ack_label: str) -> bool:
-        if not content or not content.strip() or (label == '阅读材料' and len(content) < 50):
+        if not content or not content.strip() or (label == READING_LABEL and len(content) < 50):
             return False
 
-        passage_hash = hashlib.md5(content.encode()).hexdigest()[:16]
+        passage_hash = _context_hash(content)
 
         if passage_hash in self.accumulated_passages:
             print(f"    {ack_label}已存在，跳过")
             return False
 
-        if label == '阅读材料':
+        if label == READING_LABEL:
             pause = getattr(self, 'reading_pause', None)
             if pause is not None and not pause(content):
                 return False
@@ -104,6 +124,49 @@ class OpenAICompatibleClient:
 
         print(f"    新增{ack_label}（{len(content)}字符），当前共{len(self.accumulated_passages)}份上下文")
         return True
+
+    @contextmanager
+    def isolated_context(self, passage: str = "", *, inject: bool = True) -> Iterator[None]:
+        """在一段隔离的上下文里作答（多题组页面逐块作答用）。
+
+        进入：对话历史清空；passage 非空时原地清空材料和材料哈希，再注入这篇文章（inject=False 时只清空、不注入，
+        用于题干已内嵌全文的题）；passage 为空时保留外层材料（例如外层的音视频转写）。
+        退出（含异常）：恢复外层材料、材料哈希和对话历史；块内新增的音视频转写保留，块内新增的阅读材料不带出去。
+        material_messages 全程原地修改，列表对象不变（原因见类说明）。
+        """
+        materials = self.material_messages
+        base_materials = list(materials)
+        base_passages = set(self.accumulated_passages or ())
+        base_history = list(self.conversation_history or [])
+        passage_hash = _context_hash(passage) if passage else ""
+        start_len = len(materials)
+        start_passages = set(base_passages)
+        try:
+            self.conversation_history = []
+            if passage:
+                materials[:] = []
+                self.accumulated_passages = set()
+                if inject:
+                    self.add_passage_if_new(passage)
+                start_len = len(materials)
+                start_passages = set(self.accumulated_passages or ())
+            yield
+        finally:
+            current = self.material_messages
+            added = list(current[start_len:]) if isinstance(current, list) else []
+            kept = []
+            for index in range(0, len(added), 2):
+                message = added[index]
+                content = message.get('content', '') if isinstance(message, dict) else ''
+                if str(content).startswith(f'【{READING_LABEL}'):
+                    continue
+                kept.extend(added[index:index + 2])
+            new_hashes = set(self.accumulated_passages or ()) - start_passages
+            new_hashes.discard(passage_hash)
+            if isinstance(current, list):
+                current[:] = base_materials + kept
+            self.accumulated_passages = base_passages | new_hashes
+            self.conversation_history = base_history
 
     @staticmethod
     def _is_image_unsupported_error(exc: Exception) -> bool:

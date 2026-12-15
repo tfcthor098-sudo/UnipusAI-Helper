@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import io
 import os
 import tempfile
@@ -18,6 +17,7 @@ from unittest.mock import MagicMock
 from urllib.parse import quote
 
 import UnipusAI_Helper as m
+from unipus_helper.ai_client import OpenAICompatibleClient
 from unipus_helper.question_parser import QuestionParser
 from unipus_helper.solver.page_flow import PageFlowMixin, _block_directions, _passage_embedded
 from test_task_safety import QuietTests, solver_stub
@@ -30,25 +30,13 @@ LEADERSHIP = ('Leadership is about listening before deciding anything. ' * 6).st
 TRANSCRIPT = '【听力音频转写 1】\n\nConversation one transcript.\n\n请理解以上内容，等待后续问题。'
 
 
-class FakeAI:
-    """只模拟页面流程用到的材料/对话接口；ask 时记下当时的材料和对话历史。"""
+class FakeAI(OpenAICompatibleClient):
+    """真实的材料/对话上下文（含 isolated_context），只替换 ask：记下当时的材料和对话历史，不发请求。"""
 
-    def __init__(self, materials=None, passages=None):
+    def __init__(self):
+        super().__init__(SimpleNamespace())  # 空配置：enabled=False，不建 OpenAI 客户端
         self.enabled = True
-        self.material_messages = list(materials or [])
-        self.accumulated_passages = set(passages or ())
-        self.conversation_history = []
         self.asks = []
-
-    def add_passage_if_new(self, passage):
-        digest = hashlib.md5(passage.encode()).hexdigest()[:16]
-        if digest in self.accumulated_passages:
-            return False
-        self.accumulated_passages.add(digest)
-        index = len(self.accumulated_passages)
-        self.material_messages.append({'role': 'user', 'content': f'【阅读材料 {index}】\n\n{passage}'})
-        self.material_messages.append({'role': 'assistant', 'content': f'我已理解材料 {index}。'})
-        return True
 
     def add_transcript(self, text, digest):
         self.accumulated_passages.add(digest)

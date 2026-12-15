@@ -520,50 +520,19 @@ class PageFlowMixin:
         return label if isinstance(label, str) and label else f"第{index}大题"
 
     def _answer_question_block(self, block_run: _TabRun, block):
-        """作答一个大题块：只给 AI 本块的阅读材料（没有文字材料时保留外层音视频转写），对话历史与其他块隔离。"""
+        """作答一个大题块：只给 AI 本块的阅读材料（没有文字材料时保留外层音视频转写），对话历史与其他块隔离。
+        隔离与恢复规则见 OpenAICompatibleClient.isolated_context。"""
         block_passage = self._extract_passage(root=block)
         if block_passage and not self._wait_for_reading_passage(block_passage):
             return False
-        ai_client = self.ai_client
-        materials = ai_client.material_messages
-        base_materials = list(materials)
-        base_passages = set(getattr(ai_client, 'accumulated_passages', None) or ())
-        base_history = list(getattr(ai_client, 'conversation_history', None) or [])
-        passage_hash = hashlib.md5(block_passage.encode()).hexdigest()[:16] if block_passage else ""
-        start_len = len(materials)
-        start_passages = set(base_passages)
-        try:
-            ai_client.conversation_history = []
-            if block_passage:
-                # 原地清空（不换列表对象），音频预处理按列表对象判断是否已转写过，换对象会重复转写。
-                materials[:] = []
-                ai_client.accumulated_passages = set()
-                if not _passage_embedded(block_passage, block_run.questions):
-                    ai_client.add_passage_if_new(block_passage)
-                start_len = len(materials)
-                start_passages = set(ai_client.accumulated_passages or ())
+        inject = not _passage_embedded(block_passage, block_run.questions)
+        with self.ai_client.isolated_context(block_passage, inject=inject):
             for phase in (self._run_special_handlers, self._split_page_questions,
                           self._answer_record_questions, self._answer_normal_questions):
                 step = phase(block_run)
                 if step is not None:
                     return step
             return None
-        finally:
-            current = ai_client.material_messages
-            added = list(current[start_len:]) if isinstance(current, list) else []
-            kept = []
-            for index in range(0, len(added), 2):
-                message = added[index]
-                content = message.get('content', '') if isinstance(message, dict) else ''
-                if str(content).startswith('【阅读材料'):
-                    continue
-                kept.extend(added[index:index + 2])
-            new_hashes = set(getattr(ai_client, 'accumulated_passages', None) or ()) - start_passages
-            new_hashes.discard(passage_hash)
-            if isinstance(current, list):
-                current[:] = base_materials + kept
-            ai_client.accumulated_passages = base_passages | new_hashes
-            ai_client.conversation_history = base_history
 
     def _prepare_tab_page(self, run: _TabRun):
         """每页开始：停止、中途掉到 SSO 时重新登录（每个任务最多一次）、音视频预处理。"""

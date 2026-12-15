@@ -31,7 +31,7 @@ UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，�
 
 - **浏览器命令超时/断连**：判定统一用 `web_helper.py` 的 `is_driver_timeout_error` / `is_fatal_driver_error` / `is_driver_unrecoverable_error`；宽泛 `except` 遇到这类异常要 `raise_if_unrecoverable(exc)` 上抛，交给 `process_selected_tabs` 熔断，不能吞掉重试。
 - **截图会卡死最小化的浏览器**：任何截图（CDP `Page.captureScreenshot`、`element.screenshot_as_png`）都要包在 `pause_popup_watcher(driver)` + `window_guard.allow_capture(driver)` 里。
-- **AI 上下文 `material_messages` 只能原地修改**（`materials[:] = ...`，不能重新赋值）：`solver/media.py` 约第 214 行、`solver/reading_context.py` 约第 301 行用 `is` 判断上下文是否换过，换成新列表会重复转写音频、重复加载原文。`ai_client.force_reset`（换章节）是唯一有意换新对象的地方。
+- **临时隔离 AI 上下文用 `ai_client.isolated_context(passage, inject=...)`**，不要自己读写 `material_messages` / `accumulated_passages` / `conversation_history`。`material_messages` 只能原地修改：`solver/media.py` 约第 214 行、`solver/reading_context.py` 约第 301 行用 `is` 判断上下文是否换过，换成新列表会重复转写音频、重复加载原文；只有 `force_reset`（换章节）有意换新对象。
 - **配置热更新**：`ConfigEditor._apply_saved` → `WorkbenchController.apply_config` → `UCampusBot.apply_config` / `AISolver.apply_config` → 各组件 `apply_config`。组件在 `__init__` 里缓存了派生值（客户端、间隔、开关）的，新增配置项时要在 `apply_config` 里同步；`bot.config` 的 `username`/`password` 是当前登录账号，热更新必须保留。
 - **调试开关**：代码里一律读 `app_runtime.DEBUG_MODE`（由 `Config.from_json`/`from_dict` 改写）；`from ... import DEBUG_MODE` 只是快照。
 - **`AISolver` 名字注入**：mixin 方法体里的 `AISolver.xxx` 靠模块级占位 + `solver.py` 末尾赋值，测试里替换名字类的 patch 要打到调用方所在的 mixin 模块；solver 等子模块不得 `import UnipusAI_Helper`。细节见下文「AISolver 方法分布」末尾。
@@ -71,7 +71,7 @@ UnipusAI_Helper.py (__main__)
 | `unipus_helper/parser_strategies/` | 各题型 `*Strategy`（`can_parse()`/`parse()`），按题型分子模块，见下文「解析策略分布」；`from unipus_helper.parser_strategies import XxxStrategy` 照常可用 | 某一题型解析错误 |
 | `unipus_helper/prompt_builder.py` | `PromptBuilder`：按题型组织发给模型的提示词 | AI 答案格式或内容不对 |
 | `unipus_helper/writing_rules.py` | 写作题规则：`writing_requirement` / `question_writing_requirement`（是否写作题、要多少词）、`extract_word_range`、`count_english_words`、`strip_markdown`、`WORD_HINT_PATTERN` | 写作题字数不够、提交内容带 Markdown 星号 |
-| `unipus_helper/ai_client.py` | `OpenAICompatibleClient`：模型请求、材料上下文、重试 | 模型请求失败、上下文丢失 |
+| `unipus_helper/ai_client.py` | `OpenAICompatibleClient`：模型请求、材料上下文、重试；临时隔离上下文 `isolated_context`，阅读材料标签 `READING_LABEL` | 模型请求失败、上下文丢失 |
 | `unipus_helper/tts.py` | `TTSEngine`、`SAPI_TTS_SCRIPT`：录音题用的文本转语音 | TTS 合成失败、声音选择 |
 | `unipus_helper/vocabulary.py` | `VocabularyStore`、`_similarity`：词汇题本地词表 | 词汇题匹配 |
 | `unipus_helper/answer_executor.py` | 一般播放器答题执行器 `AnswerExecutor` 本体：`execute()` 按题型分派、按题号截取答案、答案文本清理、提交按钮判断与 `submit()`、通用答案解析；以及 `mark_whole_text_answer` | 答案切分不对、提交按钮找不到 |
@@ -163,7 +163,7 @@ UnipusAI_Helper.py (__main__)
 **多题组页面**（「我的作业」整卷 `unipus-test-layout`：`.question-wrap` 下平铺多个 `.question-basic.question-abs-question`，各有自己的指示、材料和题型；2026-12-14 方案 04）：
 
 - `QuestionParser.find_question_blocks()` 找出大题块（不足 2 个返回 `[]`，走上表原路径）；兜底认多个顶层 `.layout-container`，但要求页面有多篇材料或选择题与其他题型混排，录音页不认。
-- `_process_multi_block_page` 先对每块 `parse_block()`，任一块 `incomplete` 就停止，不问 AI、不提交；全部认全后逐块 `_answer_question_block`：`_extract_passage(root=block)` 取本块材料并按学习节奏等待，原地清空材料列表后只注入本块文章（题干已内嵌全文的段落匹配/选词填空不重复注入；本块没有文字材料时保留外层音视频转写），对话历史清空，块结束后在 `finally` 里恢复外层上下文（保留块内新增的音视频转写）。每块跑 `_run_special_handlers` → `_split_page_questions` → `_answer_record_questions` → `_answer_normal_questions`，进度位置是 `第N页·21~25题`。全部完成后再交给 `_go_to_next_page` / `_submit_or_finish_tab` 统一提交。
+- `_process_multi_block_page` 先对每块 `parse_block()`，任一块 `incomplete` 就停止，不问 AI、不提交；全部认全后逐块 `_answer_question_block`：`_extract_passage(root=block)` 取本块材料并按学习节奏等待，进入 `ai_client.isolated_context(本块文章, inject=...)`：原地清空材料列表后只注入本块文章（题干已内嵌全文的段落匹配/选词填空 `inject=False`，不重复注入；本块没有文字材料时保留外层音视频转写），对话历史清空；退出时（含异常）恢复外层上下文，保留块内新增的音视频转写。每块跑 `_run_special_handlers` → `_split_page_questions` → `_answer_record_questions` → `_answer_normal_questions`，进度位置是 `第N页·21~25题`。全部完成后再交给 `_go_to_next_page` / `_submit_or_finish_tab` 统一提交。
 - 块级 `_TabRun.scoped_material=True`：`_prepare_ai_context` 不再补抓整页材料；需要切 Learning/词汇页（要整页重新解析）时直接停止，不提交。
 - 整页 `parse_all()` 末尾有守卫 `_flag_uncovered_blocks`：页面上有带作答控件、但没有任何已解析题目落在里面的大题块时置 `incomplete`。
 - 策略在多题组页面只读本块指示（`parser_base.question_block_scope`），不跨块用整页第一个指示。

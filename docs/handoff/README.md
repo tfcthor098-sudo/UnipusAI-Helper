@@ -10,15 +10,15 @@
 
 - **最后更新**：2026-12-15；**当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**（只留最近 3 条；更早的见下方索引和 [archive/README_snapshot_2026-12-14.md](archive/README_snapshot_2026-12-14.md)）：
-  - `78cca1e` → `62a8467` + 下一提交：整理方案 05 的方案文档、第 1 项（CODEBASE_GUIDE 新增「常见坑」）、第 2 项（本 README 瘦身）；只改文档。
+  - 下一提交：整理方案 05 第 3 项，多题组逐块隔离 AI 上下文的逻辑收进 `OpenAICompatibleClient.isolated_context`，行为不变（见 [2026-12-15_01_ai-context-isolation.md](2026-12-15_01_ai-context-isolation.md)）。
+  - `78cca1e` → `62a8467` → `189a03c`：整理方案 05 的方案文档、第 1 项（CODEBASE_GUIDE 新增「常见坑」）、第 2 项（本 README 瘦身）；只改文档。
   - `58abfd9`：「我的作业」多题组页面按大题块解析、逐块隔离材料问 AI、全部填完统一提交，不再漏题、错配文章（见 [2026-12-14_11_homework-multiblock.md](2026-12-14_11_homework-multiblock.md)）。
-  - `6090fad`：运行日志复制体验升级：分裂复制按钮、行尾复制、右键菜单、文本模式、AI 排查包（见 [2026-12-14_10_log-copy-ux.md](2026-12-14_10_log-copy-ux.md)）。
 - **当前未提交改动**：只有别人的——`GEMINI.md`、`docs/plans/` 旧方案移进 `archive/`（含下面「拆分后的整理方案」一行的链接），不要覆盖或提交。
-  - 最近一次代码交付 `58abfd9`：730 项单测通过，已重打 exe 并通过 `--smoke-test`；待真实账号实测（看日志「检测到多题组页面」「作业题卡检查」「大题块诊断: …」）。
-  - 其他待实测：`6090fad` 日志复制（真机外观、导出对话框）、`09b9088` 旧版播放器直接可重做页、整理方案 01 拆分后的题型识别；看法见各自工作记录。
+  - 最近一次代码交付是方案 05 第 3 项：739 项单测通过（新增 9 项），已重打 exe 并通过 `--smoke-test`；只改结构，跑多题组作业时顺便确认每块只拿到本块文章。
+  - 其他待实测：`58abfd9` 多题组作业（看日志「检测到多题组页面」「作业题卡检查」「大题块诊断: …」）、`6090fad` 日志复制（真机外观、导出对话框）、`09b9088` 旧版播放器直接可重做页、整理方案 01 拆分后的题型识别；看法见各自工作记录。
 - **拆分 `UnipusAI_Helper.py`：已全部完成**（第 1 步 `f0f7168`、第 2 步 `5ee92fe` + `520787b`、第 3 步 `6334091` + `dec23e9` + `b83008f`、第 4 步 `b858d36`）。主模块现在只剩转发导入、`UCampusBot.app_globals = globals()` 和 `start_application`。
 - **拆分后的整理方案（建议顺序 03 → 02 → 01；03 已完成，02 已完成 A.1、A.3、B'，01 的 4.1、4.3、4.4 都已完成，4.2 不排期）**：[01 巨型函数与超大文件](../plans/2026-12-14_cleanup-01_giant-functions.md)（`_process_current_tab_content` 589 行的分段地图与拆法、`answer_executor.py` 按题型分块）；[02 AISolver mixin 的跳转与测试桩](../plans/2026-12-14_cleanup-02_solver-mixin-lookup.md)（占位赋值护栏、`solver_stub()` 的「执行真实实现」名单，01 之前要先做）；[03 换行符不统一](../plans/2026-12-14_cleanup-03_line-endings.md)（索引全是 LF、只有工作区混用，统一 LF 的步骤与回退）。
-- **整理方案 05（进行中）**：[让新对话更快定位代码、少读无关上下文](../plans/2026-12-14_05_context-saving-cleanup.md)。第 1、2 项已完成，下一步第 3 项（AI 上下文隔离收进 `ai_client`）。
+- **整理方案 05（进行中）**：[让新对话更快定位代码、少读无关上下文](../plans/2026-12-14_05_context-saving-cleanup.md)。第 1、2、3 项已完成，下一步第 4 项（拆分 `page_flow.py`，纯搬家）。
 - **长期规则**（浏览器超时/断连与截图、下拉选择、配置热更新、调试开关、`AISolver` 名字注入、测试桩）见 CODEBASE_GUIDE 的「常见坑」；先看哪个文件见 CODEBASE_GUIDE 开头。
 - **工作区既有未跟踪文件（用户本地调试/启动文件，严禁误删或提交）**：`_debug/`、`_selftest.py`、`headless_*.py`、`submit_probe.py`、`启动U校园助手.bat`
 - **本地运行与测试提示**：
@@ -34,6 +34,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-15 | [2026-12-15_01_ai-context-isolation.md](2026-12-15_01_ai-context-isolation.md) | 整理方案 05 第 3 项：多题组逐块作答的上下文隔离原来直接写在 `_answer_question_block` 里读写 `ai_client` 三个字段，靠 `'【阅读材料'` 前缀和「列表只能原地改」两条隐式约定。整段搬进 `OpenAICompatibleClient.isolated_context`（语义不变），标签提成 `READING_LABEL`，约束写进类说明；测试 `FakeAI` 改继承真实客户端 | `unipus_helper/ai_client.py`, `unipus_helper/solver/page_flow.py`, `tests/test_ai_client_context.py`, `tests/test_multiblock_homework.py`, `docs/CODEBASE_GUIDE.md` | 739 项单测通过、反证有效、已重打 exe 并通过自检；待真实账号顺带确认 |
 | 2026-12-14 | [2026-12-14_11_homework-multiblock.md](2026-12-14_11_homework-multiblock.md) | 「我的作业」`阅读5-Book 1` 30 题只认 10 题、AI 拿错文章：解析器整页按单一题型短路、`_extract_passage` 只取第一篇。改为按大题块全量预解析（任一块不全就停止，不问 AI、不提交）→ 逐块隔离材料与对话问 AI → 全部填完统一提交；整页解析加未覆盖大题块守卫；修段落匹配 `<p>` 丢全文、选词填空 `.comp-abs-input` 兜底、跨块串用指示；提交前打印题卡完成度；文本回读诊断加页面焦点 | `unipus_helper/{question_parser,parser_base,homework}.py`, `unipus_helper/parser_strategies/{choice,fill,matching}.py`, `unipus_helper/solver/page_flow.py`, `unipus_helper/executor/text.py`, `tests/test_multiblock_homework.py`, `tests/{test_homework,test_task_safety,test_issue75_fixes}.py`, `docs/CODEBASE_GUIDE.md` | 730 项单测通过（含 9 项无头 Chrome）、故意改坏验证有效、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-14 | [2026-12-14_10_log-copy-ux.md](2026-12-14_10_log-copy-ux.md) | 运行日志复制体验升级（Gemini 方案「套餐 ② + 4A」）：分裂复制按钮与暗色菜单（AI 排查包、全部时间线、最近 50/200 条、导出、打开日志目录）、行尾悬停复制并即时显示 ✓、右键菜单（单行、仅正文、±10 条跨区上下文、所选正文；多选时保留选区）、列表/文本模式切换（文本模式自由划选，有选区或不在底部时不覆写、提示刷新）；AI 排查包按「最新 → 错误窗口 → 开头 → 提醒窗口」裁剪并脱敏；工具栏按宽度分四档防溢出 | `unipus_helper/{log_sections,native_ui,workbench_controller}.py`, `unipus_helper/qml/{Main,LogView,LogTextPane,LogMenu,LogMenuItem,LogMenuSeparator,IconButton,ActionButton}.qml`, `tests/test_log_sections.py`, `tests/test_log_selection_qml.py`, `docs/CODEBASE_GUIDE.md` | 706 项单测通过、故意改坏验证有效、离屏截图检查布局、已重打 exe 并通过自检；待真机实测 |
 | 2026-12-14 | [2026-12-14_09_explorationpc-direct-redo.md](2026-12-14_09_explorationpc-direct-redo.md) | 旧版播放器（`course-v2`）低分重做被跳过：重新打开已提交任务时页面直接可作答，没有「重做」按钮，程序只认重做按钮，报「未确认重新作答入口」。新增只读检测（可用的页面提交按钮 + 可用作答控件 + 旧版题页外壳）放行为 `'direct_editable'`，「提交」不进重做名单、绝不点击；有多个重做按钮或平台写明不可重做时仍按原逻辑；超时诊断追加 `direct=…`（方案由 Gemini 撰写） | `unipus_helper/solver/task_flow.py`, `tests/test_redo_controls.py`, `docs/CODEBASE_GUIDE.md` | 683 项单测通过、故意改坏验证有效、已重打 exe 并通过自检；待真实账号实测 |
