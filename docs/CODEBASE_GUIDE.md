@@ -23,7 +23,7 @@ UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，�
 
 **页面与解析**
 
-- **`WebDriverHelper.safe_find_element` 每个选择器等 5 秒**（`web_helper.py` `WebDriverWait(search_context, 5)`，共 10 处调用）。`VocabularyTestStrategy._extract_options`（`parser_strategies/choice.py`）对每个选项依次找 `OPTION_CAPTION`（3 个选择器）和 `OPTION_CONTENT`（5 个）；`div.option` 没有 `.caption` 时 15 个选项要等好几分钟。`VocabularyTestStrategy.can_parse` 开头已对含 `.option-wrapper, .banked-options, .fe-scoop` 的容器直接返回 `False`（2026-12-15）；别的策略再对词库 `div.option` 逐个 `safe_find_element` 时同样会卡，真实页面在选词填空前停很久，先查这里。
+- **`WebDriverHelper.safe_find_element` 每个选择器等 5 秒**（`web_helper.py` `WebDriverWait(search_context, 5)`，共 8 处调用）。内容标识 `_generate_content_hash*`（`page_nav.py`）原来也用它，纯讲解页没有说明节点时三个选择器白等 15 秒，2026-12-15 改成不等待的 `_visible_direction_now`；页面已经打开并解析过、只是确认有没有某个节点时，用 `safe_find_elements`（不等待）。`VocabularyTestStrategy._extract_options`（`parser_strategies/choice.py`）对每个选项依次找 `OPTION_CAPTION`（3 个选择器）和 `OPTION_CONTENT`（5 个）；`div.option` 没有 `.caption` 时 15 个选项要等好几分钟。`VocabularyTestStrategy.can_parse` 开头已对含 `.option-wrapper, .banked-options, .fe-scoop` 的容器直接返回 `False`（2026-12-15）；别的策略再对词库 `div.option` 逐个 `safe_find_element` 时同样会卡，真实页面在选词填空前停很久，先查这里。
 - **多题组页面**：块级 `_TabRun.scoped_material=True` 时不能整页重新解析，也不能补抓整页材料，见下文「一般播放器当前页的处理流程」的「多题组页面」。
 - **下拉选择填空**：任何兜底都不得自己改写 `.user-answer-text` 或选中样式再拿它当校验依据（2026-12-14 因此交白卷得 0 分）；是否选上只看页面自己渲染出的文字。需要页面真正出帧的交互包在 `window_guard.allow_interaction(driver)` 里。
 
@@ -115,7 +115,7 @@ UnipusAI_Helper.py (__main__)
 | `tab_run.py` | （非 mixin） | 页面流程状态 `_TabRun`、阶段返回值 `_LOOP_CONTINUE` / `_LOOP_BREAK`；`page_flow`、`multi_block` 都从这里导入 |
 | `multi_block.py` | `MultiBlockMixin` | 多题组页面：`_find_page_blocks`、`_process_multi_block_page`、`_block_label`、`_answer_question_block`；模块函数 `_block_directions`、`_passage_embedded` |
 | `accumulation.py` | `AccumulationMixin` | 累积作答 `_process_tab_with_accumulation`、`_is_skipped_record_only_page`、音视频与答案预取（`_prepare_media_prefetch`、`_start_answer_prefetch`）、排序题按转写对齐（`_reorder_sorting_by_transcript` 等） |
-| `page_nav.py` | `PageNavMixin` | `solve_current_page`、`_find_next_question_button`、内容哈希（`_generate_content_hash*`）、一二级 Tab、`_handle_confirm_dialog`、`_page_needs_answer` |
+| `page_nav.py` | `PageNavMixin` | `solve_current_page`、`_find_next_question_button`、内容哈希（`_generate_content_hash*`，说明节点用不等待的 `_visible_direction_now` 取）、一二级 Tab、`_handle_confirm_dialog`、`_page_needs_answer` |
 | `answer_api_mixin.py` | `AnswerApiMixin` | 官方答案接口 `_answer_api_*`：准备、转换、对齐、覆盖判断、报告 |
 | `publish_flow.py` | `PublishFlowMixin` | `_is_publish_page`、`_process_publish_content`、任务媒体播放、任务范围与题组遍历（`_publish_prepare_scope`、`_publish_process_next_group`、`_publish_answer_group`）、字幕/转写、AI 题目准备与提示、填空答案整理、翻页 |
 | `publish_quiz.py` | `PublishQuizMixin` | 新版课程测验：`_publish_process_quiz`、`_publish_submit_quiz`、确认弹窗 `_QUIZ_CONFIRM_JS`、进度等待 |

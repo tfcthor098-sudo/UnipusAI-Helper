@@ -19,6 +19,17 @@ from unipus_helper.page_scripts import ANSWER_WIDGET_SELECTORS
 AISolver = None
 
 
+def _visible_direction_now(driver, selectors: List[str]):
+    """按选择器优先级立即取第一个可见的说明节点，取不到返回 None，不等待。
+
+    不用 WebDriverHelper.safe_find_element：它对每个选择器各等 5 秒，纯讲解 / 范文页（Learning、
+    Sample）没有说明节点时三个选择器依次超时，白等 15 秒。生成内容标识时页面早已打开并解析过，
+    说明节点只是去重键里的附加区分项（键里还有任务名和序号），没必要等它渲染。
+    """
+    elements = WebDriverHelper.safe_find_elements(driver, selectors)
+    return elements[0] if elements else None
+
+
 class PageNavMixin:
     def solve_current_page(self, chapter_name: str = "unknown") -> bool:
         print("\n" + "=" * 60)
@@ -124,7 +135,7 @@ class PageNavMixin:
         if self._is_publish_page():
             return hashlib.md5(self._publish_current_url().encode()).hexdigest()[:16]
         try:
-            direction_elem = WebDriverHelper.safe_find_element(
+            direction_elem = _visible_direction_now(
                 self.driver,
                 ['.abs-direction', '.layout-direction-container', '.direction-container']
             )
@@ -140,7 +151,7 @@ class PageNavMixin:
         if self._is_publish_page():
             return hashlib.md5(self._publish_current_url().encode()).hexdigest()[:16]
         try:
-            direction_elem = WebDriverHelper.safe_find_element(
+            direction_elem = _visible_direction_now(
                 self.driver,
                 ['.abs-direction', '.layout-direction-container', '.discussion-title']
             )
