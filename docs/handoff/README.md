@@ -10,10 +10,11 @@
 
 - **最后更新**：2026-12-15；**当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**（只留最近 3 条；更早的见下方索引和 [archive/README_snapshot_2026-12-14.md](archive/README_snapshot_2026-12-14.md)）：
+  - `5e578e3`：旧版播放器计分视频弹题页（`Critical thinking skill`）：低分重做在「可见视频 + 页面上没有任何作答控件 + 可用提交」时直接放行；视频页有可用「提 交」时播完后提交并确认；重做清视频预处理缓存、视频停在结尾从头播（见 [2026-12-15_10_explorationpc-video-redo-submit.md](2026-12-15_10_explorationpc-video-redo-submit.md)）。
   - `86a0062`：生成内容标识不再逐个等待说明节点：`page_nav.py` 新增不等待的 `_visible_direction_now`，`_generate_content_hash_from_direction` / `_generate_content_hash` 改用它，纯讲解页（`Learning` / `Sample`）不再在「新增材料」与「内容标识」之间空等 15 秒（见 [2026-12-15_09_content-hash-no-wait.md](2026-12-15_09_content-hash-no-wait.md)）。
   - `49cff7d`：写作/翻译题 iCorrect 提交确认：钩子判定顺序修复（`icorrectId` 不再遮蔽 `GradeStatus:1` 与 `/submit` 成功）、超时诊断补 `submit=/grade=/last=`、智能评测等待上限 60→120s（见 [2026-12-15_08_icorrect-submit-wait.md](2026-12-15_08_icorrect-submit-wait.md)）。
-  - `fe90107`：内置写作题质量提示词（`writing_rules.py` 文体识别 `detect_writing_genre`、`prompt_builder.py` 分文体结构/通顺度自查/去模板化与写作页可选词表、`reading_context.py` 扩写防拼接；见 [2026-12-15_05_writing-quality-prompts.md](2026-12-15_05_writing-quality-prompts.md)）。
 - **当前未提交改动**：无。
+  - 计分视频弹题页重做与提交（`5e578e3`）：816 项单测通过（含无头 Chrome）、反证有效、已重打 exe 并通过自检；待真实账号重跑 `Unit 2 · Critical thinking skill`（看「无需点击重做按钮」→ 播放与弹题 →「视频页面已提交完成」→ 成绩刷新；仍报未确认就把诊断行 `direct=…/video:N/…` 发回）。
   - 内容标识不等待（`86a0062`）：804 项单测通过（含无头 Chrome）、反证有效（换回旧写法实测空等 15.2 秒）、已重打 exe 并通过自检；待真实账号跑到讲解页时确认两行日志之间不再停 15 秒。
   - iCorrect 提交确认修复（`49cff7d`）：793 项单测通过（含无头 Chrome）、反证有效、已重打 exe 并通过自检；待真实账号重跑 Unit 1 的 3 项写作/翻译题（看是否 120s 内确认并出分；仍超时就把「超时现场诊断」整行发回）。
   - 写作题质量提示词（`fe90107`）：已提交、已重打 exe 并通过自检；待真实账号写作题实测观察流畅度与得分。
@@ -40,6 +41,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-15 | [2026-12-15_10_explorationpc-video-redo-submit.md](2026-12-15_10_explorationpc-video-redo-submit.md) | 旧版播放器计分视频弹题页（`Unit 2 · Critical thinking skill`）低分重做报「重做入口未确认」（`editable:0`），且首次播完也从不点页面「提 交」、没有成绩（Gemini 方案）：直接可作答检测加「可见视频 + 页面上没有任何作答控件」，诊断追加 `/video:N`；`_run_special_handlers` 视频页有可用页面提交（`_has_video_page_submit_button`，复用重做检测）时 `_submit_scored_video_page` 提交并确认，「我的作业」交给钩子；低分自动重做清视频预处理缓存、视频停在结尾时从头播、开播前关「我知道了」 | `unipus_helper/solver/{task_flow,page_flow,media}.py`, `unipus_helper/content_handlers.py`, `tests/{test_redo_controls,test_page_flow_paths,test_task_safety}.py`, `docs/CODEBASE_GUIDE.md` | 816 项单测通过（含无头 Chrome）、反证有效、已提交 `5e578e3`、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-15 | [2026-12-15_09_content-hash-no-wait.md](2026-12-15_09_content-hash-no-wait.md) | 纯讲解页（`Learning` / `Sample`）在「新增材料」与「内容标识」之间空等 15 秒（Gemini 方案里推迟的低优项）：`_generate_content_hash_from_direction` 用 `safe_find_element` 对 3 个选择器各等 5 秒。改为不等待的 `_visible_direction_now`（按优先级取第一个可见节点），「处理当前页面」的 `_generate_content_hash` 同一问题一并修改；选择器、哈希算法与返回值不变 | `unipus_helper/solver/page_nav.py`, `tests/test_content_hash_no_wait.py`, `docs/CODEBASE_GUIDE.md` | 804 项单测通过（含无头 Chrome）、反证有效、已提交 `86a0062`、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-15 | [2026-12-15_08_icorrect-submit-wait.md](2026-12-15_08_icorrect-submit-wait.md) | 写作/翻译题 3 项提交确认 60s 超时、成绩不落库（Gemini 方案）：提交网络钩子 `inspectResponse` 里 `icorrectId` 抢先 return，遮蔽 `GradeStatus:1` 且 `/submit` 成功永不记录；改为先记 `submitSucceeded`、再按评测完成 > 评测中 > 排队 > 普通完成更新状态，新增 `gradingCompleted`；确认抽成 `_is_network_submit_confirmed`（仍要求结果页）；诊断补两接口次数与最后一次返回摘要（只留路径与短状态字段）、按钮禁用态与页面状态词；评测等待默认上限 120s | `unipus_helper/page_waits.py`, `unipus_helper/solver/submit_wait.py`, `tests/test_submit_wait_hook.py`, `docs/CODEBASE_GUIDE.md` | 793 项单测通过（含无头 Chrome）、反证有效、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-15 | [2026-12-15_07_code-size-budget.md](2026-12-15_07_code-size-budget.md) | 用户担心代码持续膨胀，要求固定再拆分的规则：新增体量预算护栏（文件 1000 / 函数 150 行，存量超标登记、上限只收不放）、按「行数 × 近期修改次数」列候选的报告脚本、拆分手册与 AGENTS 规则；超预算时当次照常交付、调高预算写原因并报告，拆不拆由用户定 | `scripts/{size_report.py,size_budget.json}`, `tests/test_code_size_budget.py`, `docs/SPLITTING.md`, `AGENTS.md`, `.claude/skills/split-module/SKILL.md`, `docs/CODEBASE_GUIDE.md` | 780 项单测通过、反证有效（6 种改坏方式都报错）；未改运行时代码，不需重打 exe |
