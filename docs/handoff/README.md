@@ -10,11 +10,12 @@
 
 - **最后更新**：2026-12-15；**当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**（只留最近 3 条；更早的见下方索引和 [archive/README_snapshot_2026-12-14.md](archive/README_snapshot_2026-12-14.md)）：
+  - `2e79433`：「我的作业」多题组大题块改认 `.question-abs-question`，修复漏掉 1~10 题选词填空（`.question-abs-material-banked-cloze` 没有 `.question-basic`）；顺带修选词填空【全文】/每空上下文、10 空分批编号与已用词、词汇题策略对可见词库卡 10 分钟（见 [2026-12-15_06_homework-banked-cloze-block-fix.md](2026-12-15_06_homework-banked-cloze-block-fix.md)）。
   - `88bbd46`：「我的作业」作答完毕后**不自动提交**，作答页保持打开等用户手动提交（钩子 `hold_for_manual_submit` 返回 `MANUAL_SUBMIT`，工作台记「进行中」并取消勾选；见 [2026-12-15_04_homework-manual-submit.md](2026-12-15_04_homework-manual-submit.md)）。
   - `316d4df`：整理方案 05 第 5 项，`QuestionParser._find_containers`（190 行）改成步骤表 `CONTAINER_STEPS` + 15 个 `_containers_*`，行为不变（见 [2026-12-15_03_find-containers-steps.md](2026-12-15_03_find-containers-steps.md)）。
-  - `bbe2a11`：整理方案 05 第 4 项，`page_flow.py`（1510 行）纯搬家拆出 `tab_run`、`multi_block`、`accumulation`、`page_nav`，剩 779 行（见 [2026-12-15_02_split-page-flow.md](2026-12-15_02_split-page-flow.md)）。
 - **当前未提交改动**：只有别人的——`GEMINI.md`、`docs/plans/` 旧方案移进 `archive/`（含下面「拆分后的整理方案」一行的链接），不要覆盖或提交。
-  - 最近一次代码交付是「我的作业不自动提交」：756 项单测通过（新增 7 项）、反证有效、已重打 exe 并通过自检；待真实账号实测（日志出现「已作答完毕，按限制不自动提交」，浏览器作答页仍开着、未提交）。
+  - 最近一次已提交代码交付是「多题组漏识别选词填空」（`2e79433`，Claude）：只提交了本次片段，`prompt_builder.py` / `reading_context.py` / `CODEBASE_GUIDE.md` 里 Gemini 的写作改动仍未提交；全量 766 项单测通过（含无头 Chrome，提交快照单独跑 763 项通过）、反证有效、已重打 exe 并通过自检；待真实账号实测（日志出现「解析第 1/4 大题（1~10题）」「BankedClozeStrategy」「找到 10 个填空位置」「共 4 个大题块」，题卡 1~30 全部已作答）。
+  - 「我的作业不自动提交」（`88bbd46`）待真实账号实测（日志出现「已作答完毕，按限制不自动提交」，浏览器作答页仍开着、未提交）。
   - 方案 05 第 5 项（`316d4df`）待真实账号实测各题型识别是否与以前一致（看「找到 N 道独立选择题」这类日志）；第 3 项（`e5c705c`）跑多题组作业时顺便确认每块只拿到本块文章。
   - 其他待实测：`58abfd9` 多题组作业（看日志「检测到多题组页面」「作业题卡检查」「大题块诊断: …」）、`6090fad` 日志复制（真机外观、导出对话框）、`09b9088` 旧版播放器直接可重做页、整理方案 01 拆分后的题型识别；看法见各自工作记录。
 - **拆分 `UnipusAI_Helper.py`：已全部完成**（第 1 步 `f0f7168`、第 2 步 `5ee92fe` + `520787b`、第 3 步 `6334091` + `dec23e9` + `b83008f`、第 4 步 `b858d36`）。主模块现在只剩转发导入、`UCampusBot.app_globals = globals()` 和 `start_application`。
@@ -35,6 +36,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-15 | [2026-12-15_06_homework-banked-cloze-block-fix.md](2026-12-15_06_homework-banked-cloze-block-fix.md) | 「阅读5-Book 1」只发现 3 个大题块、1~10 题选词填空整块漏掉：平台只有 Basic 题型带 `.question-basic`，选词填空外层是 `.question-abs-material-banked-cloze`。块识别改认 `.question-abs-question`（`QUESTION_BLOCK_SELECTOR`、`block_label`、`question_block_scope` 取最外层并按顶层块计数）；`VocabularyTestStrategy` 对词库/空位容器直接放弃（可见 `div.option` 曾卡 10 分钟）；选词填空【全文】标【空N】、去掉重复词库，每空上下文不再带隐藏的 0 起题号；10 空分批按原题空号、总是告知已用词、写入词库原词 | `unipus_helper/{question_parser,parser_base,prompt_builder}.py`, `unipus_helper/parser_strategies/{choice,fill}.py`, `unipus_helper/solver/reading_context.py`, `tests/test_multiblock_homework.py`, `docs/CODEBASE_GUIDE.md` | 766 项单测通过（含无头 Chrome）、反证有效、已提交 `2e79433`、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-15 | [2026-12-15_04_homework-manual-submit.md](2026-12-15_04_homework-manual-submit.md) | 用户要求「我的作业」作答完毕后不自动提交、等用户手动提交：作业钩子换成 `hold_for_manual_submit`（只打印题卡完成度，不点「提交」，返回 `MANUAL_SUBMIT`）；`_submit_or_finish_tab` 识别后记「已填写，等待手动提交」；自评页不再直接提交；`answer_homework` 返回 `'filled'` 时保留作答页；工作台记「进行中」、取消勾选并提示手动提交 | `unipus_helper/{homework,workbench_controller}.py`, `unipus_helper/solver/page_flow.py`, `unipus_helper/qml/Main.qml`, `tests/test_homework.py`, `README.md`, `docs/CODEBASE_GUIDE.md` | 756 项单测通过、反证有效、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-15 | [2026-12-15_03_find-containers-steps.md](2026-12-15_03_find-containers-steps.md) | 整理方案 05 第 5 项：`_find_containers` 190 行一长串「找到就返回」，改一步要读完整段。拆成 `CONTAINER_STEPS`（15 步，顺序即优先级）+ 每步一个 `_containers_*` 方法，本体 12 行；选择器、可见性、异常处理、打印文字、整页/按块差异都原样保留；新增离线测试固定步骤顺序与关键条件 | `unipus_helper/question_parser.py`, `tests/test_find_containers_steps.py`, `docs/CODEBASE_GUIDE.md` | 新旧版随机差分 25000 轮一致、749 项单测通过、反证有效、已重打 exe 并通过自检；待真实账号实测各题型识别 |
 | 2026-12-15 | [2026-12-15_02_split-page-flow.md](2026-12-15_02_split-page-flow.md) | 整理方案 05 第 4 项：`page_flow.py` 1510 行混着 5 类方法。纯搬家：状态 `_TabRun` / `_LOOP_*` 进 `tab_run.py`，多题组进 `MultiBlockMixin`，累积作答与预取进 `AccumulationMixin`，杂项（`solve_current_page`、Tab、确认弹窗等）进 `PageNavMixin`（带 `AISolver` 占位）；`page_flow` 只留当前页阶段（779 行） | `unipus_helper/solver/{page_flow,tab_run,multi_block,accumulation,page_nav,solver}.py`, `tests/test_multiblock_homework.py`, `docs/CODEBASE_GUIDE.md` | 186 个方法源码逐个一致、739 项单测通过、反证有效、已重打 exe 并通过自检 |
