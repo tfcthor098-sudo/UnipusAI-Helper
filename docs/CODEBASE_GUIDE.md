@@ -10,6 +10,32 @@ UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，�
 
 **先看哪个文件**：任务流程问题先看 `unipus_helper/solver/` 下对应的 mixin（见下方「AISolver 方法分布」）；题目解析看 `question_parser.py` / `parser_strategies/`（按题型分子模块）（新版课程看 `publish/parser.py`）；填答看 `answer_executor.py`（分派）和 `executor/` 下按题型分的 mixin（新版课程看 `publish/executor.py`）；登录与浏览器看 `ucampus_bot.py`；界面与任务调度看 `workbench_controller.py` 和 `qml/`。
 
+## 常见坑
+
+改代码或写测试前先扫一遍，都是实际踩过的。
+
+**测试**
+
+- **桩会吞调用**：`solver_stub()`（`tests/test_task_safety.py`）是 `MagicMock(spec=AISolver)`，没登记进 `REAL_METHODS` 的 `self.xxx()` 返回 MagicMock——它是真值，`len()` 却为 0。判断「是不是列表」用 `isinstance(x, (list, tuple))`，不要只看真假（参照 `page_flow._find_page_blocks`）。
+- **静态方法不能登记进 `REAL_METHODS`**：`functools.partial(getattr(AISolver, name), solver)` 会把 solver 当第一个参数传进去。纯逻辑辅助函数写成模块级函数（如 `page_flow._block_directions`、`_passage_embedded`），不要写成 mixin 的静态方法。
+- **`_find_containers` 的测试替身是无参 lambda**（`test_task_safety.py` 约第 297、630、650 行）：整页解析必须调用无参的 `self._find_containers()`，只有按块解析才传 `root`（`question_parser.py` `_parse_all_once`）。
+- **跑测试**：在仓库根目录用 `discover -s tests`（测试会 `from test_task_safety import ...`，在 `tests/` 里跑或用 `tests.xxx` 模块名都会找不到模块）；无头 Chrome 用例要设 `UNIPUS_TEST_CHROMEDRIVER`；夹具用 `'data:text/html;charset=utf-8,' + quote(html)` 加载。命令见下文「调试与验证建议」。
+
+**页面与解析**
+
+- **`WebDriverHelper.safe_find_element` 每个选择器等 5 秒**（`web_helper.py` `WebDriverWait(search_context, 5)`，共 10 处调用）。`VocabularyTestStrategy._extract_options`（`parser_strategies/choice.py`）对每个选项依次找 `OPTION_CAPTION`（3 个选择器）和 `OPTION_CONTENT`（5 个）；`div.option` 没有 `.caption` 时 15 个选项要等好几分钟。测试夹具的词库选项用 `span.option` 避开；真实页面在选词填空前停很久，先查这里。
+- **多题组页面**：块级 `_TabRun.scoped_material=True` 时不能整页重新解析，也不能补抓整页材料，见下文「一般播放器当前页的处理流程」的「多题组页面」。
+- **下拉选择填空**：任何兜底都不得自己改写 `.user-answer-text` 或选中样式再拿它当校验依据（2026-12-14 因此交白卷得 0 分）；是否选上只看页面自己渲染出的文字。需要页面真正出帧的交互包在 `window_guard.allow_interaction(driver)` 里。
+
+**浏览器与运行时**
+
+- **浏览器命令超时/断连**：判定统一用 `web_helper.py` 的 `is_driver_timeout_error` / `is_fatal_driver_error` / `is_driver_unrecoverable_error`；宽泛 `except` 遇到这类异常要 `raise_if_unrecoverable(exc)` 上抛，交给 `process_selected_tabs` 熔断，不能吞掉重试。
+- **截图会卡死最小化的浏览器**：任何截图（CDP `Page.captureScreenshot`、`element.screenshot_as_png`）都要包在 `pause_popup_watcher(driver)` + `window_guard.allow_capture(driver)` 里。
+- **AI 上下文 `material_messages` 只能原地修改**（`materials[:] = ...`，不能重新赋值）：`solver/media.py` 约第 214 行、`solver/reading_context.py` 约第 301 行用 `is` 判断上下文是否换过，换成新列表会重复转写音频、重复加载原文。`ai_client.force_reset`（换章节）是唯一有意换新对象的地方。
+- **配置热更新**：`ConfigEditor._apply_saved` → `WorkbenchController.apply_config` → `UCampusBot.apply_config` / `AISolver.apply_config` → 各组件 `apply_config`。组件在 `__init__` 里缓存了派生值（客户端、间隔、开关）的，新增配置项时要在 `apply_config` 里同步；`bot.config` 的 `username`/`password` 是当前登录账号，热更新必须保留。
+- **调试开关**：代码里一律读 `app_runtime.DEBUG_MODE`（由 `Config.from_json`/`from_dict` 改写）；`from ... import DEBUG_MODE` 只是快照。
+- **`AISolver` 名字注入**：mixin 方法体里的 `AISolver.xxx` 靠模块级占位 + `solver.py` 末尾赋值，测试里替换名字类的 patch 要打到调用方所在的 mixin 模块；solver 等子模块不得 `import UnipusAI_Helper`。细节见下文「AISolver 方法分布」末尾。
+
 ## 从启动到提交
 
 ```text
