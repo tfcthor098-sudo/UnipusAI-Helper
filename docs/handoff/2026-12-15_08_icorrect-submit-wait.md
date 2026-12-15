@@ -45,12 +45,12 @@
 - 反证：把 `if (hasIcorrect) { gradingPending = true; return; }` 放回最前面、默认上限改回 60 → 4 项失败（iCorrect 主流程、转义 JSON、120s 继续等待、120s 超时诊断），恢复后通过。
 - 全量：`.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"`（含无头 Chrome）→ 793 项通过（含 `test_code_size_budget`、`test_solver_wiring`）。
 - `scripts/size_report.py`：全部在预算内；改动文件全为 LF。
-- 打包：`build_windows.ps1 -DistributionName UnipusAI-Helper-Redo-FastStartup` **失败**——打包版 exe 正在运行，`logs\native-ui.log` 被占用，PyInstaller 清理旧目录时报 WinError 32。清理中途已删掉 29 个旧日志，已从打包前的备份（`D:\tmp_unipus_backup_20261215\`，含 `config.json` 与 `logs\`）补回，`config.json` 未受影响。**exe 未重打**，需用户关闭程序后重跑打包与 `--smoke-test`。
+- 打包：`build_windows.ps1 -DistributionName UnipusAI-Helper-Redo-FastStartup` **失败**——打包版 exe 正在运行，`logs\native-ui.log` 被占用，PyInstaller 清理旧目录时报 WinError 32。清理中途已删掉 29 个旧日志，已从打包前的备份（`D:\tmp_unipus_backup_20261215\`，含 `config.json` 与 `logs\`）补回，`config.json` 未受影响。用户关闭程序后重跑同一命令：构建成功、EXE 自检通过（Torch 2.15.0+cpu，Whisper 20250625），`config.json` 与备份一致，`logs\` 已从备份补回（33 项）。
 - **未运行**：真实账号重跑 3 项写作/翻译题（需要用户账号和平台实时评测）。
 
 ## 5. 后续注意事项与待办
 
-- **先重打 exe**：关闭正在运行的打包版程序后执行上面的打包命令；打包会清空 `dist\UnipusAI-Helper-Redo-FastStartup`，先备份 `config.json` 与 `logs\`，打完补回。
+- 打包坑：打包会清空整个 `dist\UnipusAI-Helper-Redo-FastStartup`（含 `logs\`），打包版运行中会因文件占用失败且已删掉部分文件；先确认程序已关闭，并先备份 `config.json` 与 `logs\`。
 - **待真实账号实测**：保留勾选重跑 Unit 1 的 `Structured writing / Practicing`、`Sentence translation`、`Paragraph translation / Task 2`。看日志：① 是否 120s 内「提交按钮已消失」或「提交接口已返回成功，页面已显示作答结果」并出分；② 若仍超时，`超时现场诊断` 里的 `submit=` / `grade=` / `last=` 会给出两个接口的次数和最后一次返回摘要，据此再定下一步。
 - 平台真实 `/grade/content` 返回格式未抓到实样，判定按方案推测的字段（`GradeStatus`、`code:10`、`icorrectId`）。若实测发现别的完成标志，改 `_SUBMIT_MONITOR_JS` 的 `inspectResponse` 并在 `SubmitNetworkHookBrowserTests` 补用例。
 - 方案里的低优项没做：`_generate_content_hash_from_direction()` 在纯 `Learning` 页空等 15 秒（`page_nav.py`）。
