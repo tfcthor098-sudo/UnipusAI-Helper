@@ -81,7 +81,7 @@ UnipusAI_Helper.py (__main__)
 | `unipus_helper/publish/executor.py` | `PublishAnswerExecutor`（继承 `AnswerExecutor`）：新版课程选择、填空、下拉、匹配、录音与提交 | 新版课程填答/提交问题 |
 | `unipus_helper/content_handlers.py` | `ContentHandler` 及 `DiscussionBoardHandler`、`AudioHandler`、`SelfCheckHandler`、`VideoHandler`、`FlashcardHandler` | 讨论区、音视频播放、自测、单词卡页面 |
 | `unipus_helper/answer_prefetch.py` | `AnswerPrefetch`：后台线程提前向模型要答案 | 预取答案卡住或用错材料 |
-| `unipus_helper/page_waits.py` | `_wait_for_unit_container`（含 SSO 跳转检测 `_SsoRedirectError`）、`_format_webdriver_error`、`_dismiss_known_info_overlays`、提交网络钩子与超时诊断（`_install_submit_network_hook`、`_read_submit_network_state`、`_read_submit_progress_toast`、`_describe_submit_timeout_state`） | 单元切换超时、提交超时诊断 |
+| `unipus_helper/page_waits.py` | `_wait_for_unit_container`（含 SSO 跳转检测 `_SsoRedirectError`）、`_format_webdriver_error`、`_dismiss_known_info_overlays`、提交网络钩子与超时诊断（`_SUBMIT_MONITOR_JS` 页面脚本、`_install_submit_network_hook`、`_read_submit_network_state`、`_is_network_submit_confirmed`、`_read_submit_progress_toast`、`_describe_submit_timeout_state`；iCorrect 判定顺序与诊断字段见 [handoff/2026-12-15_08](handoff/2026-12-15_08_icorrect-submit-wait.md)） | 单元切换超时、提交超时诊断 |
 | `unipus_helper/accounts.py` | 「账号管理」保存的账号（账号、密码、备注）读写、校验与旧版 `config.json` 账号一次性导入 | 账号保存、去重、导入问题 |
 | `unipus_helper/native_ui.py` | 配置读写与校验、Qt 模型、Python/QML 桥接、原生窗口启动 | 配置保存、界面状态与后端不同步、Qt 启动问题 |
 | `unipus_helper/workbench_controller.py` | 工作台状态、任务选择、异步扫描/执行、停止/重启、日志与脱敏 | 任务调度、停止后续跑、状态/日志不一致、浏览器重启 |
