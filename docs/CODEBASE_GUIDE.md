@@ -280,6 +280,7 @@ UnipusAI_Helper.py (__main__)
 3. 改解析规则时优先补充对应的离线回归测试；改提交或任务完成条件时同时覆盖成功、失败和超时，避免误标记完成。
 4. 运行测试：`.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"`。CI 还会编译 Python 源码并执行 QML 离线冒烟测试（见 `.github/workflows/ci.yml`）。
 5. 变更前先检查 `git status`。`config.json`、日志、缓存、`_debug/` 和根目录探针脚本属于本地配置或排查材料，不要把它们当成正式模块，也不要在修复时覆盖或提交其中的用户数据。
+6. 代码体量：文件 1000 行、函数 150 行，已超标的登记在 `scripts/size_budget.json`。`python scripts/size_report.py` 列出预算余量和拆分候选（行数 × 近 30 天修改次数）；超预算怎么处理见 AGENTS.md「代码体量与拆分」，拆分流程见 [SPLITTING.md](SPLITTING.md)。
 
 ## 主要测试分布
 
@@ -291,6 +292,7 @@ UnipusAI_Helper.py (__main__)
 - `tests/test_pr84_parser_executor_fixes.py`、`tests/test_issue75_fixes.py`：解析器/执行器及已修复边界的回归测试。
 - `tests/test_page_flow_paths.py`：一般播放器当前页流程（`_process_current_tab_content` 各阶段）的提前返回、翻页与提交路径。
 - `tests/test_solver_wiring.py`、`tests/test_executor_mixins.py`、`tests/test_parser_strategies_package.py`：`AISolver`、`AnswerExecutor` 的 mixin 接线护栏和解析策略包的导出护栏。
+- `tests/test_code_size_budget.py`：代码体量预算护栏（扫描与核对逻辑在 `scripts/size_report.py`）。
 - `tests/test_qml_smoke.py`：Python 编译与 QML 组件加载冒烟测试。
 
 测试文件名带有历史 PR 或 Issue 编号；新增测试可按职责归到现有文件，不必沿用历史编号命名。

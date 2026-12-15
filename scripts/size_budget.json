@@ -1,0 +1,61 @@
+{
+  "_说明": [
+    "代码体量预算，tests/test_code_size_budget.py 用 scripts/size_report.py 的 check() 核对，规则见 AGENTS.md「代码体量与拆分」。",
+    "没登记的文件不超过 file_limit 行、函数不超过 function_limit 行（物理行数，函数从 def 行算到最后一行）。",
+    "files / functions 登记已经超标的项：limit 是它自己的上限，reason 必填。新登记或调高时，limit 取当时行数加余量（文件 +100、函数 +30）。",
+    "上限只收不放：实际比 limit 少出 *_max_slack 行以上要调低，回到默认上限以内要删掉这条。",
+    "函数键写成 路径::类名.方法名（嵌套函数是 外层.内层）；python scripts/size_report.py 可以看全部行数和拆分候选。"
+  ],
+  "file_limit": 1000,
+  "file_max_slack": 200,
+  "function_limit": 150,
+  "function_max_slack": 60,
+  "files": {
+    "unipus_helper/ucampus_bot.py": {
+      "limit": 1577,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 1477 行）"
+    },
+    "unipus_helper/solver/publish_flow.py": {
+      "limit": 1333,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 1233 行）"
+    },
+    "unipus_helper/workbench_controller.py": {
+      "limit": 1322,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 1222 行）"
+    },
+    "unipus_helper/page_scripts.py": {
+      "limit": 1291,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 1191 行）"
+    },
+    "unipus_helper/content_handlers.py": {
+      "limit": 1253,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 1153 行）"
+    },
+    "unipus_helper/answer_api.py": {
+      "limit": 1215,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 1115 行）"
+    },
+    "unipus_helper/publish/executor.py": {
+      "limit": 1109,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 1009 行）"
+    }
+  },
+  "functions": {
+    "unipus_helper/solver/task_flow.py::TaskFlowMixin.process_selected_tabs": {
+      "limit": 333,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 303 行）"
+    },
+    "unipus_helper/solver/publish_flow.py::PublishFlowMixin._publish_answer_group": {
+      "limit": 242,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 212 行）"
+    },
+    "unipus_helper/ai_client.py::OpenAICompatibleClient.ask": {
+      "limit": 193,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 163 行）"
+    },
+    "unipus_helper/solver/publish_quiz.py::PublishQuizMixin._publish_process_quiz": {
+      "limit": 187,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 157 行）"
+    }
+  }
+}
