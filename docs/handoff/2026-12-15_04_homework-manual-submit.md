@@ -1,7 +1,7 @@
 # 2026-12-15 「我的作业」作答完毕后不自动提交
 - **日期**：2026-12-15
 - **分支 / 基线提交**：`feat/fast-startup-and-study-features` @ `316d4df`
-- **工作区状态**：已提交（见 README 快照）
+- **工作区状态**：代码已提交 `88bbd46`，exe 已重打
 - **记录人**：Claude
 
 ## 1. 背景与问题
@@ -29,7 +29,7 @@
 
 - `.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"`：756 项，OK（skipped=56，无头 Chrome 用例未设 `UNIPUS_TEST_CHROMEDRIVER` 跳过）。
 - 反证：把钩子换回 `submit_homework`、去掉 `MANUAL_SUBMIT` 分支和自评页拦截后，`test_homework.py` 有 3 项失败；已恢复。
-- 重打 exe：**未完成**。备份 `config.json`/`logs` 到 `logs\dist-backup\20261215_112231\` 后运行 `build_windows.ps1 -DistributionName UnipusAI-Helper-Redo-FastStartup`，PyInstaller 清理发布目录时 `logs\native-ui.log` 被正在运行的旧版 exe 占用（WinError 32），构建失败；发布目录原样保留（旧 exe、`_internal`、`config.json` 都在）。需用户关闭程序后重新打包。
+- 重打 exe：第一次（备份 `logs\dist-backup\20261215_112231\`）因旧版 exe 正在运行、`logs\native-ui.log` 被占用（WinError 32）失败，发布目录未受损；用户关闭程序后第二次成功：备份 `config.json`/`logs` 到 `logs\dist-backup\20261215_113025\`，运行 `build_windows.ps1 -DistributionName UnipusAI-Helper-Redo-FastStartup`，EXE 自检通过（Torch 2.15.0+cpu，Whisper 20250625），`config.json` 原样保留，旧日志已拷回发布目录 `logs\`。
 - **未运行**：真实账号实测（需用户账号与待作答作业）。
 
 ## 5. 后续注意事项与待办
