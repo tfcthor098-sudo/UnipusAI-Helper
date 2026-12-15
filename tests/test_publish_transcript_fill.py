@@ -150,6 +150,27 @@ class PublishTranscriptFillTests(unittest.TestCase):
         self._assert_held('多个候选媒体')
         self.solver.ai_client.ask.assert_not_called()
 
+    def test_short_pronunciation_clip_after_video_is_not_a_candidate(self):
+        # 实测 Unit 4 Viewing and synthesizing：288 秒视频后跟 8 段 1~2.53 秒的单词发音音频
+        self.solver._publish_media_durations = {'video': 288.75, 'cue': 2.53}
+        self.solver.driver.find_elements.return_value = [self.video, self.cue]
+        self.assertEqual(self._run_group(), 'submitted')
+        self.cue.find_elements.assert_not_called()
+
+    def test_unknown_duration_media_still_counts_as_ambiguous(self):
+        self.solver._publish_media_durations = {'video': 288.75}
+        self.solver.driver.find_elements.return_value = [self.video, self._wrapper('unplayed')]
+        self._assert_held('多个候选媒体')
+
+    def test_pre_viewing_title_without_media_does_not_hold(self):
+        self.solver._publish_scope.title = 'Pre-viewing'
+        self.solver.driver.find_elements.return_value = []
+        self.assertEqual(self.solver._publish_fill_source(
+            self.group, 'Complete the sentences with the words in the box.', True), ('', ''))
+        self.solver._publish_scope.title = 'Viewing and synthesizing'
+        self.assertIn('找不到可明确关联', self.solver._publish_fill_source(
+            self.group, 'Complete the sentences with the words in the box.', True)[1])
+
     def test_group_media_takes_precedence_over_task_media(self):
         inline = self._wrapper('inline')
         self.group.find_elements.return_value = [inline]

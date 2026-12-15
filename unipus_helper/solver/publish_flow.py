@@ -265,6 +265,7 @@ class PublishFlowMixin:
         deadline = time.monotonic() + timeout
         reason = '未能进入任务内容'
         relogin_tried = False
+        next_popup_check = time.monotonic() + 2.0
         while not self._should_stop() and time.monotonic() < deadline:
             if self._on_sso_login_page():
                 if relogin_tried or not self._recover_sso_login():
@@ -304,9 +305,20 @@ class PublishFlowMixin:
                     return True
             except Exception as exc:
                 reason = str(exc)
+                # 「本单元学习规则」弹窗可能在流程开头那次关闭之后才弹出，等待期间每 2 秒补关一次
+                if time.monotonic() >= next_popup_check:
+                    next_popup_check = time.monotonic() + 2.0
+                    try:
+                        self.publish_executor.dismiss_rules_popup()
+                    except Exception:
+                        pass
             if self.stop_requested.wait(0.2):
                 return False
         print(f"    无法确认当前任务范围：{reason}，停止当前任务")
+        if not self._should_stop() and getattr(self, '_last_tab_outcome', '') != 'auth_failed':
+            diag = PublishTaskScope.diagnose(self.driver, task_name)
+            print(f"    任务范围现场诊断：{diag}")
+            logger.info("iPublish 任务范围诊断 task=%s reason=%s %s", task_name, reason, diag)
         return False
 
     def _publish_scoped_groups(self, groups: List[Dict]) -> List[Dict]:
@@ -833,6 +845,8 @@ class PublishFlowMixin:
         transcript = self.video_handler.transcriber.transcribe(url.split('#')[0], language='en')
         return (transcript or '').strip()
 
+    PUBLISH_MIN_MATERIAL_SECONDS = 10
+
     def _publish_task_fill_media(self, group):
         scope = getattr(self, '_publish_scope', None)
         if scope is None or scope.block_only or not scope.start_anchor:
@@ -846,7 +860,9 @@ class PublishFlowMixin:
                 !!(wrapper.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING);
         """, state['element'], group)]
         durations = getattr(self, '_publish_media_durations', {})
-        substantive = [wrapper for wrapper in candidates if durations.get(wrapper.id, 3) > 2]
+        # 单词/例句发音音频只有 1~3 秒（实测 2.53 秒），不算听力材料；时长未知的按材料处理，宁可报歧义也不漏判。
+        substantive = [wrapper for wrapper in candidates
+                       if durations.get(wrapper.id) is None or durations[wrapper.id] > self.PUBLISH_MIN_MATERIAL_SECONDS]
         return substantive, bool(candidates)
 
     def _publish_fill_source(self, group, direction, use_task_media):
@@ -856,7 +872,9 @@ class PublishFlowMixin:
             scope = getattr(self, '_publish_scope', None) if use_task_media else None
             wrappers, found = self._publish_task_fill_media(group) if use_task_media else ([], False)
             task_title = scope.title if scope else ''
-            media_required = requires_media(direction) or re.search(r'\b(?:viewing|listening)\b', task_title, re.I)
+            # 「Pre-viewing / Pre-listening」是看前/听前热身（预测、词汇），任务里没有材料，不能按标题强制要求音视频
+            media_required = requires_media(direction) or re.search(
+                r'(?<!pre-)\b(?:viewing|listening)\b', task_title, re.I)
             if not media_required and not found:
                 return '', ''
             if len(wrappers) > 1:

@@ -290,6 +290,63 @@ class PublishTaskScope:
             raise ValueError((state or {}).get('error', '无法读取当前任务范围'))
         return cls(**state)
 
+    DIAG_TOP_JS = r"""
+        const brief = src => { try { const u = new URL(src, location.href);
+            return u.host + u.pathname.replace(/^(.{0,60}).*$/, '$1') + (u.hash ? '#' + u.hash.slice(1, 20) : ''); }
+            catch (e) { return String(src || '').slice(0, 60); } };
+        const frames = [...document.querySelectorAll('iframe')].map(f => {
+            const r = f.getBoundingClientRect();
+            return (f.id || '-') + '@' + brief(f.getAttribute('src') || '') + ' ' + Math.round(r.width) + 'x' + Math.round(r.height);
+        });
+        const modal = [...document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="dialog"]')]
+            .some(el => el.getBoundingClientRect().width > 0 && (el.innerText || '').includes('单元学习规则'));
+        return {ready: document.readyState, frames, modal};
+    """
+
+    DIAG_FRAME_JS = r"""
+        const [anchor, title] = arguments;
+        const norm = text => (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const heads = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6')]
+            .filter(el => !el.closest('[data-ipublish-question-group-type]'));
+        const same = heads.filter(el => norm(el.innerText || el.textContent) === norm(title));
+        return {path: location.pathname.slice(-40), ready: document.readyState,
+                anchors: document.querySelectorAll('[data-lexical-node-anchor]').length,
+                heads: heads.length, groups: document.querySelectorAll('[data-ipublish-question-group-type]').length,
+                byId: !!(anchor && document.getElementById(anchor)),
+                titleHits: same.map(el => el.tagName + ':' + (el.dataset.lexicalNodeAnchor || el.id || '-')).slice(0, 4),
+                firstHeads: heads.slice(0, 6).map(el => norm(el.innerText || el.textContent).slice(0, 24))};
+    """
+
+    @classmethod
+    def diagnose(cls, driver, task_name: str = '') -> str:
+        """范围确认失败时的一行现场诊断：顶层 iframe 列表、学习规则弹窗、iframe 内章节路径与锚点/标题命中情况（只读）。"""
+        from urllib.parse import unquote, urlsplit
+        parts = []
+        try:
+            PublishPlayer.reset(driver)
+            top = driver.execute_script(cls.DIAG_TOP_JS) or {}
+            parts.append(f"top={top.get('ready')} modal={int(bool(top.get('modal')))} "
+                         f"iframes={len(top.get('frames') or [])}[{'; '.join(top.get('frames') or [])}]")
+            frame = PublishPlayer.find_frame(driver)
+            if frame is None:
+                return ' '.join(parts + ['frame=none'])
+            src = frame.get_attribute('src') or ''
+            anchor = unquote(urlsplit(src).fragment)
+            driver.switch_to.frame(frame)
+            try:
+                inner = driver.execute_script(cls.DIAG_FRAME_JS, anchor, task_name) or {}
+            finally:
+                PublishPlayer.reset(driver)
+            src_path = urlsplit(src).path[-40:]
+            parts.append(f"frame={inner.get('ready')} samePath={int(src_path == inner.get('path'))} "
+                         f"anchor={anchor[:20] or '-'} byId={int(bool(inner.get('byId')))} "
+                         f"lexAnchors={inner.get('anchors')} heads={inner.get('heads')} groups={inner.get('groups')} "
+                         f"titleHits={inner.get('titleHits')} firstHeads={inner.get('firstHeads')}")
+        except Exception as exc:
+            parts.append(f"diag_error={type(exc).__name__}: {str(exc)[:80]}")
+            PublishPlayer.reset(driver)
+        return ' '.join(parts)
+
     def select(self, driver, groups: List[Dict]) -> List[Dict]:
         result = driver.execute_script("""
             const [url, startId, endId, blockOnly, groups] = arguments;
