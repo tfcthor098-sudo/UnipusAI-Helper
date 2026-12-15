@@ -10,9 +10,9 @@
 
 - **最后更新**：2026-12-15；**当前分支**：`feat/fast-startup-and-study-features`
 - **最近提交基线**（只留最近 3 条；更早的见下方索引和 [archive/README_snapshot_2026-12-14.md](archive/README_snapshot_2026-12-14.md)）：
+  - `98592e9`：代码体量预算护栏：文件 1000 行、函数 150 行，存量超标项登记在 `scripts/size_budget.json`，`tests/test_code_size_budget.py` 核对，`scripts/size_report.py` 列拆分候选；超预算处理见 AGENTS.md「代码体量与拆分」，拆分流程见 [../SPLITTING.md](../SPLITTING.md)（见 [2026-12-15_07_code-size-budget.md](2026-12-15_07_code-size-budget.md)）。
   - `2e79433`：「我的作业」多题组大题块改认 `.question-abs-question`，修复漏掉 1~10 题选词填空（`.question-abs-material-banked-cloze` 没有 `.question-basic`）；顺带修选词填空【全文】/每空上下文、10 空分批编号与已用词、词汇题策略对可见词库卡 10 分钟（见 [2026-12-15_06_homework-banked-cloze-block-fix.md](2026-12-15_06_homework-banked-cloze-block-fix.md)）。
   - `88bbd46`：「我的作业」作答完毕后**不自动提交**，作答页保持打开等用户手动提交（钩子 `hold_for_manual_submit` 返回 `MANUAL_SUBMIT`，工作台记「进行中」并取消勾选；见 [2026-12-15_04_homework-manual-submit.md](2026-12-15_04_homework-manual-submit.md)）。
-  - `316d4df`：整理方案 05 第 5 项，`QuestionParser._find_containers`（190 行）改成步骤表 `CONTAINER_STEPS` + 15 个 `_containers_*`，行为不变（见 [2026-12-15_03_find-containers-steps.md](2026-12-15_03_find-containers-steps.md)）。
 - **当前未提交改动**：只有别人的——`GEMINI.md`、`docs/plans/` 旧方案移进 `archive/`（含下面「拆分后的整理方案」一行的链接），不要覆盖或提交。
   - 最近一次已提交代码交付是「多题组漏识别选词填空」（`2e79433`，Claude）：只提交了本次片段，`prompt_builder.py` / `reading_context.py` / `CODEBASE_GUIDE.md` 里 Gemini 的写作改动仍未提交；全量 766 项单测通过（含无头 Chrome，提交快照单独跑 763 项通过）、反证有效、已重打 exe 并通过自检；待真实账号实测（日志出现「解析第 1/4 大题（1~10题）」「BankedClozeStrategy」「找到 10 个填空位置」「共 4 个大题块」，题卡 1~30 全部已作答）。
   - 「我的作业不自动提交」（`88bbd46`）待真实账号实测（日志出现「已作答完毕，按限制不自动提交」，浏览器作答页仍开着、未提交）。
@@ -22,6 +22,7 @@
 - **拆分后的整理方案（建议顺序 03 → 02 → 01；03 已完成，02 已完成 A.1、A.3、B'，01 的 4.1、4.3、4.4 都已完成，4.2 不排期）**：[01 巨型函数与超大文件](../plans/2026-12-14_cleanup-01_giant-functions.md)（`_process_current_tab_content` 589 行的分段地图与拆法、`answer_executor.py` 按题型分块）；[02 AISolver mixin 的跳转与测试桩](../plans/2026-12-14_cleanup-02_solver-mixin-lookup.md)（占位赋值护栏、`solver_stub()` 的「执行真实实现」名单，01 之前要先做）；[03 换行符不统一](../plans/2026-12-14_cleanup-03_line-endings.md)（索引全是 LF、只有工作区混用，统一 LF 的步骤与回退）。
 - **整理方案 05（进行中）**：[让新对话更快定位代码、少读无关上下文](../plans/2026-12-14_05_context-saving-cleanup.md)。5 项已全部完成（最后一项 2026-12-15）。
 - **长期规则**（浏览器超时/断连与截图、下拉选择、配置热更新、调试开关、`AISolver` 名字注入、测试桩）见 CODEBASE_GUIDE 的「常见坑」；先看哪个文件见 CODEBASE_GUIDE 开头。
+- **代码体量预算**：文件 1000 行、函数 150 行，超了按 AGENTS.md「代码体量与拆分」处理（当次照常交付、调高预算写原因并报告，拆不拆由用户定）；最接近默认上限的是 `native_ui.py`（978 / 1000）。
 - **工作区既有未跟踪文件（用户本地调试/启动文件，严禁误删或提交）**：`_debug/`、`_selftest.py`、`headless_*.py`、`submit_probe.py`、`启动U校园助手.bat`
 - **本地运行与测试提示**：
   - 单元测试命令：`.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"`
@@ -36,6 +37,7 @@
 
 | 日期 | 记录文档 | 主题摘要 | 涉及主要文件 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-15 | [2026-12-15_07_code-size-budget.md](2026-12-15_07_code-size-budget.md) | 用户担心代码持续膨胀，要求固定再拆分的规则：新增体量预算护栏（文件 1000 / 函数 150 行，存量超标登记、上限只收不放）、按「行数 × 近期修改次数」列候选的报告脚本、拆分手册与 AGENTS 规则；超预算时当次照常交付、调高预算写原因并报告，拆不拆由用户定 | `scripts/{size_report.py,size_budget.json}`, `tests/test_code_size_budget.py`, `docs/SPLITTING.md`, `AGENTS.md`, `.claude/skills/split-module/SKILL.md`, `docs/CODEBASE_GUIDE.md` | 780 项单测通过、反证有效（6 种改坏方式都报错）；未改运行时代码，不需重打 exe |
 | 2026-12-15 | [2026-12-15_06_homework-banked-cloze-block-fix.md](2026-12-15_06_homework-banked-cloze-block-fix.md) | 「阅读5-Book 1」只发现 3 个大题块、1~10 题选词填空整块漏掉：平台只有 Basic 题型带 `.question-basic`，选词填空外层是 `.question-abs-material-banked-cloze`。块识别改认 `.question-abs-question`（`QUESTION_BLOCK_SELECTOR`、`block_label`、`question_block_scope` 取最外层并按顶层块计数）；`VocabularyTestStrategy` 对词库/空位容器直接放弃（可见 `div.option` 曾卡 10 分钟）；选词填空【全文】标【空N】、去掉重复词库，每空上下文不再带隐藏的 0 起题号；10 空分批按原题空号、总是告知已用词、写入词库原词 | `unipus_helper/{question_parser,parser_base,prompt_builder}.py`, `unipus_helper/parser_strategies/{choice,fill}.py`, `unipus_helper/solver/reading_context.py`, `tests/test_multiblock_homework.py`, `docs/CODEBASE_GUIDE.md` | 766 项单测通过（含无头 Chrome）、反证有效、已提交 `2e79433`、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-15 | [2026-12-15_04_homework-manual-submit.md](2026-12-15_04_homework-manual-submit.md) | 用户要求「我的作业」作答完毕后不自动提交、等用户手动提交：作业钩子换成 `hold_for_manual_submit`（只打印题卡完成度，不点「提交」，返回 `MANUAL_SUBMIT`）；`_submit_or_finish_tab` 识别后记「已填写，等待手动提交」；自评页不再直接提交；`answer_homework` 返回 `'filled'` 时保留作答页；工作台记「进行中」、取消勾选并提示手动提交 | `unipus_helper/{homework,workbench_controller}.py`, `unipus_helper/solver/page_flow.py`, `unipus_helper/qml/Main.qml`, `tests/test_homework.py`, `README.md`, `docs/CODEBASE_GUIDE.md` | 756 项单测通过、反证有效、已重打 exe 并通过自检；待真实账号实测 |
 | 2026-12-15 | [2026-12-15_03_find-containers-steps.md](2026-12-15_03_find-containers-steps.md) | 整理方案 05 第 5 项：`_find_containers` 190 行一长串「找到就返回」，改一步要读完整段。拆成 `CONTAINER_STEPS`（15 步，顺序即优先级）+ 每步一个 `_containers_*` 方法，本体 12 行；选择器、可见性、异常处理、打印文字、整页/按块差异都原样保留；新增离线测试固定步骤顺序与关键条件 | `unipus_helper/question_parser.py`, `tests/test_find_containers_steps.py`, `docs/CODEBASE_GUIDE.md` | 新旧版随机差分 25000 轮一致、749 项单测通过、反证有效、已重打 exe 并通过自检；待真实账号实测各题型识别 |
