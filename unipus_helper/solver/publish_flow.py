@@ -1087,7 +1087,8 @@ class PublishFlowMixin:
                     )
                     return None
                 response = '\n'.join(
-                    f'{number}. {answer}' for number, answer in enumerate(numbered_answers, 1)
+                    f'{number}. {self._drop_fill_alias(answer, number)}'
+                    for number, answer in enumerate(numbered_answers, 1)
                 )
         if transcript:
             response, reason = verify_evidence_response(response, transcript, blanks, directions, from_asr=from_asr)
@@ -1116,6 +1117,18 @@ class PublishFlowMixin:
                 return None
             answers.append(answer)
         return answers
+
+    # 模型常把「术语 + 括号别名/注释」整串填进一个空（12-16 Technical vocabulary 三次都填
+    # hydraulic fracturing (fracking)，平台逐字比对必错）。括号内以字母开头才算别名，CO(2) 之类不动。
+    _FILL_ALIAS = re.compile(r'^(?P<main>.*?[A-Za-z])\s*[(（](?P<alias>[A-Za-z][^()（）\n]{0,40})[)）]$')
+
+    @classmethod
+    def _drop_fill_alias(cls, answer: str, number: int = 0) -> str:
+        match = cls._FILL_ALIAS.match((answer or '').strip())
+        if not match:
+            return answer
+        print(f"    第 {number} 空去掉括号里的别名/注释：{answer} → {match.group('main')}")
+        return match.group('main')
 
     def _publish_hold_for_review(self, progress_keys, reason):
         detail = f'待人工确认：{reason}，未提交'

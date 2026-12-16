@@ -51,6 +51,33 @@ def _contains_tokens(text, snippet):
                                  for start in range(len(text) - len(snippet) + 1))
 
 
+def _inflection_key(token):
+    """英文屈折变化归一（run/running/runs、study/studied、place/places 归到同一词干）；只做词尾规则，不查词典。"""
+    word = token
+    if len(word) > 4 and word.endswith(('ies', 'ied')):
+        word = word[:-3] + 'y'
+    elif len(word) > 5 and word.endswith('ing'):
+        word = word[:-3]
+    elif len(word) > 4 and word.endswith(('ed', 'es')):
+        word = word[:-2]
+    elif len(word) > 3 and word.endswith('s') and not word.endswith('ss'):
+        word = word[:-1]
+    if len(word) > 3 and word[-1] == word[-2] and word[-1] not in 'aeiou':
+        word = word[:-1]  # running -> runn -> run；两边同样处理，fall/falling 也一致
+    if len(word) > 3 and word.endswith('e'):
+        word = word[:-1]  # make/making/makes -> mak
+    return word
+
+
+def _contains_inflected(text, snippet):
+    """snippet 是 text 中的连续词，允许每个词只差屈折变化（题干要求换词形时，如原文 run out、空里填 running out）。"""
+    if not snippet:
+        return False
+    keys = tuple(_inflection_key(token) for token in snippet)
+    text_keys = tuple(_inflection_key(token) for token in text)
+    return _contains_tokens(text_keys, keys)
+
+
 # 本地语音识别（Whisper）常把短语听成发音相近的错词（实测 environmentally friendly manner →
 # "then you're a mentally friendly matter"），这里只放行拼写高度相近的纠偏，同义改写和编造仍然拦截。
 _ASR_STOPWORDS = frozenset(
@@ -136,7 +163,9 @@ def verify_evidence_response(response, transcript, blanks, direction='', *, from
             return '', f'第 {number} 空没有可靠的原文依据'
         if '\n' in answer or '\r' in answer:
             return '', f'第 {number} 空不是所引原文中的连续词语'
-        answer_in_quote = _contains_tokens(quote_tokens, answer_tokens)
+        # 原文 run out、空里按句子语法填 running out：词形变化不算改写（同义替换和编造仍拦截）
+        answer_in_quote = (_contains_tokens(quote_tokens, answer_tokens)
+                           or _contains_inflected(quote_tokens, answer_tokens))
         quote_in_source = _contains_tokens(source, quote_tokens)
         if not (answer_in_quote and quote_in_source) and not (
                 from_asr and _asr_supported(source, quote_tokens, answer_tokens)):

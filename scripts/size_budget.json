@@ -40,8 +40,8 @@
       "reason": "存量超标，2026-12-15 建立预算时登记（当时 1115 行）"
     },
     "unipus_helper/publish/executor.py": {
-      "limit": 1109,
-      "reason": "存量超标，2026-12-15 建立预算时登记（当时 1009 行）"
+      "limit": 1209,
+      "reason": "存量超标，2026-12-15 建立预算时登记（当时 1009 行）；2026-12-16 单元测试单选改以答题卡已答数校验（choice_progress_reader、_choice_progress_rose）增至 1116 行，上限 +100"
     },
     "unipus_helper/solver/task_flow.py": {
       "limit": 1290,

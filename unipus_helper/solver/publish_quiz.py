@@ -72,6 +72,15 @@ class PublishQuizMixin:
                         continue
         return False
 
+    def _publish_quiz_answered_count(self):
+        """答题卡「答题卡共计 N 题 X/N」里的已答数 X；读不到返回 None。"""
+        try:
+            text = self.driver.execute_script('return document.body ? document.body.innerText : "";') or ''
+        except WebDriverException:
+            return None
+        progress = re.search(r'答题卡共计\s*\d+\s*题\s*(\d+)\s*/\s*\d+', str(text))
+        return int(progress.group(1)) if progress else None
+
     def _publish_wait_quiz_progress(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + timeout
         last_progress = None
@@ -455,6 +464,8 @@ class PublishQuizMixin:
                     parsed.append((state, kind, questions, group_passages, progress_keys))
                 if not parsed:
                     return False
+                # 单选点击后以答题卡已答数上涨为准（选中样式类名不可靠），finally 里还原
+                self.publish_executor.choice_progress_reader = self._publish_quiz_answered_count
                 for state, kind, questions, group_passages, progress_keys in parsed:
                     self.ai_client.force_reset('单元测试题组')
                     for passage in group_passages:
@@ -495,3 +506,5 @@ class PublishQuizMixin:
                 message = (raw or '').strip().split('\n', 1)[0][:100]
                 print(f'    单元测试处理失败: {type(exc).__name__}' + (f': {message}' if message else ''))
                 return False
+            finally:
+                self.publish_executor.choice_progress_reader = None

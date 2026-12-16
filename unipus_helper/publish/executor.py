@@ -34,6 +34,8 @@ class PublishAnswerExecutor(AnswerExecutor):
 
     RULE_POPUP_TEXTS = ('我知道了', '知道了', '确定')
     last_rejection = ''
+    # 单元测试里由 PublishQuizMixin 设置：返回答题卡「已答」题数（读不到为 None），作为单选是否真正记上的权威信号
+    choice_progress_reader = None
 
     def __init__(self, driver, tts=None, stop_requested=None, config=None):
         super().__init__(driver, tts=tts, stop_requested=stop_requested, config=config)
@@ -121,6 +123,9 @@ class PublishAnswerExecutor(AnswerExecutor):
             return WebDriverHelper.safe_click(self.driver, element)
         if self._publish_choice_selected(before):
             return True
+        # 12-16 晚复测：选中样式判定仍说「已选」，答题卡却一题没记。测验里改以答题卡已答数上涨为准
+        read_progress = self.choice_progress_reader
+        progress = read_progress() if callable(read_progress) else None
         row = self.driver.execute_script(
             "const row = arguments[0].closest('[class*=\"strongListView\"], [role=\"radio\"], label');"
             "return row && row !== arguments[0] ? row : null;", element)
@@ -133,13 +138,27 @@ class PublishAnswerExecutor(AnswerExecutor):
             if self.stop_requested.wait(pause):
                 return False
             state = self._publish_choice_state(element) or {}
-            if not state or self._publish_choice_selected(state, before):
+            if progress is not None:
+                if self._choice_progress_rose(read_progress, progress):
+                    return True
+            elif not state or self._publish_choice_selected(state, before):
                 return True
         detail = (f"optClass={str(state.get('optClass') or '')[:80]} rowClass={str(state.get('rowClass') or '')[:80]} "
-                  f"aria={state.get('aria') or '无'} hasRadio={state.get('hasRadio')}")
+                  f"aria={state.get('aria') or '无'} hasRadio={state.get('hasRadio')}"
+                  + (f" 答题卡已答={read_progress()}（点击前 {progress}）" if progress is not None else ''))
         print(f"\t选项 {opt.letter} 点击后未确认选中: {detail}")
         app_runtime.logger.warning("新版单选题选项 %s 点击后未确认选中：%s", opt.letter, detail)
         return False
+
+    def _choice_progress_rose(self, read_progress, before: int, timeout: float = 1.5) -> bool:
+        """答题卡已答数在 timeout 内超过 before 返回 True（平台更新答题卡有延迟，轮询等待）。"""
+        deadline = time.monotonic() + timeout
+        while True:
+            now = read_progress()
+            if isinstance(now, int) and now > before:
+                return True
+            if time.monotonic() >= deadline or self.stop_requested.wait(0.2):
+                return False
 
     def play_material(self, media, timeout: float = 20.0) -> bool:
         try:

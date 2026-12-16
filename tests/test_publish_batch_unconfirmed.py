@@ -448,6 +448,31 @@ CHOICE_FIXTURE = '''<!doctype html><meta charset="utf-8"><style>.row{padding:6px
 </script></body>'''
 
 
+# 12-16 晚复测的单元测试：点字母只会多出一个样式类（旧判定据此误认已选），平台只认整行点击并更新答题卡
+QUIZ_CHOICE_FIXTURE = '''<!doctype html><meta charset="utf-8"><body>
+<div id="card">答题卡共计 2 题 0/2</div>
+<div class="q">
+  <div class="strongListView_row__a1 row" id="rowA"><span class="strongItem_item__x1" id="A">A</span>
+    <div class="editor-content">one</div></div>
+  <div class="strongListView_row__a1 row" id="rowB"><span class="strongItem_item__x1" id="B">B</span>
+    <div class="editor-content">two</div></div>
+</div>
+<script>
+  const recordOnRow = '%s' === 'row';
+  let answered = 0;
+  document.querySelectorAll('.strongItem_item__x1').forEach(item => item.addEventListener('click', event => {
+    item.classList.add('strongItem_pressed__z');
+    event.stopPropagation();
+  }));
+  document.querySelectorAll('.row').forEach(row => row.addEventListener('click', event => {
+    if (recordOnRow && event.target === row && !answered) {
+      answered = 1;
+      document.getElementById('card').textContent = '答题卡共计 2 题 1/2';
+    }
+  }));
+</script></body>'''
+
+
 @unittest.skipUnless(os.environ.get('UNIPUS_TEST_CHROMEDRIVER'),
                      'Set UNIPUS_TEST_CHROMEDRIVER to run local Chrome fixtures')
 class PublishBrowserTests(QuietTests):
@@ -519,6 +544,31 @@ class PublishBrowserTests(QuietTests):
         self.assertFalse(executor.execute(question, 'B'))
         self.assertIn('选项 B 点击后未确认选中', self.output.getvalue())
         self.assertIn('rowClass=strongListView_row__a1 row', self.output.getvalue())
+
+    def _quiz_executor(self, mode):
+        self.load(QUIZ_CHOICE_FIXTURE % mode)
+        executor = PublishAnswerExecutor(self.driver)
+        solver = object.__new__(AISolver)
+        solver.driver = self.driver
+        executor.choice_progress_reader = lambda: AISolver._publish_quiz_answered_count(solver)
+        question = Question(1, 'Pick', QuestionType.SINGLE_CHOICE, self.driver.find_element('css selector', '.q'),
+                            options=[Option('A', 'one', self.driver.find_element('id', 'A')),
+                                     Option('B', 'two', self.driver.find_element('id', 'B'))])
+        return executor, question
+
+    def test_quiz_choice_trusts_answer_card_not_style_change(self):
+        executor, question = self._quiz_executor('row')
+        self.assertTrue(executor.execute(question, 'B'))
+        self.assertEqual(self.driver.find_element('id', 'card').text, '答题卡共计 2 题 1/2')
+
+    def test_quiz_choice_unrecorded_by_answer_card_fails_on_first_question(self):
+        executor, question = self._quiz_executor('none')
+        self.assertFalse(executor.execute(question, 'B'))
+        self.assertIn('选项 B 点击后未确认选中', self.output.getvalue())
+        self.assertIn('答题卡已答=0（点击前 0）', self.output.getvalue())
+        # 不设答题卡读取器时（非测验页）仍沿用样式判定：多出的样式类视为已选
+        executor.choice_progress_reader = None
+        self.assertTrue(executor.execute(question, 'A'))
 
 
 if __name__ == '__main__':

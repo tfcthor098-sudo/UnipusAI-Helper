@@ -146,6 +146,21 @@ def verify(answer, quote, *, from_asr=True, direction=''):
     return verify_evidence_response(response, ASR_TEXT, 1, direction, from_asr=from_asr)
 
 
+class FillAliasTests(unittest.TestCase):
+    """12-16 晚 Technical vocabulary 三次 66.7：第 2 空三次都填 hydraulic fracturing (fracking)。"""
+
+    def test_parenthetical_alias_is_dropped_keeping_main_term(self):
+        for raw in ('hydraulic fracturing (fracking)', 'hydraulic fracturing(fracking)',
+                    'hydraulic fracturing（fracking）'):
+            with self.subTest(raw=raw), patch('builtins.print'):
+                self.assertEqual(AISolver._drop_fill_alias(raw, 2), 'hydraulic fracturing')
+
+    def test_plain_and_non_alias_parentheses_stay(self):
+        for raw in ('generator', 'Fahrenheit', 'CO(2)', '(be) able to', 'a (b) c', 'running out'):
+            with self.subTest(raw=raw):
+                self.assertEqual(AISolver._drop_fill_alias(raw, 1), raw)
+
+
 class AsrEvidenceTests(unittest.TestCase):
     def test_asr_homophone_correction_is_accepted(self):
         # 情况 A：quote 原样摘抄语音识别错词，answer 纠正；情况 B：quote 也一并纠正
@@ -162,6 +177,27 @@ class AsrEvidenceTests(unittest.TestCase):
         self.assertNotEqual(verify('grid', 'That calls for a connected grid.')[1], '')
         self.assertIn('词数', verify('environmentally friendly', 'sustainable and environmentally friendly manner',
                                     direction='Use no more than one word.')[1])
+
+    def test_inflected_answer_of_quoted_words_is_accepted(self):
+        """12-16 晚：Unit 3 Viewing and synthesizing 第 1 空答 running out、引文 will run out of oil，被当成改写整组拒交。"""
+        source = 'According to present estimates, at this rate will run out of oil and gas in 50 years or so.'
+        quote = 'will run out of oil and gas in 50 years or so'
+
+        def check(answer, *, from_asr=True):
+            response = json.dumps([dict(blank=1, answer=answer, quote=quote)])
+            return verify_evidence_response(response, source, 1, '', from_asr=from_asr)
+
+        for from_asr in (True, False):
+            with self.subTest(from_asr=from_asr):
+                self.assertEqual(check('running out', from_asr=from_asr), ('1. running out', ''))
+        from unipus_helper.transcript_fill import _inflection_key
+        for left, right in (('running', 'run'), ('studied', 'study'), ('places', 'place'), ('making', 'make'),
+                            ('stopped', 'stop'), ('processes', 'process'), ('uses', 'use')):
+            self.assertEqual(_inflection_key(left), _inflection_key(right), (left, right))
+        # 同义替换、换词仍拦截
+        self.assertIn('连续词语', check('exhausting', from_asr=False)[1])
+        self.assertIn('连续词语', check('run short', from_asr=False)[1])
+        self.assertIn('连续词语', check('running low', from_asr=False)[1])
 
     def test_prompt_mentions_asr_only_for_transcription(self):
         self.assertNotIn('语音识别', build_evidence_prompt('Q', 'text', 1))

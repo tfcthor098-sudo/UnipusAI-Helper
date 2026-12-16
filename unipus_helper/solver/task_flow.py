@@ -572,7 +572,8 @@ class TaskFlowMixin:
         self._last_redo_entry_diag = result.get('diag')
         if hint:
             self._retry_hint = hint
-            print("  已扫描上次作答结果，识别到平台答案，将提供给 AI 参考")
+            preview = re.sub(r'\s+', ' ', hint).strip()
+            print(f"  已扫描上次作答结果，识别到平台答案，将提供给 AI 参考：{preview[:160]}")
         if clicked:
             print("  已打开平台重新作答入口")
             self.stop_requested.wait(1.0)
