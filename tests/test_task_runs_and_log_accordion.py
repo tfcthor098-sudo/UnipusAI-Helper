@@ -478,66 +478,90 @@ class TaskRunsAndLogAccordionQmlTests(unittest.TestCase):
         QTest.mouseClick(self.window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pt)
         QTest.qWait(60)
 
-    def test_task_runs_page_folds_by_default_expands_and_jumps_to_logs(self):
-        # 顶部完成通知条可见，点击「查看明细」跳到任务处理页并自动展开第 2 轮
+    def hover_click(self, row_name, button_name):
+        """先悬停轮次行，单轮「复制 / AI包」浮现后再点击。"""
+        row = self.find_visual(row_name)
+        self.assertIsNotNone(row)
+        QTest.mouseMove(self.window, row.mapToScene(QPointF(row.width() * 0.3, row.height() / 2)).toPoint())
+        QTest.qWait(80)
+        item = self.find_visual(button_name)
+        self.assertTrue(item.isVisible(), f"悬停后 {button_name} 应浮现")
+        pt = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+        QTest.mouseMove(self.window, pt)
+        QTest.qWait(40)
+        QTest.mouseClick(self.window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pt)
+        QTest.qWait(60)
+
+    def test_task_runs_master_detail_selects_latest_and_jumps_both_ways(self):
+        # 顶部完成通知条可见，点击导航进入任务处理页
         banner = self.find_visual("runFinishedBanner")
         self.assertTrue(banner.isVisible())
         self.assertEqual(self.bridge.unreadRunCount, 1)
-
-        nav_btn = self.find_visual("taskRunsPage")
-        self.click_item(nav_btn)
+        self.click_item(self.find_visual("taskRunsPage"))
         self.assertEqual(self.window.property("currentPage"), 3)
         self.assertEqual(self.bridge.unreadRunCount, 0)
 
-        # 默认全部折叠：详情面板不可见
-        detail1 = self.find_visual("taskRunDetail_1")
-        detail2 = self.find_visual("taskRunDetail_2")
-        self.assertIsNotNone(detail1)
-        self.assertFalse(detail1.isVisible())
-        self.assertFalse(detail2.isVisible())
+        # 左右分栏：默认选中最新一轮（第 2 轮），右侧直接显示其明细；全部达标时不出现重做按钮
+        title = self.find_visual("taskRunDetailTitle")
+        self.assertTrue(title.property("text").startswith("#2 "))
+        self.assertIsNotNone(self.find_visual("taskRunDetail_2"))
+        self.assertFalse(self.find_visual("runRedoLow_2").isVisible(), "0 项的重做按钮不占位")
+        self.assertFalse(self.find_visual("runRedoSkipped_2").isVisible())
 
-        # 点击第 1 轮表格行展开，显示具体任务点与重做按钮
+        # 点击左侧第 1 轮：右侧切换为第 1 轮明细，按需出现低分/跳过重做与中断原因
         self.click_item(self.find_visual("taskRunToggle_1"))
-        self.assertTrue(detail1.isVisible())
-        self.assertFalse(detail2.isVisible())
+        self.assertTrue(title.property("text").startswith("#1 "))
+        self.assertTrue(self.find_visual("runRedoLow_1").isVisible())
+        self.assertTrue(self.find_visual("runRedoSkipped_1").isVisible())
+        self.assertTrue(self.find_visual("taskRunError").isVisible())
         redo_btn = self.find_visual("taskRunRedo_1_0")
         self.assertIsNotNone(redo_btn)
         self.assertTrue(redo_btn.isVisible())
         self.assertEqual(redo_btn.property("text"), "重做低分")
 
-        # 点击「看报错」跳转到运行日志页并自动展开第 1 轮异常区
+        # 「查看报错日志」跳到运行日志页并显示第 1 轮异常区
         self.click_item(self.find_visual("runOpenLog_1"))
         self.assertEqual(self.window.property("currentPage"), 1)
         self.assertEqual(self.bridge.activeLogRunId, 1)
         self.assertEqual(self.bridge.activeLogSection, "issue")
+
+        # 日志页「查看本轮任务点」跳回任务处理页并选中同一轮
+        self.click_item(self.find_visual("logJumpToTaskRun"))
+        self.assertEqual(self.window.property("currentPage"), 3)
+        self.assertTrue(title.property("text").startswith("#1 "))
         self.assertFalse(self.warnings, "\n".join(self.warnings))
 
-    def test_log_accordion_folds_copies_single_run_and_adapts_widths(self):
+    def test_log_workspace_selects_latest_copies_single_run_and_adapts_widths(self):
         self.window.setProperty("currentPage", 1)
         QTest.qWait(80)
 
-        # 默认全部折叠：日志正文列表隐藏，两轮折叠行都可见
+        # 进入日志页自动选中最新一轮，右侧立即显示该轮日志，不再出现「展开前一片空白」
         activity = self.find_visual("allActivity")
-        self.assertEqual(self.bridge.activeLogRunId, -1)
-        self.assertFalse(activity.isVisible())
+        self.assertEqual(self.bridge.activeLogRunId, 2)
+        self.assertTrue(activity.isVisible())
         self.assertTrue(self.find_visual("logRunRow_1").isVisible())
         self.assertTrue(self.find_visual("logRunRow_2").isVisible())
+        sections = self.find_visual("logSections")
+        body_top = activity.mapToScene(QPointF(0, 0)).y()
+        tabs_bottom = sections.mapToScene(QPointF(0, sections.height())).y()
+        self.assertLess(body_top - tabs_bottom, 16, "分区 Tab 紧贴日志正文上方")
 
-        # 不展开直接点第 1 轮行尾「AI 排查包」：剪贴板只含第 1 轮
-        self.click_item(self.find_visual("copyRunAi_1"))
+        # 不切换轮次，悬停第 1 轮后直接点「AI包」：剪贴板只含第 1 轮
+        self.assertFalse(self.find_visual("copyRunAi_1").isVisible(), "未悬停时不显示单轮操作")
+        self.hover_click("logRunRow_1", "copyRunAi_1")
         copied = APP.clipboard().text()
         self.assertIn("第 1 轮提交超时报错", copied)
         self.assertNotIn("第 2 轮处理日志", copied)
+        self.assertEqual(self.bridge.activeLogRunId, 2, "单轮复制不切换右侧轮次")
 
-        # 点击第 1 轮表头就地展开，显示第 1 轮日志
+        # 点击左侧第 1 轮，右侧切到第 1 轮日志
         self.click_item(self.find_visual("logRunToggle_1"))
         self.assertEqual(self.bridge.activeLogRunId, 1)
         self.bridge.chooseLogSection("task_info")
         QTest.qWait(60)
-        self.assertTrue(activity.isVisible())
         self.assertEqual(activity.property("count"), 1)
 
-        # 切换到文本模式：仅含第 1 轮
+        # 文本模式仅含第 1 轮
         self.window.setLogViewMode("text")
         QTest.qWait(80)
         area = self.find_visual("logTextArea")
@@ -545,22 +569,26 @@ class TaskRunsAndLogAccordionQmlTests(unittest.TestCase):
         self.assertNotIn("第 2 轮处理日志", area.property("text"))
         self.window.setLogViewMode("list")
 
-        # 点击「收起本轮」恢复折叠态
-        self.click_item(self.find_visual("collapseExpandedLogRun"))
+        # 「全部日志」查看不分轮次的完整记录（含启动与登录）
+        self.click_item(self.find_visual("logRunAll"))
         self.assertEqual(self.bridge.activeLogRunId, -1)
-        self.assertFalse(activity.isVisible())
+        self.bridge.chooseLogSection("startup")
+        QTest.qWait(60)
+        self.assertGreaterEqual(activity.property("count"), 1)
 
-        # 检查 960 / 1280 / 1800 宽度无溢出且零警告
+        # 960 / 1280 / 1800 宽度：工具栏不越界、分区 Tab 不越界、零警告
         for width in (960, 1280, 1800):
             self.window.setProperty("width", width)
             QTest.qWait(60)
             for page in (3, 1):
                 self.window.setProperty("currentPage", page)
                 QTest.qWait(50)
-            copy_trigger = self.find_visual("copyLogsMenuTrigger")
-            self.assertLessEqual(copy_trigger.mapToScene(QPointF(copy_trigger.width(), 0)).x(), width)
+            for name in ("copyLogsMenuTrigger", "copyLogs"):
+                item = self.find_visual(name)
+                self.assertLessEqual(item.mapToScene(QPointF(item.width(), 0)).x(), width, f"{name} @ {width}")
+            pane = self.find_visual("logDetailPane")
+            self.assertLessEqual(pane.mapToScene(QPointF(pane.width(), 0)).x(), width)
         self.assertFalse(self.warnings, "\n".join(self.warnings))
-
 
 if __name__ == "__main__":
     unittest.main()

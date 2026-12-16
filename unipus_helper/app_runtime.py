@@ -266,8 +266,10 @@ class Config:
     def from_dict(cls, data: Dict[str, Any]) -> "Config":
         """按 config.json 的原始字典构建 Config；冷启动与保存后热更新共用同一套校验。
 
-        同时刷新 ``app_runtime.DEBUG_MODE``。不修改传入的字典。"""
-        data = dict(data or {})
+        同时刷新 ``app_runtime.DEBUG_MODE``。不修改传入的字典。
+        多模型方案：顶层 AI 字段以 ``active_model_id`` 指向的方案为准（手改 config.json 也一致）。"""
+        from .model_profiles import normalize_model_profiles
+        data = normalize_model_profiles(data)
         for key, default in (("record_score_threshold", 70), ("score_threshold", 80)):
             try:
                 data[key] = float(data.get(key, default))

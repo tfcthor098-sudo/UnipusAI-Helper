@@ -157,7 +157,7 @@ ListView {
         readonly property bool isIncident: incidentId > 0
         objectName: "log_" + logId
         width: view.width
-        height: Math.max(44, messageColumn.implicitHeight + 24)
+        height: Math.max(34, messageColumn.implicitHeight + 12)
         color: selected ? Theme.selection : level === "error" ? Qt.rgba(0.94, 0.67, 0.65, 0.06) : level === "warning" ? Qt.rgba(0.89, 0.75, 0.53, 0.04) : "transparent"
         Rectangle { anchors.fill: parent; color: "transparent"; border.width: 1; border.color: Theme.selectionLine; visible: logRow.selected }
         Rectangle { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 2; color: logRow.tone; visible: logRow.level === "error" || logRow.level === "warning" }
@@ -166,8 +166,8 @@ ListView {
         Rectangle { anchors.fill: parent; color: Theme.hover; opacity: 0.22; visible: rowHover.hovered && !logRow.selected }
         HoverHandler { id: rowHover }
         RowLayout {
-            anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; anchors.topMargin: 12; anchors.bottomMargin: 12; spacing: 16
-            UiText { text: logRow.time; color: Theme.muted; font.features: { "tnum": 1 }; font.pixelSize: 13; Layout.alignment: Qt.AlignTop; Layout.preferredWidth: 72; Layout.topMargin: 2 }
+            anchors.fill: parent; anchors.leftMargin: 14; anchors.rightMargin: 12; anchors.topMargin: 6; anchors.bottomMargin: 6; spacing: 14
+            UiText { text: logRow.time; color: Theme.muted; font.family: "Consolas"; font.features: { "tnum": 1 }; font.pixelSize: 12; Layout.alignment: Qt.AlignTop; Layout.preferredWidth: 64; Layout.topMargin: 3 }
             UiText { text: logRow.levelName; color: logRow.tone; font.pixelSize: 13; font.weight: Font.Medium; Layout.alignment: Qt.AlignTop; Layout.preferredWidth: 40; Layout.topMargin: 2 }
             ColumnLayout {
                 id: messageColumn
@@ -190,7 +190,7 @@ ListView {
             }
             // 固定占位，按钮显隐不改变正文宽度；占位本身不接鼠标，未悬停时这里仍可点选/拖选
             Item {
-                Layout.preferredWidth: 28; Layout.preferredHeight: 28; Layout.alignment: Qt.AlignTop
+                Layout.preferredWidth: 24; Layout.preferredHeight: 24; Layout.alignment: Qt.AlignTop
                 IconButton {
                     id: lineCopy
                     objectName: "copyLine_" + logRow.logId
@@ -204,7 +204,7 @@ ListView {
             }
             ActionButton {
                 objectName: "copyIncident_" + logRow.incidentId
-                visible: logRow.isIncident; text: "复制报告"; iconName: "copy"; implicitHeight: 32
+                visible: logRow.isIncident; text: "复制报告"; iconName: "copy"; implicitHeight: 26
                 Layout.alignment: Qt.AlignTop
                 hint: "复制这份异常诊断报告，可直接粘贴给 AI 定位原因"
                 onClicked: view.copyIncidentRequested(logRow.incidentId)

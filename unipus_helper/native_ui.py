@@ -17,6 +17,9 @@ from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from shiboken6 import delete as delete_qt_object
 
+from .model_profiles import (activate_model_profile, active_model_name, clean_profiles,
+                             merge_top_into_active, normalize_model_profiles, public_profile_summaries,
+                             validate_model_profiles)
 from .log_sections import (SECTION_IDS, format_ai_diagnostic_bundle, format_entry_context,
                            format_plain_section_text, format_section_copy, format_selected_entries,
                            format_single_entry, format_timeline_copy, scrub_paths, section_entries,
@@ -76,8 +79,8 @@ def load_config(path):
         merged = dict(DEFAULT_CONFIG)
         merged.update(cfg)
         merged["answer_api_enabled"] = config_bool(merged["answer_api_enabled"])
-        return merged
-    return dict(DEFAULT_CONFIG)
+        return normalize_model_profiles(merged)
+    return normalize_model_profiles(DEFAULT_CONFIG)
 
 
 def save_config(path, data: dict):
@@ -132,6 +135,16 @@ class ConfigEditor(QObject):
         data = dict(self.cfg)
         data.update(values)
         data.pop("target_accuracy", None)
+        with_profiles = isinstance(values.get("model_profiles"), list)
+        if with_profiles:  # 新版配置窗口：整份方案列表 + 当前启用方案
+            ok, message = validate_model_profiles(values["model_profiles"], str(values.get("active_model_id") or ""))
+            if not ok:
+                self.saved.emit(message, False)
+                return
+            data["model_profiles"] = clean_profiles(values["model_profiles"])
+            data = normalize_model_profiles(data)
+            if not data["model_profiles"]:  # 删光方案 = 不用 AI（只用官方答案接口）
+                data.update(api_key="", base_url="", model="")
         for key in DEFAULT_CONFIG:
             if key in ("debug_mode", "screenshot", "answer_api_enabled", "study_pacing_enabled"):
                 continue
@@ -178,6 +191,8 @@ class ConfigEditor(QObject):
         except ValueError as exc:
             self.saved.emit(str(exc), False)
             return
+        if not with_profiles:  # 旧式调用只改顶层字段：同步进当前启用方案
+            data = merge_top_into_active(data, values)
         try:
             save_config(self.path, data)
         except Exception as exc:
@@ -188,6 +203,20 @@ class ConfigEditor(QObject):
         message, ok = ("配置已保存", True) if self.first_run else self._apply_saved()
         self.saved.emit(message, ok)
         self.valuesChanged.emit()
+
+    @Slot(str, result=str)
+    def activateModelProfile(self, profile_id):
+        """一键切换模型方案并立即热生效；成功返回提示文案，失败返回以「!」开头的错误。"""
+        try:
+            new_cfg, profile = activate_model_profile(load_config(self.path), str(profile_id or ""))
+            save_config(self.path, new_cfg)
+        except (OSError, ValueError) as exc:
+            return f"!切换模型失败：{exc}"
+        self.cfg = new_cfg
+        message, ok = self._apply_saved()
+        self.valuesChanged.emit()
+        name = profile.get("name") or profile.get("model") or "未命名方案"
+        return f"已切换模型为「{name}」并立即生效" if ok else f"!已切换为「{name}」，{message}"
 
     def _apply_saved(self):
         """写盘成功后热更新运行中的程序；失败时配置已落盘，提示重启后生效。"""
@@ -265,7 +294,7 @@ def configure_ui_font(app):
 class TaskListModel(QAbstractListModel):
     fields = ("taskId", "title", "isRequired", "status", "chosen", "scored", "statusName",
               "sectionHeader", "selectable", "scoreText", "scoreHint", "hasScore", "scoreAbnormal",
-              "redoUnavailable", "questionDetails")
+              "redoUnavailable", "questionDetails", "inActiveRound", "queuedNext")
     roles = {Qt.UserRole + i + 1: name.encode() for i, name in enumerate(fields)}
 
     def __init__(self, parent=None):
@@ -475,6 +504,7 @@ class NativeBridge(QObject):
         self._query = ""
         self._notice = ""
         self._accounts = []
+        self.config_editor = None  # 主界面由 mainloop 注入，用于模型方案快切与摘要
         self.task_model = TaskListModel(self)
         self.log_model = LogListModel(self)
         self.refresh()
@@ -619,6 +649,23 @@ class NativeBridge(QObject):
     @Slot()
     def stop(self):
         self._result(self.controller.stop())
+
+    @Slot()
+    def clearNextQueue(self):
+        if hasattr(self.controller, "clear_next_queue"):
+            self._result(self.controller.clear_next_queue())
+
+    @Slot(str, result=bool)
+    def switchModelProfile(self, profile_id):
+        """顶栏一键切换模型方案：写盘并热更新，主界面只看到不含 API Key 的方案摘要。"""
+        editor = self.config_editor
+        if editor is None or not hasattr(editor, "activateModelProfile"):
+            self._set_notice("当前环境不支持切换模型")
+            return False
+        message = editor.activateModelProfile(str(profile_id or ""))
+        self._set_notice(message.lstrip("!"))
+        self.refresh(force=True)
+        return not message.startswith("!")
 
     @Slot()
     def restartBrowser(self):
@@ -899,6 +946,10 @@ class NativeBridge(QObject):
             return
         self._raw_state = state
         state = self._section_view(state)
+        cfg = getattr(self.config_editor, "cfg", None) or {}
+        state["modelProfiles"] = public_profile_summaries(cfg)
+        state["activeModelId"] = str(cfg.get("active_model_id") or "")
+        state["activeModelName"] = active_model_name(cfg) if cfg else state.get("model") or "未配置"
         self.log_model.update(state["logs"])
         tasks = state["tasks"]
         units = []
@@ -925,7 +976,13 @@ class NativeBridge(QObject):
             or self._filter == "redo" and bool(t.get("redo_selectable", t.get("score_abnormal")))
             or self._filter == "required" and t["required"])]
         statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "unknown": "待确认"}
-        rows = [dict(t, taskId=t["id"], chosen=t["selected"], isRequired=t["required"],
+        queue_mode = bool(state.get("canQueueNext"))
+        # 处理进行中：勾选框表示「下一轮」，本轮任务锁定；空闲时保持原有勾选语义
+        picked = (lambda t: bool(t.get("queuedNext"))) if queue_mode else (lambda t: bool(t["selected"]))
+        can_pick = ((lambda t: bool(t.get("queueable"))) if queue_mode
+                    else (lambda t: not (state["excludeUngraded"] and t["scored"] is False)))
+        rows = [dict(t, taskId=t["id"], chosen=picked(t), isRequired=t["required"],
+                     inActiveRound=bool(t.get("inActiveRound")), queuedNext=bool(t.get("queuedNext")),
                      statusName=("低分·无法重做" if t.get("redo_unavailable") else
                                  "低分·入口未确认" if t.get("redo_unconfirmed") else
                                  "低分" if t.get("score_abnormal") and t["status"] == "done" else
@@ -934,7 +991,7 @@ class NativeBridge(QObject):
                      questionDetails=t.get("questionDetails", []),
                      scoreText=score_label, scoreHint=score_hint, hasScore=has_score,
                      scoreAbnormal=has_score and bool(t.get("score_abnormal")),
-                     selectable=not (state["excludeUngraded"] and t["scored"] is False))
+                     selectable=can_pick(t))
                  for t in visible for score_label, score_hint, has_score in (scores[t["id"]],)]
         previous_group = None
         for row in rows:
@@ -945,16 +1002,21 @@ class NativeBridge(QObject):
             previous_group = group
         self.task_model.update(rows)
         selected = [t for t in tasks if t["selected"]]
-        selectable = [t for t in visible if not (state["excludeUngraded"] and t["scored"] is False)]
+        selectable = [t for t in visible if can_pick(t)]
         selected_visible = sum(t["selected"] for t in visible)
+        queued = [t for t in tasks if t.get("queuedNext")]
+        queued_visible = sum(bool(t.get("queuedNext")) for t in visible)
         self._summary = {
             "counts": counts, "visible": len(visible), "selected": len(selected),
             "selectedUnits": len(set(t["unit"] for t in selected)),
             "selectableVisible": len(selectable),
             "selectedVisible": selected_visible, "selectedHidden": len(selected) - selected_visible,
             "selectedCompleted": sum(t["selected"] and t["status"] == "done" for t in scoped),
-            "allChecked": bool(selectable) and all(t["selected"] for t in selectable),
-            "someChecked": any(t["selected"] for t in selectable),
+            "allChecked": bool(selectable) and all(picked(t) for t in selectable),
+            "someChecked": any(picked(t) for t in selectable),
+            "canQueueNext": queue_mode, "queuedNext": len(queued),
+            "queuedVisible": queued_visible, "queuedHidden": len(queued) - queued_visible,
+            "activeRound": sum(bool(t.get("inActiveRound")) for t in tasks),
             "total": len(tasks),
             "unitTitle": scoped[0]["unitName"] if self._unit != "all" and scoped else "",
         }
@@ -1011,6 +1073,7 @@ class NativeModernGUI(WorkbenchController):
             return result
 
         config_editor = ConfigEditor(PROJECT_ROOT / "config.json", on_saved=on_config_saved)
+        bridge.config_editor = config_editor
         engine.rootContext().setContextProperty("configEditor", config_editor)
         engine.rootContext().setContextProperty("workbench", bridge)
         engine.rootContext().setContextProperty("taskModel", bridge.task_model)

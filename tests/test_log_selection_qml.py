@@ -88,16 +88,16 @@ class LogSelectionQmlTests(unittest.TestCase):
         self.assertIsNotNone(row, f"日志行 {log_id} 未实例化")
         return row.mapToScene(QPointF(row.width() * 0.45, row.height() / 2)).toPoint()
 
-    def view_point(self, y):
-        return self.view.mapToScene(QPointF(self.view.width() * 0.45, y)).toPoint()
+    def view_point(self, y, x_ratio=0.45):
+        return self.view.mapToScene(QPointF(self.view.width() * x_ratio, y)).toPoint()
 
     def selection_button(self, name):
-        """选区按钮在顶部操作栏放得下时显示在栏内，否则浮在日志列表左下角。"""
-        toolbar = self.window.findChild(QQuickItem, name)
+        """选区按钮统一收进日志正文底部居中的浮动胶囊，不再挤占顶部工具栏。"""
         floating = self.window.findChild(QQuickItem, name + "Floating")
-        visible = [item for item in (toolbar, floating) if item.isVisible()]
-        self.assertEqual(len(visible), 1, f"{name} 应恰好显示一处")
-        return visible[0]
+        self.assertIsNotNone(floating, name)
+        self.assertTrue(floating.isVisible(), f"{name} 应显示在浮动胶囊中")
+        self.assertIsNone(self.window.findChild(QQuickItem, name), "顶部工具栏不再放选区按钮")
+        return floating
 
     def assert_toolbar_fits(self):
         for name in ("copyLogs", "copyLogsMenuTrigger"):
@@ -208,15 +208,19 @@ class LogSelectionQmlTests(unittest.TestCase):
         self.assertFalse(self.warnings, "\n".join(self.warnings))
 
     def test_selection_actions_never_overflow_toolbar(self):
-        for width, height, where in ((960, 640, "Floating"), (1800, 900, "")):
+        for width, height in ((960, 640), (1800, 900)):
             self.window.setProperty("width", width)
             self.window.setProperty("height", height)
             QTest.qWait(80)
             self.view.selectAll()
             QTest.qWait(60)
             self.assert_toolbar_fits()
-            self.assertIs(self.selection_button("copySelectedLogs"),
-                          self.window.findChild(QQuickItem, "copySelectedLogs" + where))
+            capsule = self.window.findChild(QQuickItem, "logSelectionFloating")
+            center = capsule.mapToScene(QPointF(capsule.width() / 2, 0)).x()
+            pane = self.window.findChild(QQuickItem, "logDetailPane")
+            pane_center = pane.mapToScene(QPointF(pane.width() / 2, 0)).x()
+            self.assertAlmostEqual(center, pane_center, delta=8, msg="选区胶囊在日志区底部居中")
+            self.selection_button("copySelectedLogs")
             button = self.selection_button("clearLogSelection")
             QTest.mouseClick(self.window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                              button.mapToScene(QPointF(button.width() / 2, button.height() / 2)).toPoint())
@@ -233,8 +237,9 @@ class LogSelectionQmlTests(unittest.TestCase):
         log_id = self.ids()[0]
         self.click(log_id)
         self.assertEqual(self.view.property("selectedCount"), 1)
+        # 点空白处（避开底部居中的选区胶囊）
         QTest.mouseClick(self.window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
-                         self.view_point(self.view.height() - 20))
+                         self.view_point(self.view.height() - 20, 0.08))
         QTest.qWait(30)
         self.assertEqual(self.view.property("selectedCount"), 0)
 
@@ -350,8 +355,8 @@ class LogSelectionQmlTests(unittest.TestCase):
         self.assertFalse(self.warnings, "\n".join(self.warnings))
 
     def test_log_tools_adapt_to_window_width(self):
-        # 约 1104px 以下放不下切换控件，收进 ▾ 菜单
-        for width, toggle_visible in ((960, False), (1100, False), (1150, True), (1280, True), (1800, True)):
+        # 没有轮次时右侧日志区占满宽度，960px 也放得下切换控件；有轮次的窄屏情形见 test_task_runs_and_log_accordion
+        for width, toggle_visible in ((960, True), (1100, True), (1150, True), (1280, True), (1800, True)):
             with self.subTest(width=width):
                 self.window.setProperty("width", width)
                 QTest.qWait(80)
@@ -446,7 +451,7 @@ class LogSelectionQmlTests(unittest.TestCase):
         QTest.qWait(80)
 
         # 文本模式下不显示列表选区按钮；切回列表恢复
-        self.assertFalse(self.window.findChild(QQuickItem, "copySelectedLogs").isVisible())
+        self.assertFalse(self.window.findChild(QQuickItem, "copySelectedLogsFloating").isVisible())
         self.switch_mode("logModeList")
         self.assertTrue(self.view.isVisible())
         self.assertFalse(pane.isVisible())

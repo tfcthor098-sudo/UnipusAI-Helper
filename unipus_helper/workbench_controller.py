@@ -22,6 +22,7 @@ from . import app_runtime
 from .accounts import mask_username
 from .browser import quit_driver as close_browser_driver
 from .course_catalog import CourseCatalogMixin
+from .next_round_queue import NextRoundQueueMixin
 from .homework import (answer_homework, is_homework_task, is_submitted_homework, read_homework_scores,
                        scan_homework)
 from .paths import PROJECT_ROOT
@@ -68,7 +69,7 @@ class _ExceptionCapture(logging.Handler):
             pass
 
 
-class WorkbenchController(CourseCatalogMixin):
+class WorkbenchController(CourseCatalogMixin, NextRoundQueueMixin):
     # 由 UCampusBot.start() 注入 AccountStore；为 None 时账号管理不可用。
     account_store = None
 
@@ -84,6 +85,8 @@ class WorkbenchController(CourseCatalogMixin):
         self._stop_requested = threading.Event()
         self._tasks = []
         self._selected = set()
+        self._active_task_ids = set()  # 本轮正在执行的任务（不可再进下一轮）
+        self._queued_next_ids = set()  # 处理进行中预选的下一轮任务
         self._logs = []
         self._log_id = 0
         self._log_runs = []
@@ -476,6 +479,7 @@ class WorkbenchController(CourseCatalogMixin):
             redo_threshold = getattr(getattr(self.solver, "config", None), "score_threshold", 80)
             if type(redo_threshold) not in (int, float):
                 redo_threshold = 80
+            active_ids, queued_ids, queue_mode = self._active_ids(), self._queued_ids(), self._queue_mode()
             tasks = [{"id": t["id"], "title": t.get("l1_title") or t.get("display", ""),
                       "unit": t.get("unit_label") or "当前单元", "unitName": t.get("unit_name", ""),
                       "section": t.get("section") or t.get("l2_title") or "课程任务",
@@ -489,6 +493,8 @@ class WorkbenchController(CourseCatalogMixin):
                       "redo_unconfirmed": bool(t.get("redo_unconfirmed")),
                       "progress": t.get("progress"), "status": t.get("status", "unknown"),
                       "selected": t["id"] in self._selected, "questionDetails": details,
+                      "inActiveRound": t["id"] in active_ids, "queuedNext": t["id"] in queued_ids,
+                      "queueable": queue_mode and self._can_queue_task(t, redo_threshold),
                       "questionCoverage": coverage}
                      for t in self._tasks
                      for details, coverage in (t.get("_question_progress", ([], "")),)]
@@ -506,6 +512,7 @@ class WorkbenchController(CourseCatalogMixin):
             return copy.deepcopy({
                 "version": self._globals.get("APP_VERSION", "3.9.20"),
                 "ready": self._ready, "busy": self._operation is not None, "operation": self._operation,
+                "canQueueNext": queue_mode, "queuedNextCount": len(queued_ids), "activeTaskCount": len(active_ids),
                 "status": self._status, "error": self._error,
                 "excludeUngraded": self._exclude_ungraded, "debug": bool(app_runtime.DEBUG_MODE),
                 "tasks": tasks, "logs": self._logs, "account": account,
@@ -530,6 +537,8 @@ class WorkbenchController(CourseCatalogMixin):
     def set_selection(self, ids, selected):
         with self._lock:
             if self._operation:
+                if self._queue_mode():
+                    return self._queue_set_selection(ids, selected)
                 return {"ok": False, "error": "请先停止当前操作，再调整任务。"}
             redo_threshold = getattr(getattr(self.solver, "config", None), "score_threshold", 80)
             if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
@@ -549,6 +558,8 @@ class WorkbenchController(CourseCatalogMixin):
     def toggle_selection(self, ids):
         with self._lock:
             if self._operation:
+                if self._queue_mode():
+                    return self._queue_toggle(ids)
                 return {"ok": False, "error": "请先停止当前操作，再调整任务。"}
             valid_ids = {task["id"] for task in self._tasks
                          if task["id"] in ids and selectable_task(task, self._exclude_ungraded)
@@ -574,6 +585,8 @@ class WorkbenchController(CourseCatalogMixin):
             return {"ok": False, "error": "选择方式无效。"}
         with self._lock:
             if self._operation:
+                if self._queue_mode():
+                    return self._queue_select(mode, ids)
                 return {"ok": False, "error": "当前操作进行中。"}
             redo_threshold = getattr(getattr(self.solver, "config", None), "score_threshold", 80)
             scope = {item for item in ids if isinstance(item, str)}
@@ -599,6 +612,8 @@ class WorkbenchController(CourseCatalogMixin):
     def set_exclude_ungraded(self, enabled):
         with self._lock:
             if self._operation:
+                if self._queue_mode():
+                    return self._queue_exclude_ungraded(enabled)
                 return {"ok": False, "error": "当前操作进行中。"}
             self._exclude_ungraded = bool(enabled)
             if enabled:
@@ -623,6 +638,7 @@ class WorkbenchController(CourseCatalogMixin):
         self._status = ("正在扫描作业" if action == "scan_homework"
                         else "正在扫描" if action.startswith("scan")
                         else "正在查分" if action == "rescore" else "正在处理")
+        self._mark_active_round(action, tasks)
         self._begin_log_run(action, tasks=tasks if action in ("run", "rescore") else (), action_label=action_label)
         self._worker = threading.Thread(target=self._run_operation, args=(action,),
                                         daemon=True, name="course-operation")
@@ -698,6 +714,7 @@ class WorkbenchController(CourseCatalogMixin):
             return selected
 
     def _run_operation(self, action):
+        outcome = None
         try:
             if getattr(self, "_current_run", None) is None and action not in ("run", "rescore"):
                 self._begin_log_run(action)
@@ -789,6 +806,7 @@ class WorkbenchController(CourseCatalogMixin):
                 stopped = self._stop_requested.is_set() or (self.solver is not None and self.solver._should_stop())
                 self._status = "已停止" if stopped else "就绪"
             self._finish_log_run(status="stopped" if stopped else "done")
+            outcome = "stopped" if stopped else "done"
         except Exception as exc:
             if self._closed.is_set():
                 return
@@ -799,14 +817,19 @@ class WorkbenchController(CourseCatalogMixin):
             if self.logger:
                 self.logger.error("Workbench operation failed", exc_info=True)
             self._finish_log_run(status="error", error_message=self._error)
+            outcome = "error"
         finally:
             with self._lock:
-                self._operation = None
-                self._explicit_run_ids = None
-                self._explicit_rescore_ids = None
-                if getattr(self, "_current_run", None) is not None:
-                    self._current_run = None
-                    self._active_log_run_id = 0
+                # 本轮已归档；正常结束且有预选时就地接力新一轮（新线程的 _operation 不能被这里清掉）
+                relayed = self._settle_next_round(action, outcome)
+                if not relayed:
+                    self._active_task_ids = set()
+                    self._operation = None
+                    self._explicit_run_ids = None
+                    self._explicit_rescore_ids = None
+                    if getattr(self, "_current_run", None) is not None:
+                        self._current_run = None
+                        self._active_log_run_id = 0
 
     def _scan_homework(self):
         """读取「我的作业」待作答、批阅中、已批阅，已批阅的同时读取分数。扫描后默认不勾选。"""

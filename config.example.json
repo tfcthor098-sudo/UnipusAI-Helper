@@ -7,6 +7,8 @@
   "model": "",
   "max_tokens": 32768,
   "temperature": 0.3,
+  "active_model_id": "",
+  "model_profiles": [],
   "record_score_threshold": 70,
   "score_threshold": 80,
   "skip_record_mode": "off",
