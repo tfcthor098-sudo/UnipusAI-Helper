@@ -70,7 +70,7 @@ class WritingRequirementTests(unittest.TestCase):
     def test_business_announcement_uses_default_length(self):
         requirement = writing_requirement(TASK_TEXT, DIRECTIONS)
         self.assertEqual((requirement.min_words, requirement.max_words, requirement.explicit),
-                         (150, 200, False))
+                         (200, 250, False))
 
     def test_explicit_word_count_wins(self):
         requirement = writing_requirement("Write an email of about 120 words to your client.")
@@ -131,12 +131,17 @@ class PromptTests(unittest.TestCase):
     def test_writing_prompt_requires_length_and_drops_concise(self):
         prompt = self.builder().build([writing_question()], DIRECTIONS)
         self.assertIn("1. 【写作题】", prompt)
-        self.assertIn("正文不少于 150 个英文单词", prompt)
+        self.assertIn("正文不少于 200 个英文单词", prompt)
+        self.assertIn("目标 200-250 词", prompt)
         self.assertIn("写作题: 1.完整正文", prompt)
         self.assertIn("不要用 Markdown", prompt)
         self.assertIn("按英文应用文规范分段", prompt)
         self.assertIn("语言地道通顺", prompt)
+        self.assertIn("CET-6", prompt)
+        self.assertIn("定语/状语从句", prompt)
         self.assertIn("去模板化与用词", prompt)
+        self.assertIn("严禁编造材料里没有给出的人名、公司名、邮箱、网址或电话号码", prompt)
+        self.assertIn("实质内容应占正文 80% 以上", prompt)
         self.assertNotIn("简洁", prompt)
         self.assertNotIn("简答题: 1.", prompt)
 
@@ -234,21 +239,32 @@ class EnsureWritingLengthTests(QuietTests):
         return app.AISolver._ensure_writing_length(self.solver, question, answer, DIRECTIONS)
 
     def test_long_enough_answer_is_kept(self):
-        answer = "写作题: 1. " + essay(160)
+        answer = "写作题: 1. " + essay(210)
         self.assertEqual(self.ensure(writing_question(), answer), answer)
         self.solver.ai_client.ask.assert_not_called()
 
     def test_short_answer_is_expanded_before_writing(self):
-        longer = "写作题: 1. " + essay(170)
+        longer = "写作题: 1. " + essay(215)
         self.solver.ai_client.ask.return_value = longer
         self.assertEqual(self.ensure(writing_question(), SHORT_ANSWER), longer)
         call = self.solver.ai_client.ask.call_args
         self.assertFalse(call.kwargs['remember'])
         self.assertIn("【扩写要求】", call.args[0])
-        self.assertIn("少于要求的 150 词", call.args[0])
+        self.assertIn("少于要求的 200 词", call.args[0])
         self.assertIn("整篇自然重写衔接", call.args[0])
+        self.assertIn("高阶商务/学术词汇", call.args[0])
+        self.assertIn("严禁编造材料里没有的人名、公司名、邮箱、网址或电话号码", call.args[0])
         self.assertIn("Dear Purchasing Team,", call.args[0])
         self.assertNotIn("**", call.args[0])
+
+    def test_173_word_default_writing_triggers_expansion_to_200_plus(self):
+        # 复现 2026-12-16 Unit 2 实测 173 词内容仅 3.0 星：默认下限提到 200 后应先扩写再写入
+        draft_173 = "写作题: 1. " + essay(171)  # essay(n) 含称呼 3 词 + 落款 2 词，总计 n+2 词
+        expanded = "写作题: 1. " + essay(220)
+        self.solver.ai_client.ask.return_value = expanded
+        self.assertEqual(self.ensure(writing_question(), draft_173), expanded)
+        self.assertEqual(self.solver.ai_client.ask.call_count, 1)
+        self.assertIn("只有 173 个英文单词，少于要求的 200 词", self.solver.ai_client.ask.call_args.args[0])
 
     def test_keeps_longest_version_when_still_short(self):
         self.solver.ai_client.ask.side_effect = [essay(110), essay(100)]
@@ -266,7 +282,7 @@ class EnsureWritingLengthTests(QuietTests):
         self.solver.ai_client.ask.assert_not_called()
 
     def test_page_flow_writes_expanded_answer(self):
-        longer = essay(170)
+        longer = essay(215)
         self.solver.parser.parse_all.return_value = ([writing_question()], DIRECTIONS)
         self.solver.ai_client.ask.side_effect = [SHORT_ANSWER, longer]
         self.assertTrue(app.AISolver._process_current_tab_content(self.solver, 'chapter', 'task', 0, 0))

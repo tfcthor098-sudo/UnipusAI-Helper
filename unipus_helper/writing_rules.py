@@ -10,8 +10,8 @@ import re
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-# 没写明字数的写作题按这个区间要求；题目带 short / brief 时用短一档。
-DEFAULT_WRITING_WORDS = (150, 200)
+# 没写明字数的写作题按这个区间要求（兼顾 iCorrect 对有效正文篇幅与内容展开深度的评分要求）；题目带 short / brief 时用短一档。
+DEFAULT_WRITING_WORDS = (200, 250)
 DEFAULT_SHORT_WRITING_WORDS = (80, 120)
 
 _NUM = r'(\d{2,4})'
