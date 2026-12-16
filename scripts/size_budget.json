@@ -42,6 +42,10 @@
     "unipus_helper/publish/executor.py": {
       "limit": 1109,
       "reason": "存量超标，2026-12-15 建立预算时登记（当时 1009 行）"
+    },
+    "unipus_helper/solver/task_flow.py": {
+      "limit": 1168,
+      "reason": "2026-12-16 低分自动复重做受阻不再覆写已完成状态、旧版播放器根路由宽限等待与目录重进一次、重做入口诊断补页面加载状态（当时 1068 行，原 997 行）"
     }
   },
   "functions": {

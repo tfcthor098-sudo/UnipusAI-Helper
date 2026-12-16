@@ -1065,9 +1065,11 @@ class WorkbenchController(CourseCatalogMixin):
             task["status"] = "done"
             self._selected.discard(task["id"])
             self._completed += 1
+            # 本次已提交出分、只是同轮后续自动重做受阻（solver 设置），按完成记录并附说明
+            retry_stop = task.pop("_retry_stop_reason", "")
             if task.get("_batch_initially_completed"):
                 self._redone_completed += 1
-            if task.get("redo_unavailable"):
+            elif task.get("redo_unavailable") and not retry_stop:
                 self._already_completed += 1
             else:
                 self._newly_completed += 1
@@ -1081,18 +1083,25 @@ class WorkbenchController(CourseCatalogMixin):
                           "可读取分数。", "success")
             return
         score = task.get("session_score")
+        title = task.get("l1_title", "")
+        detail = {"redo_unconfirmed": "已完成本次作答，后续自动重做未确认入口",
+                  "redo_unavailable": "已完成本次作答，平台限制再次重做"}.get(retry_stop, "")
         if task.get("_batch_initially_completed"):
-            self._record_run_task(task, "redone")
-            self._add_log(f"已重新处理此前完成的任务：{task.get('l1_title', '')}", "success")
-            return
-        elif type(score) in (int, float):
-            suffix = f"，得分 {score:g}"
-        elif task.get("is_scored") is False:
-            suffix = "，不计分"
+            self._record_run_task(task, "redone", detail=detail)
+            self._add_log(f"已重新处理此前完成的任务：{title}", "success")
         else:
-            suffix = "，本次未读到成绩"
-        self._record_run_task(task, "done")
-        self._add_log(f"已完成：{task.get('l1_title', '')}{suffix}", "success")
+            if type(score) in (int, float):
+                suffix = f"，得分 {score:g}"
+            elif task.get("is_scored") is False:
+                suffix = "，不计分"
+            else:
+                suffix = "，本次未读到成绩"
+            self._record_run_task(task, "done", detail=detail)
+            self._add_log(f"已完成：{title}{suffix}", "success")
+        if detail:
+            score_part = f"最新得分 {score:g}，" if type(score) in (int, float) else ""
+            hint = "，可在「任务处理」里再点「重做低分」" if retry_stop == "redo_unconfirmed" else ""
+            self._add_log(f"{title}：{detail}（{score_part}仍低于阈值{hint}）", "warning")
 
     def _task_skipped(self, task):
         with self._lock:

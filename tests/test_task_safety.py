@@ -18,6 +18,7 @@ import unipus_helper.executor.dropdown as dropdown_executor
 import unipus_helper.page_scripts as page_scripts
 import unipus_helper.page_waits as page_waits
 from unipus_helper.course_catalog import CourseCatalogMixin, select_course_unit
+from unipus_helper.run_history import create_run_record, hydrate_run_record
 from unipus_helper.workbench_controller import WorkbenchController
 
 
@@ -466,6 +467,75 @@ class TaskCompletionTests(QuietTests):
         controller.solver = SimpleNamespace(config=SimpleNamespace(score_threshold=80))
         self.assertEqual(controller.select_tasks('redo', ['task-0']), {'ok': True})
         self.assertEqual(controller._selected, {'task-0'})
+
+    def _run_low_score_retry_blocked(self, retry_status, *, was_completed):
+        """本轮第 1 次作答已提交出分（70），同轮自动复重做返回 retry_status。"""
+        solver = solver_stub()
+        solver.config = SimpleNamespace(answer_api_enabled=False, score_threshold=90)
+        solver._last_question_types = {m.QuestionType.TEXT}
+        solver._read_task_score.side_effect = [70.0]
+        solver._score_is_abnormal.side_effect = lambda score: score < 90
+        solver._run_tracked_tab.side_effect = lambda tab, *_args: m.AISolver._run_tracked_tab(solver, tab, *_args)
+        solver._process_selected_tab.side_effect = ['done', retry_status]
+        extra = {'status': 'done', 'score': 19, 'redo_requested': True} if was_completed else {'status': 'todo'}
+        tab = {'id': 'task-0', 'l1_title': 'Writing task', 'display': 'Writing task',
+               'unit_label': 'Unit 2', 'section': 'Career skills', 'is_scored': True, **extra}
+        controller = object.__new__(WorkbenchController)
+        controller._lock = threading.RLock()
+        controller._selected = {'task-0'}
+        controller._completed = controller._newly_completed = 0
+        controller._redone_completed = controller._already_completed = 0
+        controller._add_log = MagicMock()
+        tab['_batch_initially_completed'] = was_completed
+        controller._current_run = create_run_record(1, 'run', tasks=[tab])
+        finished = []
+        with contextlib.redirect_stdout(io.StringIO()), self.assertLogs(m.logger, level='WARNING'):
+            self.assertTrue(m.AISolver.process_selected_tabs(
+                solver, [tab], on_task_done=controller._task_done,
+                on_task_skip_finished=lambda task: finished.append(task['id'])))
+        self.assertEqual(finished, [])
+        self.assertEqual(solver._process_selected_tab.call_count, 2)
+        item = hydrate_run_record(controller._current_run, [tab], score_threshold=90)['tasks'][0]
+        return tab, controller, item
+
+    def test_low_score_retry_unconfirmed_after_successful_redo_keeps_done(self):
+        tab, controller, item = self._run_low_score_retry_blocked('redo_unconfirmed', was_completed=True)
+        self.assertEqual(tab['score'], 70.0)
+        self.assertEqual(tab['status'], 'done')
+        self.assertIs(tab['redo_unconfirmed'], True)
+        self.assertIs(tab['redo_unavailable'], False)
+        self.assertEqual(tab['status_text'], '已完成（低分，再次重做入口未确认）')
+        self.assertNotIn('_retry_stop_reason', tab)  # 控制器读完即清
+        self.assertEqual((controller._redone_completed, controller._newly_completed,
+                          controller._already_completed), (1, 0, 0))
+        self.assertEqual(item['outcome'], 'redone')
+        self.assertEqual(item['outcomeLabel'], '重做完成')
+        self.assertEqual(item['scoreChangeText'], '19 → 70 分')
+        self.assertIn('后续自动重做未确认入口', item['detail'])
+        self.assertIs(item['canRedo'], True)
+        warnings = [c.args[0] for c in controller._add_log.call_args_list if c.args[1:] == ('warning',)]
+        self.assertTrue(any('最新得分 70' in text for text in warnings))
+
+    def test_low_score_retry_unavailable_after_successful_redo_keeps_done_and_locks_redo(self):
+        tab, controller, item = self._run_low_score_retry_blocked('redo_unavailable', was_completed=True)
+        self.assertEqual(tab['score'], 70.0)
+        self.assertIs(tab['redo_unavailable'], True)
+        self.assertIs(tab['redo_unconfirmed'], False)
+        self.assertEqual(tab['status_text'], '已完成（低分，平台限制再次重做）')
+        self.assertEqual(item['outcome'], 'redone')
+        self.assertEqual(item['outcomeLabel'], '重做完成')
+        self.assertIn('平台限制再次重做', item['detail'])
+        self.assertIs(item['canRedo'], False)
+
+    def test_new_task_low_score_retry_unconfirmed_still_counts_as_newly_done(self):
+        for retry_status in ('redo_unconfirmed', 'redo_unavailable'):
+            with self.subTest(retry_status=retry_status):
+                tab, controller, item = self._run_low_score_retry_blocked(retry_status, was_completed=False)
+                self.assertEqual(tab['score'], 70.0)
+                self.assertEqual(item['outcome'], 'done')
+                self.assertEqual(item['outcomeLabel'], '新完成')
+                self.assertEqual((controller._newly_completed, controller._redone_completed,
+                                  controller._already_completed), (1, 0, 0))
 
     def test_completed_low_score_task_with_redo_entry_is_reprocessed(self):
         solver = solver_stub()

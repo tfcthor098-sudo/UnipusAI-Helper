@@ -2,6 +2,7 @@
 import re
 import time
 from typing import List, Optional, Dict, Callable
+from urllib.parse import urlsplit
 
 from selenium.common.exceptions import NoSuchWindowException, StaleElementReferenceException
 from selenium.webdriver.common.by import By
@@ -20,6 +21,15 @@ from unipus_helper.page_waits import _format_webdriver_error, _SsoRedirectError,
 # 直接调用这些方法，所以不能改成 type(self).xxx）。本模块不能 import solver.py（循环导入），
 # 由 unipus_helper.solver.solver 在定义 AISolver 后设置。
 AISolver = None
+
+
+def _is_explorationpc_root_route(url) -> bool:
+    """旧版播放器停在课程根路由（#/course-v2:.../，还没进 /courseware/... 具体任务页）时返回 True。
+    播放器的查询参数只到课程级，具体任务全靠 fragment 里的 /courseware/<id> 决定。"""
+    if not isinstance(url, str) or '/_explorationpc_default/' not in url:
+        return False
+    fragment = urlsplit(url).fragment.strip('/')
+    return fragment.startswith('course-v2:') and '/courseware/' not in f'/{fragment}/'
 
 
 class TaskFlowMixin:
@@ -141,6 +151,7 @@ class TaskFlowMixin:
                 retries = int(was_completed)
                 retry_status = status
                 retry_failed = False
+                retry_redo_stop = None
                 while score is not None and self._score_is_abnormal(score) and retries < 3:
                     if self._should_stop():
                         break
@@ -152,6 +163,10 @@ class TaskFlowMixin:
                     for cache_name in ('_publish_processed_groups', '_processed_video_tabs', '_skipped_video_tabs'):
                         if hasattr(self, cache_name):
                             getattr(self, cache_name).clear()
+                    # 提交按钮刚消失就立刻重进目录，旧版播放器容易停在课程根路由；先留一点同步时间。
+                    settle = self.LOW_SCORE_RETRY_SETTLE_SECONDS
+                    if type(settle) in (int, float) and settle > 0 and self.stop_requested.wait(settle):
+                        break
                     tab['_low_score_retry'] = True
                     tab['_low_score_retry_score'] = score
                     try:
@@ -181,7 +196,7 @@ class TaskFlowMixin:
                         tab.pop('_low_score_retry', None)
                         tab.pop('_low_score_retry_score', None)
                     if retry_status != 'done':
-                        if retry_status in ('redo_unavailable', 'redo_unconfirmed', 'auth_failed'):
+                        if retry_status == 'auth_failed':
                             status = retry_status
                         break
                     consecutive_driver_timeouts = 0
@@ -201,10 +216,9 @@ class TaskFlowMixin:
                         print("  登录状态已失效且自动重新登录未完成，已暂停批量处理；当前和剩余任务已保留勾选")
                         break
                     if retry_status in ('redo_unavailable', 'redo_unconfirmed'):
-                        status = retry_status
-                        if score is not None:
-                            confirm_task_score(tab, score, 'player')
-                            tab['session_score'] = score
+                        # 本轮前面那次作答已提交出分，后续自动重做受阻不能把成功改写成「已保留原成绩」。
+                        retry_redo_stop = retry_status
+                        print("  前一次作答已提交并出分，按已完成记录并保留最新成绩")
                     else:
                         retry_failed = True
                 if status == 'done':
@@ -213,9 +227,17 @@ class TaskFlowMixin:
                     else:
                         done_count += 1
                     tab['status'] = 'done'
-                    tab['status_text'] = '已完成（低分，重做未确认）' if retry_failed else '已完成'
-                    tab.pop('redo_unavailable', None)
-                    tab.pop('redo_unconfirmed', None)
+                    if retry_redo_stop:
+                        stop_unavailable = retry_redo_stop == 'redo_unavailable'
+                        tab['status_text'] = ('已完成（低分，平台限制再次重做）' if stop_unavailable
+                                              else '已完成（低分，再次重做入口未确认）')
+                        tab['redo_unavailable'] = stop_unavailable
+                        tab['redo_unconfirmed'] = not stop_unavailable
+                        tab['_retry_stop_reason'] = retry_redo_stop
+                    else:
+                        tab['status_text'] = '已完成（低分，重做未确认）' if retry_failed else '已完成'
+                        for key in ('redo_unavailable', 'redo_unconfirmed', '_retry_stop_reason'):
+                            tab.pop(key, None)
                     if score is not None or not was_completed:
                         tab['session_score'] = score
                     if score is not None:
@@ -427,7 +449,10 @@ class TaskFlowMixin:
                 if (visibleControls.length >= 40) break;
             }
             diag = {url: location.href, iframes: document.querySelectorAll('iframe').length,
-                matched: buttons.length, controls: visibleControls};
+                matched: buttons.length, controls: visibleControls,
+                readyState: document.readyState || '',
+                spinning: Array.from(document.querySelectorAll('.ant-spin-spinning, [aria-busy="true"]')).some(visible),
+                bodyHead: (document.body ? (document.body.innerText || '') : '').replace(/\s+/g, ' ').trim().slice(0, 120)};
         }
         if (button) button.click();
         return {hint: answerMatch ? answerMatch[0].slice(0, 1500) : '', clicked: !!button,
@@ -571,6 +596,12 @@ class TaskFlowMixin:
                            f"/video:{direct.get('videoCount', 0)}"
                            f"/shell:{bool(direct.get('hasQuestionShell'))}"
                            f"/tip:{bool(direct.get('hasTipDetail'))}")
+        # 页面加载状态：还在转圈，还是已经渲染出一段没有按钮的提示
+        if 'readyState' in diag or 'spinning' in diag:
+            direct_text += f" state={diag.get('readyState') or '?'}/spin={bool(diag.get('spinning'))}"
+        body_head = ' '.join(str(diag.get('bodyHead') or '').split())[:80]
+        if body_head:
+            direct_text += f' body="{body_head}"'
         logger.warning("重做入口未确认（%s）：url=%s iframe=%s 可见控件=%s%s",
                        reason, diag.get('url', ''), diag.get('iframes', 0), ' | '.join(controls), direct_text)
         preview = '、'.join(controls[:12]) or '无'
@@ -578,6 +609,9 @@ class TaskFlowMixin:
 
     REDO_ENTRY_WAIT_SECONDS = 8.0
     REDO_ENTRY_POLL_SECONDS = 0.5
+    # 旧版播放器停在课程根路由或仍在转圈时，基础等待到期后再宽限一次（基础等待不足 1 秒的测试不触发）
+    REDO_ROUTE_GRACE_SECONDS = 10.0
+    LOW_SCORE_RETRY_SETTLE_SECONDS = 1.5
 
     def _wait_completed_task_redo_entry(self):
         """轮询查找重做入口：返回 True/False/None/'auth_failed'，'publish' 表示交给 iPublish 流程处理，
@@ -585,6 +619,7 @@ class TaskFlowMixin:
         deadline = time.monotonic() + self.REDO_ENTRY_WAIT_SECONDS
         stop_event = getattr(self, 'stop_requested', None)
         relogin_tried = False
+        grace_used = False
         while True:
             if AISolver._is_currently_on_sso(self):
                 if relogin_tried or not self._recover_sso_login():
@@ -608,6 +643,16 @@ class TaskFlowMixin:
                 if direct.get('ready') is True:
                     return 'direct_editable'
             remaining = deadline - time.monotonic()
+            if remaining <= 0 and not grace_used:
+                grace_used = True
+                base, grace = self.REDO_ENTRY_WAIT_SECONDS, self.REDO_ROUTE_GRACE_SECONDS
+                loading = isinstance(diag, dict) and (
+                    _is_explorationpc_root_route(diag.get('url')) or diag.get('spinning') is True)
+                if (loading and type(base) in (int, float) and base >= 1.0
+                        and type(grace) in (int, float) and grace > 0):
+                    print(f"    页面仍在加载课程路由/界面，延长等待 {grace:g} 秒…")
+                    deadline = time.monotonic() + grace
+                    remaining = grace
             if remaining <= 0:
                 self._report_redo_entry_unconfirmed()
                 return None
@@ -647,6 +692,30 @@ class TaskFlowMixin:
             return False
         self._redo_prepared_for_attempt = True
         return True
+
+    def _reopen_task_stuck_on_root_route(self, tab: Dict, tab_name: str, course_home_url: str) -> str:
+        """重做入口未确认且旧版播放器停在课程根路由（没进 /courseware/...）时，回目录重新打开任务一次。
+
+        当前 URL 不含任务路由，刷新没用，只能重新点目录。返回 'ready' 表示重新打开后入口已确认；
+        '' 表示不适用或仍未确认（调用方按 _tab_failure_status 返回）；其他值是要直接返回的状态。"""
+        diag = getattr(self, '_last_redo_entry_diag', None)
+        if (getattr(self, '_last_tab_outcome', '') != 'redo_unconfirmed' or not course_home_url
+                or not isinstance(diag, dict) or not _is_explorationpc_root_route(diag.get('url'))):
+            return ''
+        print("    播放器停留在课程根路由未进入具体任务页，返回目录重新打开一次…")
+        self.driver.get(course_home_url)
+        if self.stop_requested.wait(1.5):
+            return 'stopped'
+        opened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
+        if opened != 'clicked':
+            return opened
+        if self.stop_requested.wait(3):
+            return 'stopped'
+        AISolver._wait_auth_redirect_settle(self)
+        # 登录跳转由 _wait_completed_task_redo_entry 自己识别并恢复
+        self._last_tab_outcome = ''
+        self._last_redo_entry_diag = None
+        return 'ready' if self._prepare_selected_low_score_redo(tab_name) else ''
 
     def _read_task_score(self) -> Optional[float]:
         try:
@@ -935,7 +1004,9 @@ class TaskFlowMixin:
                     if AISolver._is_currently_on_sso(self):
                         return 'auth_failed'
             if not self._prepare_selected_low_score_redo(tab_name):
-                return self._tab_failure_status()
+                reopened = AISolver._reopen_task_stuck_on_root_route(self, tab, tab_name, course_home_url)
+                if reopened != 'ready':
+                    return reopened or self._tab_failure_status()
             success = self._process_tab_with_accumulation(tab_name, task_idx, 0)
             if self._should_stop():
                 return 'stopped'

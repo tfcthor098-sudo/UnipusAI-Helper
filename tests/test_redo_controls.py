@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 import tempfile
@@ -14,6 +15,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
 from UnipusAI_Helper import AISolver
+from unipus_helper.solver.task_flow import _is_explorationpc_root_route
 
 
 class RedoOutcomeTests(unittest.TestCase):
@@ -222,6 +224,27 @@ class RedoOutcomeTests(unittest.TestCase):
         logged = ' '.join(str(arg) for arg in log.warning.call_args.args)
         self.assertIn('direct=submit:True/editable:0/video:1/shell:True/tip:True', logged)
 
+    def test_unconfirmed_diagnostics_append_page_state_after_direct(self):
+        solver = object.__new__(AISolver)
+        solver._last_redo_entry_diag = {
+            'url': ROOT_URL, 'iframes': 1, 'matched': 0, 'controls': ['a.ant-breadcrumb-link:"课程"'],
+            'direct': {'submitFound': False, 'editableCount': 0, 'videoCount': 0,
+                       'hasQuestionShell': True, 'hasTipDetail': False},
+            'readyState': 'complete', 'spinning': True, 'bodyHead': '  加载中\n请稍候 ' + 'x' * 120}
+        with patch('unipus_helper.solver.task_flow.logger') as log, patch('builtins.print'):
+            solver._report_redo_entry_unconfirmed()
+        logged = ' '.join(str(arg) for arg in log.warning.call_args.args)
+        self.assertIn('direct=submit:False/editable:0/video:0/shell:True/tip:False state=complete/spin=True '
+                      'body="加载中 请稍候 x', logged)
+        self.assertNotIn('x' * 80, logged)  # bodyHead 截到 80 字
+        # 旧诊断（没有这几个字段）不追加任何内容
+        solver._last_redo_entry_diag = {'url': 'pc.html', 'iframes': 1, 'matched': 0, 'controls': []}
+        with patch('unipus_helper.solver.task_flow.logger') as log, patch('builtins.print'):
+            solver._report_redo_entry_unconfirmed()
+        logged = ' '.join(str(arg) for arg in log.warning.call_args.args)
+        self.assertNotIn('state=', logged)
+        self.assertNotIn('body=', logged)
+
     def test_video_page_submit_button_check_is_false_without_driver_or_on_script_error(self):
         solver = object.__new__(AISolver)
         self.assertIs(solver._has_video_page_submit_button(), False)
@@ -259,6 +282,137 @@ class RedoOutcomeTests(unittest.TestCase):
         # 原始字符串里写成 \\s 时，浏览器拿到的正则会去匹配“反斜杠+s”，空白处理全部失效。
         self.assertNotIn(r'\\s', AISolver.REDO_ENTRY_JS)
         self.assertIn(r'/\s+/g', AISolver.REDO_ENTRY_JS)
+
+
+ROOT_URL = ('https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1862698299552702464'
+            '&courseResourceId=20001421420#/course-v2:7638a0e510125b4+ydylgjkwhswjjkc_2+20240704/')
+TASK_URL = ROOT_URL + 'courseware/73f18100c002750/747f5a40a00223c/747f5a40b04223c/747f5a40b05223c'
+
+
+class ExplorationRootRouteTests(unittest.TestCase):
+    """旧版播放器停在课程根路由 #/course-v2:.../（还没进 /courseware/...）时的宽限等待与目录重进。"""
+
+    def test_root_route_detection(self):
+        for url in (ROOT_URL, ROOT_URL.rstrip('/'),
+                    'https://ucontent.unipus.cn/_explorationpc_default/pc.html#/course-v2:abc'):
+            with self.subTest(url=url):
+                self.assertTrue(_is_explorationpc_root_route(url))
+        for url in (TASK_URL, '', None, 'pc.html',
+                    'https://ucloud.unipus.cn/app/cmgt/resource-detail/course-abc',
+                    'https://ucontent.unipus.cn/_ipublish_default/index.html#/course-v2:abc/'):
+            with self.subTest(url=url):
+                self.assertFalse(_is_explorationpc_root_route(url))
+
+    def _waiting_solver(self, diag, results, *, wait_seconds=1.0, grace=0.5):
+        clock = [0.0]
+        solver = object.__new__(AISolver)
+        solver._redo_current_attempt = True
+        solver._redo_prepared_for_attempt = False
+        solver._redo_original_score = 19
+        solver._last_tab_outcome = ''
+        solver._score_is_abnormal = Mock(return_value=True)
+        solver.stop_requested = threading.Event()
+        solver.REDO_ENTRY_WAIT_SECONDS = wait_seconds
+        solver.REDO_ENTRY_POLL_SECONDS = 0.001
+        solver.REDO_ROUTE_GRACE_SECONDS = grace
+        solver._is_currently_on_sso = Mock(return_value=False)
+        solver._is_publish_page = Mock(return_value=False)
+        solver._check_direct_editable_redo_page = Mock(return_value={'ready': False})
+        outcomes = iter(results)
+
+        def scan(*_args, **_kwargs):
+            clock[0] += 2.0  # 每次扫描都让基础等待超时，用假时钟保证测试毫秒级完成
+            solver._last_redo_entry_diag = dict(diag)
+            return next(outcomes)
+
+        solver._prepare_completed_task_redo = Mock(side_effect=scan)
+        return solver, patch('unipus_helper.solver.task_flow.time.monotonic', side_effect=lambda: clock[0])
+
+    def test_root_route_or_spinner_gets_one_grace_extension(self):
+        for diag in ({'url': ROOT_URL, 'controls': []},
+                     {'url': TASK_URL, 'controls': [], 'spinning': True}):
+            with self.subTest(diag=diag):
+                solver, clock = self._waiting_solver(diag, [None, True])
+                with clock, patch('builtins.print') as out, patch('unipus_helper.solver.task_flow.logger'):
+                    self.assertTrue(solver._prepare_selected_low_score_redo('Writing task'))
+                self.assertEqual(solver._prepare_completed_task_redo.call_count, 2)
+                self.assertTrue(any('延长等待 0.5 秒' in str(c.args[0]) for c in out.call_args_list))
+
+    def test_grace_extension_happens_only_once(self):
+        solver, clock = self._waiting_solver({'url': ROOT_URL, 'controls': []}, [None, None, True])
+        with clock, patch('builtins.print'), patch('unipus_helper.solver.task_flow.logger'):
+            self.assertFalse(solver._prepare_selected_low_score_redo('Writing task'))
+        self.assertEqual(solver._prepare_completed_task_redo.call_count, 2)
+        self.assertEqual(solver._last_tab_outcome, 'redo_unconfirmed')
+
+    def test_no_grace_for_loaded_page_or_short_test_waits(self):
+        cases = [({'url': TASK_URL, 'controls': [], 'spinning': False}, 1.0),
+                 ({'url': ROOT_URL, 'controls': []}, 0.03)]
+        for diag, wait_seconds in cases:
+            with self.subTest(diag=diag, wait_seconds=wait_seconds):
+                solver, clock = self._waiting_solver(diag, [None, True], wait_seconds=wait_seconds)
+                with clock, patch('builtins.print'), patch('unipus_helper.solver.task_flow.logger'):
+                    self.assertFalse(solver._prepare_selected_low_score_redo('Writing task'))
+                self.assertEqual(solver._prepare_completed_task_redo.call_count, 1)
+
+    def _directory_solver(self, diag_urls):
+        """_process_selected_tab 目录任务分支：第 N 次查找重做入口时页面停在 diag_urls[N]（None 表示找到入口）。"""
+        solver = object.__new__(AISolver)
+        solver.driver = Mock()
+        solver.driver.current_url = 'https://ucloud.unipus.cn/home'
+        solver.ai_client = Mock()
+        solver.stop_requested = threading.Event()
+        solver._should_stop = Mock(return_value=False)
+        solver._ensure_active_window = Mock(return_value=True)
+        solver._last_tab_outcome = ''
+        urls = iter(diag_urls)
+
+        def prepare(_name):
+            url = next(urls)
+            if url is None:
+                return True
+            solver._last_tab_outcome = 'redo_unconfirmed'
+            solver._last_redo_entry_diag = {'url': url, 'controls': []}
+            return False
+
+        solver._prepare_selected_low_score_redo = Mock(side_effect=prepare)
+        solver._process_tab_with_accumulation = Mock(return_value=True)
+        patches = [patch.object(AISolver, '_click_directory_task', return_value='clicked'),
+                   patch.object(AISolver, '_wait_auth_redirect_settle'),
+                   patch.object(AISolver, '_is_currently_on_sso', return_value=False),
+                   patch.object(solver.stop_requested, 'wait', return_value=False),
+                   patch('builtins.print')]
+        return solver, patches
+
+    def _run_directory_task(self, diag_urls):
+        solver, patches = self._directory_solver(diag_urls)
+        tab = {'id': 'task-0', 'l1_title': 'Writing task', '_element': object()}
+        with contextlib.ExitStack() as stack:
+            mocks = [stack.enter_context(p) for p in patches]
+            status = solver._process_selected_tab(tab, 1, 2, 'chapter', 'https://ucloud.unipus.cn/course')
+        return solver, status, mocks[0]
+
+    def test_stuck_root_route_reopens_from_directory_once_and_recovers(self):
+        solver, status, click = self._run_directory_task([ROOT_URL, None])
+        self.assertEqual(status, 'done')
+        self.assertEqual(click.call_count, 2)
+        self.assertEqual(solver._prepare_selected_low_score_redo.call_count, 2)
+        self.assertEqual([c.args[0] for c in solver.driver.get.call_args_list],
+                         ['https://ucloud.unipus.cn/course'] * 2)
+        solver._process_tab_with_accumulation.assert_called_once()
+
+    def test_stuck_root_route_reopens_only_once(self):
+        solver, status, click = self._run_directory_task([ROOT_URL, ROOT_URL, None])
+        self.assertEqual(status, 'redo_unconfirmed')
+        self.assertEqual(click.call_count, 2)
+        self.assertEqual(solver._prepare_selected_low_score_redo.call_count, 2)
+        solver._process_tab_with_accumulation.assert_not_called()
+
+    def test_unconfirmed_on_task_page_does_not_reopen(self):
+        solver, status, click = self._run_directory_task([TASK_URL, None])
+        self.assertEqual(status, 'redo_unconfirmed')
+        self.assertEqual(click.call_count, 1)
+        self.assertEqual(solver._prepare_selected_low_score_redo.call_count, 1)
 
 
 @unittest.skipUnless(os.environ.get('UNIPUS_TEST_CHROMEDRIVER'),
@@ -344,6 +498,16 @@ class RedoControlsBrowserTests(unittest.TestCase):
         self.assertEqual(diag['matched'], 0)
         self.assertTrue(any('submit-btn' in item and '答 案' in item for item in diag['controls']))
         self.assertTrue(any('下一页' in item for item in diag['controls']))
+
+    def test_unconfirmed_scan_reports_loading_state_and_body_head(self):
+        solver = self.check_controls('<div class="ant-spin ant-spin-spinning">loading</div>'
+                                     '<p>  课程  加载中，请稍候 </p>', expected=None)
+        diag = solver._last_redo_entry_diag
+        self.assertIs(diag['spinning'], True)
+        self.assertEqual(diag['readyState'], 'complete')
+        self.assertIn('课程 加载中，请稍候', diag['bodyHead'])
+        solver = self.check_controls('<p>最终得分：20</p>', expected=None)
+        self.assertIs(solver._last_redo_entry_diag['spinning'], False)
 
     def test_explicit_restriction_marks_redo_unavailable(self):
         self.check_controls('<p>该任务不可重做</p>', expected=False)

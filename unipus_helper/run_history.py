@@ -43,6 +43,13 @@ OUTCOME_LABELS = {
 }
 
 
+def _resolve_outcome_label(outcome, *, redo_unavailable=False, redo_unconfirmed=False):
+    """「无法重做」只给平台明确限制的任务；入口未确认的仍可再点「重做低分」，徽章要分开。"""
+    if outcome == "skip_finished" and redo_unconfirmed and not redo_unavailable:
+        return "入口未确认"
+    return OUTCOME_LABELS.get(outcome, str(outcome))
+
+
 RUN_STATUS_LABELS = {
     "running": "进行中",
     "done": "已完成",
@@ -166,12 +173,13 @@ def record_task_outcome(run, task, outcome, *, detail="", skip_reason=""):
         target = _initial_task_item(task)
         run.setdefault("tasks", []).append(target)
     target["outcome"] = outcome
-    target["outcomeLabel"] = OUTCOME_LABELS.get(outcome, str(outcome))
     if detail:
         target["detail"] = str(detail)
     if skip_reason:
         target["skipReason"] = str(skip_reason)
     sync_item_from_task(target, task)
+    target["outcomeLabel"] = _resolve_outcome_label(
+        outcome, redo_unavailable=target.get("redoUnavailable"), redo_unconfirmed=target.get("redoUnconfirmed"))
 
 
 def sync_item_from_task(item, task):
@@ -256,6 +264,11 @@ def _hydrate_task_item(item, current_task, *, threshold, skip_record_mode, score
     in_current = current_task is not None
     if current_task is not None:
         sync_item_from_task(out, current_task)
+        # 平台后来明确限制/入口仍未确认时跟着刷新；任务之后重做成功、两个标记都清掉了，就保留当轮记录的文案
+        if out.get("redoUnavailable") or out.get("redoUnconfirmed"):
+            out["outcomeLabel"] = _resolve_outcome_label(
+                out.get("outcome"), redo_unavailable=out.get("redoUnavailable"),
+                redo_unconfirmed=out.get("redoUnconfirmed"))
         status = current_task.get("status", "unknown")
         resolved_id = str(current_task.get("id") or out.get("taskId") or "")
         is_hw = is_homework_task(current_task)

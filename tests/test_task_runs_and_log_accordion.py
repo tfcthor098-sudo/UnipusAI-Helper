@@ -137,6 +137,40 @@ class RunHistoryUnitTests(unittest.TestCase):
         self.assertEqual(task_identity_key(old_low), task_identity_key(rescanned[1]))
 
 
+    def test_skip_finished_label_separates_platform_restriction_from_unconfirmed_entry(self):
+        locked = make_task("task-0", "Locked quiz", status="done", score=40, redo_unavailable=True)
+        unsure = make_task("task-1", "Writing task", status="done", score=46, redo_unconfirmed=True,
+                           redo_unavailable=False)
+        run = create_run_record(1, "run", tasks=[locked, unsure], now=datetime(2026, 12, 16, 15, 0, 0))
+        record_task_outcome(run, locked, "skip_finished", detail="平台限制重做，已保留原成绩")
+        record_task_outcome(run, unsure, "skip_finished", detail="重做入口未确认，已保留原成绩")
+        self.assertEqual([i["outcomeLabel"] for i in run["tasks"]], ["无法重做", "入口未确认"])
+
+        items = hydrate_run_record(run, [locked, unsure], score_threshold=80)["tasks"]
+        self.assertEqual((items[0]["outcomeLabel"], items[0]["canRedo"]), ("无法重做", False))
+        self.assertEqual((items[1]["outcomeLabel"], items[1]["canRedo"]), ("入口未确认", True))
+
+        # 平台后来明确限制：徽章跟着变；之后重做成功、两个标记都清掉：保留当轮记录的文案
+        unsure["redo_unavailable"] = True
+        self.assertEqual(hydrate_run_record(run, [locked, unsure], score_threshold=80)["tasks"][1]["outcomeLabel"],
+                         "无法重做")
+        unsure.pop("redo_unavailable")
+        unsure.pop("redo_unconfirmed")
+        self.assertEqual(hydrate_run_record(run, [locked, unsure], score_threshold=80)["tasks"][1]["outcomeLabel"],
+                         "入口未确认")
+
+    def test_task_done_counts_redone_tasks_once(self):
+        controller = make_controller()
+        controller._add_log = mock.Mock()
+        redone = make_task("task-0", "Quiz", status="done", score=50, _batch_initially_completed=True,
+                           session_score=90)
+        fresh = make_task("task-1", "Reading", status="todo", session_score=88)
+        controller._selected = {"task-0", "task-1"}
+        controller._task_done(redone)
+        controller._task_done(fresh)
+        self.assertEqual((controller._redone_completed, controller._newly_completed,
+                          controller._already_completed, controller._completed), (1, 1, 0, 2))
+
 
 class LogRunIsolationTests(unittest.TestCase):
     def setUp(self):
