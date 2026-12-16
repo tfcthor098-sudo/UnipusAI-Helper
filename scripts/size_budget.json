@@ -28,8 +28,8 @@
       "reason": "2026-12-16 新增「任务处理」轮次桥接、按轮次日志复制/筛选及后台托盘完成通知（当时 1092 行）"
     },
     "unipus_helper/page_scripts.py": {
-      "limit": 1291,
-      "reason": "存量超标，2026-12-15 建立预算时登记（当时 1191 行）"
+      "limit": 1437,
+      "reason": "2026-12-16 旧版播放器重新查分：PAGE_SCORE_JS 分层读分（提示区/底栏优先、X/100 取分子、同源 iframe）并新增只读诊断脚本 PAGE_SCORE_DIAGNOSE_JS（当时 1337 行，原存量上限 1291）"
     },
     "unipus_helper/content_handlers.py": {
       "limit": 1253,

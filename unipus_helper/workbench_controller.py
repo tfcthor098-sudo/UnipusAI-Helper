@@ -972,6 +972,7 @@ class WorkbenchController(CourseCatalogMixin):
     def _rescore_tasks(self, tasks):
         """重新查分：先刷新学习记录，再逐个打开任务页面读取页面显示的分数（只读，不作答）。"""
         total = len(tasks)
+        self._file_log(logging.INFO, "开始重新查分：共 %d 项任务", total)
         self._add_log(f"开始重新查分：共 {total} 项任务。先读取平台学习记录，再逐个打开任务页面核对分数。",
                       section="task")
         self._refresh_task_grades(selected_tasks=tasks, only_selected=True)
@@ -1001,6 +1002,7 @@ class WorkbenchController(CourseCatalogMixin):
                 current = task.get("score")
                 kept = f"保留当前 {current:g} 分" if type(current) in (int, float) else "仍无分数"
                 self._record_run_task(task, "rescore_failed", detail=detail or kept)
+                self._file_log(logging.WARNING, "重新查分未读到分数：%s（%s），%s", location, detail, kept)
                 self._add_log(f"重新查分：{location} 未能从任务页面读到分数（{detail}），{kept}。",
                               "warning", section="task")
                 continue
@@ -1015,6 +1017,7 @@ class WorkbenchController(CourseCatalogMixin):
             note = (f"；学习记录仍为 {record:g} 分，平台未同步" if type(record) in (int, float) and record != score
                     else "")
             note += f"；{detail}" if detail else ""
+            self._file_log(logging.INFO, "重新查分成功：%s -> %g 分（%s）", location, score, detail or "页面确认")
             if previous != score:
                 updated += 1
                 self._record_run_task(task, "rescore_updated")
@@ -1027,6 +1030,8 @@ class WorkbenchController(CourseCatalogMixin):
                 self._add_log(f"重新查分：{location}，任务页面显示 {score:g} 分，与当前一致{note}。",
                               section="task")
         stopped = self._stop_requested.is_set() or self.solver._should_stop()
+        self._file_log(logging.INFO, "重新查分%s：更新 %d 项，一致 %d 项，未读到 %d 项，不计分跳过 %d 项",
+                       "已停止" if stopped else "完成", updated, unchanged, failed, skipped)
         self._add_log(f"重新查分{'已停止' if stopped else '完成'}：更新 {updated} 项，一致 {unchanged} 项，"
                       f"未读到 {failed} 项，不计分跳过 {skipped} 项。",
                       "warning" if failed or stopped else "success", section="task")
@@ -1035,6 +1040,11 @@ class WorkbenchController(CourseCatalogMixin):
                 self.driver.get(home_url)
             except Exception:
                 pass
+
+    def _file_log(self, level, message, *args):
+        """只写详细日志文件（ucampus_*.log），不进界面日志。"""
+        if isinstance(self.logger, logging.Logger):
+            self.logger.log(level, message, *args)
 
     @staticmethod
     def _score_task_location(task):

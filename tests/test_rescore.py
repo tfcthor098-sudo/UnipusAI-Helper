@@ -1,10 +1,21 @@
+import contextlib
+import io
+import logging
+import os
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.support.ui import WebDriverWait
+
 from UnipusAI_Helper import AISolver
 from unipus_helper.native_ui import task_score_presentation
+from unipus_helper.page_scripts import PAGE_SCORE_DIAGNOSE_JS, PAGE_SCORE_JS
 from unipus_helper.task_grading import READ_GRADING_JS, confirm_task_score, keeps_confirmed_score
 from unipus_helper.workbench_controller import WorkbenchController
 
@@ -116,6 +127,26 @@ class ConfirmedScoreTests(unittest.TestCase):
         presented = task_score_presentation({'score': 100.0, 'scoreSource': 'page', 'scored': True})
         self.assertIn('任务页面', presented[1])
 
+    def test_rescore_writes_timeline_to_file_log(self):
+        stale = task('Viewing', score=0, score_source='records', record_score=0, is_scored=True)
+        unreadable = task('Quiz', score=50, score_source='records', record_score=50, is_scored=True)
+        self.controller._tasks = [stale, unreadable]
+        self.controller._selected = {'Viewing', 'Quiz'}
+        self.controller.logger = logging.getLogger('UCampusBot')
+        self.driver.execute_async_script.return_value = {'units': [unit_rows(
+            ('Viewing', True, 0), ('Quiz', True, 50))]}
+        page_scores = {'Viewing': (100.0, ''), 'Quiz': (None, '任务页面未显示分数')}
+        self.solver.read_task_page_score.side_effect = lambda item, url: page_scores[item['l1_title']]
+
+        with self.assertLogs('UCampusBot', logging.INFO) as captured:
+            self.controller._run_operation('rescore')
+
+        text = '\n'.join(captured.output)
+        self.assertIn('开始重新查分：共 2 项任务', text)
+        self.assertIn('重新查分成功：u1 / Section / Viewing -> 100 分（页面确认）', text)
+        self.assertIn('重新查分未读到分数：u1 / Section / Quiz（任务页面未显示分数），保留当前 50 分', text)
+        self.assertIn('重新查分完成：更新 1 项，一致 0 项，未读到 1 项，不计分跳过 0 项', text)
+
 
 class PageScoreReaderTests(unittest.TestCase):
     def _solver(self):
@@ -169,6 +200,196 @@ class PageScoreReaderTests(unittest.TestCase):
         self.assertIsNone(score)
         self.assertIn('无法打开', detail)
         solver.driver.get.assert_not_called()
+
+
+ROOT_ROUTE = 'https://ucontent.unipus.cn/_explorationpc_default/pc.html?iframe=1#/course-v2:abc/'
+TASK_ROUTE = ROOT_ROUTE + 'courseware/u2/task1'
+DIAG = {'url': TASK_ROUTE, 'readyState': 'complete', 'spinning': False, 'iframes': 1, 'readableIframes': 0,
+        'iframeScoreSnippets': [], 'tips': ['div.course-page-tip:"作答详情"'],
+        'bottomLeft': [{'tag': 'span.mark', 'ignored': True, 'x': 2, 'y': 97, 'text': '最高 70'}],
+        'bodyTail': 'Write an essay.'}
+
+
+class LegacyPageScoreFlowTests(unittest.TestCase):
+    """旧版播放器（非 iPublish）只读查分：根路由重进一次、超时输出现场诊断。"""
+
+    def _solver(self, url, reads):
+        solver = object.__new__(AISolver)
+        solver.driver = MagicMock()
+        solver.driver.current_url = url
+        solver.driver.execute_script.return_value = DIAG
+        solver.stop_requested = threading.Event()
+        solver._ensure_active_window = lambda: True
+        solver._is_publish_page = lambda: False
+        solver._read_task_score = MagicMock(side_effect=reads)
+        solver.PAGE_SCORE_WAIT_SECONDS = 0
+        solver.PAGE_SCORE_ROUTE_REOPEN_AFTER = 0
+        return solver
+
+    def _run(self, solver, click_side_effect=None):
+        output = io.StringIO()
+        with patch.object(AISolver, '_click_directory_task', side_effect=click_side_effect or
+                          (lambda *a: 'clicked')) as click, \
+                patch.object(solver.stop_requested, 'wait', return_value=False), \
+                contextlib.redirect_stdout(output):
+            result = solver.read_task_page_score(task('Writing task'), COURSE)
+        return result, click, output.getvalue()
+
+    def test_timeout_reports_page_diagnosis(self):
+        solver = self._solver(TASK_ROUTE, lambda: None)
+        with self.assertLogs('UCampusBot', logging.WARNING) as captured:
+            result, click, printed = self._run(solver)
+
+        self.assertEqual(result, (None, '任务页面未显示分数'))
+        click.assert_called_once()
+        solver.driver.get.assert_called_once_with(COURSE)  # 已进具体任务页，不重进
+        solver.driver.execute_script.assert_called_once_with(PAGE_SCORE_DIAGNOSE_JS)
+        log = '\n'.join(captured.output)
+        self.assertIn('页面读分未命中（Writing task | 任务页面未显示分数）', log)
+        self.assertIn('span.mark[忽略区]@2,97%:"最高 70"', log)
+        self.assertIn('tail="Write an essay."', log)
+        self.assertIn('查分现场诊断：route=/course-v2:abc/courseware/u2/task1', printed)
+        self.assertIn('最高 70', printed)
+
+    def test_root_route_reopens_task_once_then_reads_score(self):
+        solver = self._solver(ROOT_ROUTE, [None, 70.0])
+
+        def click(*_args):
+            if click_mock.call_count == 2:
+                solver.driver.current_url = TASK_ROUTE
+            return 'clicked'
+
+        with patch.object(AISolver, '_click_directory_task', side_effect=click) as click_mock, \
+                patch.object(solver.stop_requested, 'wait', return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            result = solver.read_task_page_score(task('Writing task'), COURSE)
+
+        self.assertEqual(result, (70.0, ''))
+        self.assertEqual(click_mock.call_count, 2)
+        self.assertEqual(solver.driver.get.call_count, 2)
+        self.assertIn('返回目录重新打开一次', printed.getvalue())
+        solver.driver.execute_script.assert_not_called()
+
+    def test_root_route_reopens_only_once(self):
+        solver = self._solver(ROOT_ROUTE, lambda: None)
+        with self.assertLogs('UCampusBot', logging.WARNING):
+            result, click, printed = self._run(solver)
+        self.assertEqual(result, (None, '任务页面未显示分数'))
+        self.assertEqual(click.call_count, 2)
+        self.assertEqual(printed.count('返回目录重新打开一次'), 1)
+
+    def test_reopen_failure_returns_open_detail_without_diagnosis(self):
+        solver = self._solver(ROOT_ROUTE, lambda: None)
+        result, click, _ = self._run(solver, click_side_effect=['clicked', 'auth_failed'])
+        self.assertEqual(result, (None, '登录状态已失效，未能重新登录'))
+        solver.driver.execute_script.assert_not_called()
+
+    def test_stop_skips_diagnosis(self):
+        solver = self._solver(TASK_ROUTE, lambda: None)
+        solver.stop_requested.set()
+        with patch.object(AISolver, '_click_directory_task', return_value='clicked'):
+            result = solver.read_task_page_score(task('Writing task'), COURSE)
+        self.assertEqual(result, (None, '已停止'))
+        solver.driver.execute_script.assert_not_called()
+
+
+class PageScoreScriptSourceTests(unittest.TestCase):
+    def test_scripts_are_read_only_and_not_double_escaped(self):
+        for name, script in (('PAGE_SCORE_JS', PAGE_SCORE_JS), ('PAGE_SCORE_DIAGNOSE_JS', PAGE_SCORE_DIAGNOSE_JS)):
+            with self.subTest(script=name):
+                self.assertNotIn('.click(', script)
+                self.assertNotIn('\\\\d', script)
+                self.assertNotIn('\\\\s', script)
+
+
+@unittest.skipUnless(os.environ.get('UNIPUS_TEST_CHROMEDRIVER'),
+                     'Set UNIPUS_TEST_CHROMEDRIVER to run local Chrome fixtures')
+class PageScoreScriptBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        profile = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='unipus-score-test-')))
+        options = webdriver.ChromeOptions()
+        options.add_argument('--headless=new')
+        options.add_argument(f'--user-data-dir={profile}')
+        options.add_argument('--disable-background-networking')
+        options.add_argument('--no-first-run')
+        options.add_argument('--no-default-browser-check')
+        options.add_argument('--window-size=1200,800')
+        if os.environ.get('UNIPUS_TEST_CHROME'):
+            options.binary_location = os.environ['UNIPUS_TEST_CHROME']
+        cls.driver = webdriver.Chrome(
+            service=Service(os.environ['UNIPUS_TEST_CHROMEDRIVER']), options=options)
+        cls.addClassCleanup(cls.driver.quit)
+
+    def load(self, html):
+        self.driver.get('about:blank')
+        self.driver.execute_script('document.open(); document.write(arguments[0]); document.close();',
+                                   '<!doctype html><meta charset="utf-8"><body>' + html + '</body>')
+
+    def score(self, html):
+        self.load(html)
+        return self.driver.execute_script(PAGE_SCORE_JS)
+
+    def assertScores(self, cases):
+        for html, expected in cases.items():
+            with self.subTest(html=html):
+                self.assertEqual(self.score(html), expected)
+
+    def test_reads_legacy_player_score_texts(self):
+        self.assertScores({
+            '<div class="course-page-tip">最高分：70</div>': 70,
+            '<footer>历史最高分 100</footer>': 100,
+            '<p>首次作答得分为 0</p>': 0,
+            '<div class="course-page-tip">当前得分：19分（仅记录第一次作答）</div>': 19,
+            '<p>得分19分已提交</p>': 19,
+            '<div class="score-bar">Score: 70/100</div>': 70,
+            '<div class="result-box">Best score: 85</div>': 85,
+            '<div class="course-page-tip">19/100</div>': 19,
+            '<div class="course-page-tip">0 / 100 分</div>': 0,
+            '<p>Write an essay.</p><footer style="position:fixed;left:12px;bottom:12px">0 分</footer>': 0,
+            '<p>成绩为 19</p>': 19,
+            '<p>得分（最高）：70</p>': 70,
+            '<p>总分：88</p>': 88,
+        })
+
+    def test_ignores_rules_sidebar_and_out_of_range_numbers(self):
+        self.assertScores({
+            '<p>本题满分 100 分，共 10 题，答题时间 15 分钟，每题 2 分</p>': None,
+            '<p>本题满分 100 分</p><div class="course-page-tip">最高分：19</div>': 19,
+            '<p>He said it was a score of 20 years ago.</p>': None,
+            '<div class="pc-slider-menu">得分：100 分</div><p>Read the passage.</p>': None,
+            '<p>得分：150</p><p>本次得分：70</p>': 70,
+            '<p>完成后可查看 19/100分 的说明</p>': None,  # 没有标签时至少不能把分母 100 当分数
+            '<p>答题限时 10 分钟，至少 120 词</p>': None,
+        })
+
+    def test_reads_same_origin_iframe_and_spoken_score_layout(self):
+        self.load('<p>Loading</p><iframe style="width:400px;height:120px" '
+                  'srcdoc="<p>Task</p><p>得分：88</p>"></iframe>')
+        WebDriverWait(self.driver, 5).until(lambda d: d.execute_script(
+            "const f = document.querySelector('iframe');"
+            "return !!(f.contentDocument && f.contentDocument.body && f.contentDocument.body.innerText);"))
+        self.assertEqual(self.driver.execute_script(PAGE_SCORE_JS), 88)
+        self.assertEqual(self.score('<span class="score_layout">80</span><span class="score_layout">90</span>'), 85)
+
+    def test_diagnosis_lists_bottom_left_texts_with_ignored_flag(self):
+        self.load('<p>Write an essay about your career skills.</p>'
+                  '<div class="course-page-tip"><a class="course-page-tip-detail">作答详情</a></div>'
+                  '<div style="position:fixed;left:12px;bottom:12px"><span class="corner-note">最高 70</span></div>'
+                  '<div class="pc-menu" style="position:fixed;left:12px;bottom:60px"><span>历史 19</span></div>')
+        self.assertIsNone(self.driver.execute_script(PAGE_SCORE_JS))
+        diag = self.driver.execute_script(PAGE_SCORE_DIAGNOSE_JS)
+
+        self.assertEqual(diag['readyState'], 'complete')
+        self.assertIs(diag['spinning'], False)
+        self.assertIn('about:blank', diag['url'])
+        self.assertTrue(any('作答详情' in tip for tip in diag['tips']))
+        corner = {item['text']: item for item in diag['bottomLeft']}
+        self.assertIs(corner['最高 70']['ignored'], False)
+        self.assertEqual(corner['最高 70']['tag'], 'span.corner-note')
+        self.assertIs(corner['历史 19']['ignored'], True)
+        self.assertIn('Write an essay', diag['bodyTail'])
+        self.assertNotIn('历史 19', diag['bodyTail'])
 
 
 if __name__ == '__main__':

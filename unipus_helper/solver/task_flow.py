@@ -14,7 +14,7 @@ from unipus_helper.question_models import QuestionType
 from unipus_helper.web_helper import WebDriverHelper, raise_if_unrecoverable
 from unipus_helper.text_rules import _COMPACT_REDO_LABELS, REDO_RESTRICTION_PHRASES
 from unipus_helper.publish.frame import PublishFrameContext
-from unipus_helper.page_scripts import PAGE_SCORE_JS
+from unipus_helper.page_scripts import PAGE_SCORE_JS, PAGE_SCORE_DIAGNOSE_JS
 from unipus_helper.page_waits import _format_webdriver_error, _SsoRedirectError, _wait_for_unit_container
 
 # 方法体里写死的 AISolver.xxx 在运行时按本模块的全局名查找（测试会传 MagicMock(spec=AISolver) 作 self
@@ -30,6 +30,29 @@ def _is_explorationpc_root_route(url) -> bool:
         return False
     fragment = urlsplit(url).fragment.strip('/')
     return fragment.startswith('course-v2:') and '/courseware/' not in f'/{fragment}/'
+
+
+_PAGE_SCORE_OPEN_FAILURES = {'stopped': '已停止', 'auth_failed': '登录状态已失效，未能重新登录'}
+
+
+def _format_page_score_diag(diag: Dict):
+    """把 PAGE_SCORE_DIAGNOSE_JS 的结果整理成 (详细日志用的完整一行, GUI 日志用的精简一行)。"""
+    parts = urlsplit(str(diag.get('url') or ''))
+    url = f"{parts.scheme}://{parts.netloc}{parts.path}" + (f"#{parts.fragment}" if parts.fragment else '')  # 不记查询参数
+    route = parts.fragment or parts.path
+    route = route if len(route) <= 60 else '…' + route[-60:]
+    corner = []
+    for item in diag.get('bottomLeft') or []:
+        if isinstance(item, dict):
+            corner.append(f"{item.get('tag', '')}{'[忽略区]' if item.get('ignored') else ''}"
+                          f"@{item.get('x')},{item.get('y')}%:\"{str(item.get('text', ''))[:80]}\"")
+    tips = [str(t) for t in diag.get('tips') or []]
+    frames = f"{diag.get('iframes', 0)}/{diag.get('readableIframes', 0)}"
+    full = (f"url={url[:200]} | state={diag.get('readyState', '')} spin={diag.get('spinning')} | "
+            f"iframe={frames} | bottomLeft={corner} | tips={tips} | "
+            f"iframeScore={list(diag.get('iframeScoreSnippets') or [])} | tail=\"{diag.get('bodyTail', '')}\"")
+    brief = f"route={route} | 左下角={corner[:4]} | tips={tips[:3]}"
+    return full, brief[:260]
 
 
 class TaskFlowMixin:
@@ -865,6 +888,7 @@ class TaskFlowMixin:
         });
     """
     PAGE_SCORE_WAIT_SECONDS = 15.0
+    PAGE_SCORE_ROUTE_REOPEN_AFTER = 6.0
 
     def _read_publish_scope_score(self):
         """返回 (分数, 说明)；当前任务范围内有计分题组未显示分数时返回 None。"""
@@ -886,6 +910,57 @@ class TaskFlowMixin:
         detail = '' if len(scores) == 1 else '各题组 ' + ' / '.join(f'{v:g}' for v in scores) + '，取平均'
         return score, detail
 
+    def _open_task_for_page_score(self, tab: Dict, tab_name: str, course_home_url: str) -> str:
+        """只读查分：回课程目录点开任务。返回 '' 表示已打开，否则返回失败说明。"""
+        self.driver.get(course_home_url)
+        if self.stop_requested.wait(1.0):
+            return '已停止'
+        opened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
+        if opened != 'clicked':
+            return _PAGE_SCORE_OPEN_FAILURES.get(opened, '未能在课程目录中打开该任务')
+        if self.stop_requested.wait(3):
+            return '已停止'
+        AISolver._wait_auth_redirect_settle(self)
+        if AISolver._is_currently_on_sso(self):
+            if not self._recover_sso_login():
+                return '已停止' if self._should_stop() else '登录状态已失效，未能重新登录'
+            if self.stop_requested.wait(2):
+                return '已停止'
+        return ''
+
+    def _page_score_reader(self, tab_name: str):
+        """按播放器类型返回读分函数；新版播放器确认不了任务范围时返回 None。"""
+        if self._is_publish_page():
+            if not self._publish_prepare_scope(tab_name, timeout=20.0, announce=False):
+                return None
+            return self._read_publish_scope_score
+        return lambda: (self._read_task_score(), '')
+
+    def _page_score_on_root_route(self) -> bool:
+        try:
+            return _is_explorationpc_root_route(self.driver.current_url)
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
+            return False
+
+    def _report_page_score_missing(self, tab_name: str, detail: str = '') -> None:
+        """查分超时仍未读到分数时只读采集一次现场（左下角短文本、成绩提示区、iframe、正文末尾）。"""
+        if not getattr(self, 'driver', None):
+            return
+        try:
+            diag = self.driver.execute_script(PAGE_SCORE_DIAGNOSE_JS)
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
+            logger.warning("页面读分未命中（%s | %s）：诊断脚本异常 %s", tab_name, detail,
+                           str(exc).splitlines()[0][:120] if str(exc) else type(exc).__name__)
+            return
+        if not isinstance(diag, dict):
+            logger.warning("页面读分未命中（%s | %s）：诊断脚本无结果", tab_name, detail)
+            return
+        full, brief = _format_page_score_diag(diag)
+        logger.warning("页面读分未命中（%s | %s）：%s", tab_name, detail, full)
+        print(f"    查分现场诊断：{brief}")
+
     def read_task_page_score(self, tab: Dict, course_home_url: str):
         """只读：从课程目录打开任务，读取任务页面上显示的分数，不作答也不提交。返回 (分数或 None, 说明)。"""
         tab_name = tab.get('l1_title', '')
@@ -895,31 +970,14 @@ class TaskFlowMixin:
             raise NoSuchWindowException('target window already closed: 没有可用的浏览器窗口，请点击「重启浏览器」后继续')
         self._publish_scope = None
         try:
-            self.driver.get(course_home_url)
-            if self.stop_requested.wait(1.0):
-                return None, '已停止'
-            opened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
-            if opened != 'clicked':
-                if opened == 'stopped':
-                    return None, '已停止'
-                if opened == 'auth_failed':
-                    return None, '登录状态已失效，未能重新登录'
-                return None, '未能在课程目录中打开该任务'
-            if self.stop_requested.wait(3):
-                return None, '已停止'
-            AISolver._wait_auth_redirect_settle(self)
-            if AISolver._is_currently_on_sso(self):
-                if not self._recover_sso_login():
-                    return None, '已停止' if self._should_stop() else '登录状态已失效，未能重新登录'
-                if self.stop_requested.wait(2):
-                    return None, '已停止'
+            failure = self._open_task_for_page_score(tab, tab_name, course_home_url)
+            if failure:
+                return None, failure
             deadline = time.monotonic() + self.PAGE_SCORE_WAIT_SECONDS
-            if self._is_publish_page():
-                if not self._publish_prepare_scope(tab_name, timeout=20.0, announce=False):
-                    return None, '无法确认任务范围'
-                read = self._read_publish_scope_score
-            else:
-                read = lambda: (self._read_task_score(), '')
+            read = self._page_score_reader(tab_name)
+            if read is None:
+                return None, '无法确认任务范围'
+            reopen_at = time.monotonic() + self.PAGE_SCORE_ROUTE_REOPEN_AFTER
             detail = '任务页面未显示分数'
             while not self._should_stop():
                 try:
@@ -928,9 +986,24 @@ class TaskFlowMixin:
                     score, detail = None, str(exc)[:80] or '任务页面仍在加载'
                 if score is not None:
                     return score, detail
+                if reopen_at is not None and time.monotonic() >= reopen_at and self._page_score_on_root_route():
+                    # 旧版播放器偶发停在 #/course-v2:.../ 根路由，白等没用，回目录重进一次
+                    reopen_at = None
+                    print("    查分页停留在课程根路由未进入具体任务页，返回目录重新打开一次…")
+                    failure = self._open_task_for_page_score(tab, tab_name, course_home_url)
+                    if failure:
+                        return None, failure
+                    deadline = time.monotonic() + self.PAGE_SCORE_WAIT_SECONDS
+                    read = self._page_score_reader(tab_name)
+                    if read is None:
+                        return None, '无法确认任务范围'
+                    continue
                 if time.monotonic() >= deadline or self.stop_requested.wait(1.0):
                     break
-            return None, detail or '任务页面未显示分数'
+            detail = detail or '任务页面未显示分数'
+            if not self._should_stop():
+                self._report_page_score_missing(tab_name, detail)
+            return None, detail
         finally:
             self._publish_scope = None
 

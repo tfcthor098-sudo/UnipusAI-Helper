@@ -1157,11 +1157,160 @@ PAGE_SCORE_JS = r"""
     const clean = t => (t || '').replace(/\s+/g, ' ').trim();
     const visible = e => {
         if (!e || !e.getClientRects().length) return false;
+        const view = (e.ownerDocument && e.ownerDocument.defaultView) || window;
+        const style = view.getComputedStyle ? view.getComputedStyle(e) : null;
+        return !style || (style.visibility !== 'hidden' && style.visibility !== 'collapse');
+    };
+    // 目录、顶栏、面包屑里会出现其他任务的分数，一律不读
+    const ignoreSel = 'nav, header, script, style, [class*="slider-menu"], [class*="pc-menu"], '
+                    + '[class*="break-crumb"], [class*="breadcrumb"], [class*="pc-header"]';
+    const boxSel = '[class*="course-page-tip"], [class*="score"], [class*="grade"], [class*="result"], '
+                 + 'footer, [class*="footer"], [class*="bottom"]';
+    const collectText = root => {
+        const texts = [];
+        const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+            const parent = node.parentElement;
+            if (!parent || !visible(parent) || parent.closest(ignoreSel)) continue;
+            const t = (node.nodeValue || '').trim();
+            if (t) texts.push(t);
+        }
+        return clean(texts.join(' '));
+    };
+    const validScore = raw => {
+        const v = parseFloat(raw);
+        return Number.isFinite(v) && v >= 0 && v <= 100 ? v : null;
+    };
+    // 带标签的分数：数字后接「分」时排除「分钟 / 部分 / 分类…」，不接「分」时排除题数、次数、字数等
+    const CN_LABEL = /(?:最终得分|本次得分|历史最高分|当前最高分|最高得分|最高分|当前得分|上次得分|首次得分|最新得分|我的得分|系统评分|AI\s*评分|智能评分|得分|成绩|分数|评分|已得)(?:\s*[（(][^）)]{0,12}[）)])?\s*(?:[:：]|为|是)?\s*(\d{1,3}(?:\.\d+)?)(?:\s*(?:[/／]\s*100(?:\.0+)?)?\s*分(?![钟类析别布享组段步点项支散配辨解量数之号隔区级层成以制])|(?![\d.]|\s*(?:分钟|小时|秒|题|道|次|个|字|词|页|年|月|日|%|％)))/g;
+    const EN_BOX = /(?<![A-Za-z])(?:(?:final|best|highest|current|my|total)\s+)?(?:score|grade)\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)(?:\s*[/／]\s*100(?:\.0+)?)?(?![\d.]|\s*(?:mins?|minutes?|words?|questions?|items?|%))/gi;
+    // 正文里的英文要求带冒号或 /100，避免把文章里的 a score of 10 当分数
+    const EN_BODY = /(?<![A-Za-z])(?:(?:final|best|highest|current|my)\s+)?(?:score|grade)\s*(?:[:：]\s*(\d{1,3}(?:\.\d+)?)|(\d{1,3}(?:\.\d+)?)\s*[/／]\s*100(?:\.0+)?)(?![\d.])/gi;
+    // X/100 只取分子
+    const FRACTION = /(?<![\d./／])(\d{1,3}(?:\.\d+)?)\s*[/／]\s*100(?:\.0+)?(?:\s*分)?(?![\d.])/g;
+    const TOTAL = /(?<!满)总分\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)(?![\d.]|\s*[/／])/g;
+    // 孤立的「X 分」：前面紧挨分母斜杠或「满分 / 每题 / 共…」说明文字的不算
+    const LOOSE = /(?<![\d./／]\s*)(\d{1,3}(?:\.\d+)?)\s*分(?![钟类析别布享组段步点项支散配辨解量数之号隔区级层成以制])/g;
+    const ruleNear = (text, m) => /(?:满分|总分|共|每题|每空|小题|单题|及格|低于|高于|不少于|超过|达到|至少|最多)\s*$/
+        .test(text.slice(Math.max(0, m.index - 6), m.index));
+    const firstScore = (text, re, skip) => {
+        for (const m of text.matchAll(re)) {
+            if (skip && skip(text, m)) continue;
+            const v = validScore(m[1] !== undefined ? m[1] : m[2]);
+            if (v !== null) return v;
+        }
+        return null;
+    };
+    const extract = doc => {
+        if (!doc || !doc.body) return null;
+        // 第 1 层：成绩提示区、底栏等高置信度容器（过大的容器不算提示区）
+        const boxes = [...doc.querySelectorAll(boxSel)]
+            .filter(el => (el.textContent || '').length <= 600 && visible(el) && !el.closest(ignoreSel))
+            .slice(0, 80).map(collectText).filter(Boolean);
+        for (const re of [CN_LABEL, EN_BOX, FRACTION]) {
+            for (const text of boxes) {
+                const v = firstScore(text, re);
+                if (v !== null) return v;
+            }
+        }
+        for (const text of boxes) {
+            const v = firstScore(text, LOOSE, ruleNear);
+            if (v !== null) return v;
+        }
+        // 第 2 层：全页可见正文
+        const body = collectText(doc.body);
+        for (const [re, skip] of [[CN_LABEL], [EN_BODY], [TOTAL], [LOOSE, ruleNear]]) {
+            const v = firstScore(body, re, skip);
+            if (v !== null) return v;
+        }
+        // 第 3 层：口语题 .score_layout
+        const scores = [];
+        for (const el of doc.querySelectorAll('.score_layout')) {
+            if (!visible(el)) continue;
+            const hit = clean(el.innerText).match(/(\d{1,3}(?:\.\d+)?)/);
+            if (hit) scores.push(parseFloat(hit[1]));
+        }
+        if (!scores.length) return null;
+        if (scores.length === 1) return scores[0];
+        return Math.round(scores.reduce((a, b) => a + b, 0) / scores.length * 10) / 10;
+    };
+    // 第 4 层：顶层没有时再看可见的同源 iframe（最多两层）
+    const scan = (doc, depth) => {
+        const hit = extract(doc);
+        if (hit !== null || depth >= 2 || !doc) return hit;
+        for (const frame of doc.querySelectorAll('iframe')) {
+            if (!visible(frame)) continue;
+            try {
+                const v = scan(frame.contentDocument, depth + 1);
+                if (v !== null) return v;
+            } catch (_) {}
+        }
+        return null;
+    };
+    return scan(document, 0);
+"""
+
+
+PAGE_SCORE_DIAGNOSE_JS = r"""
+    const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+    const short = (t, n) => { t = clean(t); return t.length > n ? t.slice(0, n) + '…' : t; };
+    const visible = e => {
+        if (!e || !e.getClientRects().length) return false;
         const style = window.getComputedStyle ? window.getComputedStyle(e) : null;
         return !style || (style.visibility !== 'hidden' && style.visibility !== 'collapse');
     };
     const ignoreSel = 'nav, header, script, style, [class*="slider-menu"], [class*="pc-menu"], '
                     + '[class*="break-crumb"], [class*="breadcrumb"], [class*="pc-header"]';
+    const tagOf = el => {
+        const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/).slice(0, 2).join('.') : '';
+        return el.tagName.toLowerCase() + (cls ? '.' + cls : '');
+    };
+    const hint = /\d|得分|最高|成绩|分数|评分|作答详情|score|grade|分/i;
+    const tips = [];
+    for (const el of document.querySelectorAll('[class*="course-page-tip"], [class*="score"], [class*="grade"], '
+                                               + '[class*="result"], footer, [class*="footer"]')) {
+        if (tips.length >= 6) break;
+        if (!visible(el)) continue;
+        const t = short(el.innerText || el.textContent, 80);
+        if (t) tips.push(tagOf(el) + (el.closest(ignoreSel) ? '[忽略区]' : '') + ':"' + t + '"');
+    }
+    // 左下角短文本：故意不排除 ignoreSel，只标注 ignored，方便判断分数是不是挂在目录/顶栏里
+    const W = window.innerWidth || 1, H = window.innerHeight || 1;
+    const seen = new Set();
+    const candidates = [];
+    for (const el of document.body ? document.body.querySelectorAll('*') : []) {
+        if (candidates.length >= 40) break;
+        if (/^(script|style|noscript|svg|path|iframe)$/i.test(el.tagName)) continue;
+        const own = [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.nodeValue).join(' ');
+        if (!clean(own)) continue;
+        const text = clean(el.innerText || el.textContent);
+        if (!text || text.length > 80 || !hint.test(text) || seen.has(text)) continue;
+        const rect = el.getBoundingClientRect();
+        if (!(rect.width > 0 && rect.height > 0 && rect.left < W * 0.55 && rect.bottom > H * 0.55)) continue;
+        if (!visible(el)) continue;
+        seen.add(text);
+        candidates.push({tag: tagOf(el), ignored: !!el.closest(ignoreSel), inView: rect.top < H,
+                         x: Math.round(rect.left / W * 100), y: Math.round(rect.bottom / H * 100), text: text});
+    }
+    candidates.sort((a, b) => Number(b.inView) - Number(a.inView));
+    const bottomLeft = candidates.slice(0, 10);
+    const frames = [...document.querySelectorAll('iframe')];
+    let readableIframes = 0;
+    const iframeScoreSnippets = [];
+    for (const frame of frames) {
+        try {
+            const doc = frame.contentDocument;
+            if (!doc || !doc.body) continue;
+            readableIframes += 1;
+            const text = clean(doc.body.innerText || doc.body.textContent);
+            const re = /[^。；;]{0,30}(?:得分|最高分|成绩|分数|评分|score|grade|\d+\s*分|\d+\s*[/／]\s*100)[^。；;]{0,30}/gi;
+            for (const m of text.matchAll(re)) {
+                if (iframeScoreSnippets.length >= 3) break;
+                iframeScoreSnippets.push(short(m[0], 80));
+            }
+        } catch (_) {}
+    }
     const texts = [];
     if (document.body) {
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -1174,18 +1323,15 @@ PAGE_SCORE_JS = r"""
         }
     }
     const body = clean(texts.join(' '));
-
-    const summary = body.match(/(?:最终得分|本次得分|得分|成绩|分数|总分)\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)(?:\s*分)?(?![\u4e00-\u9fffA-Za-z0-9.])/)
-                 || body.match(/(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*分(?![\u4e00-\u9fffA-Za-z0-9])/);
-    if (summary) return parseFloat(summary[1]);
-    const scores = [];
-    for (const el of document.querySelectorAll('.score_layout')) {
-        if (!visible(el)) continue;
-        const hit = clean(el.innerText).match(/(\d{1,3}(?:\.\d+)?)/);
-        if (hit) scores.push(parseFloat(hit[1]));
-    }
-    if (!scores.length) return null;
-    if (scores.length === 1) return scores[0];
-
-    return Math.round(scores.reduce((a, b) => a + b, 0) / scores.length * 10) / 10;
+    return {
+        url: location.href,
+        readyState: document.readyState || '',
+        spinning: [...document.querySelectorAll('.ant-spin-spinning, [aria-busy="true"]')].some(visible),
+        iframes: frames.length,
+        readableIframes: readableIframes,
+        iframeScoreSnippets: iframeScoreSnippets,
+        tips: tips,
+        bottomLeft: bottomLeft,
+        bodyTail: body.slice(-140),
+    };
 """
