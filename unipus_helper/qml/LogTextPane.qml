@@ -9,6 +9,7 @@ Item {
     property var logModel: null
     property var fetchText: null
     property string sectionKey: ""
+    property int runKey: -1
     property string emptyText: "本区暂无日志"
     property bool hasPendingUpdates: false
     readonly property alias textArea: textArea
@@ -39,6 +40,7 @@ Item {
 
     onVisibleChanged: if (visible) syncText(true)
     onSectionKeyChanged: if (visible) { textArea.deselect(); syncText(true) }
+    onRunKeyChanged: if (visible) { textArea.deselect(); syncText(true) }
     Connections {
         target: pane.logModel
         function onRowsInserted() { pane.logsChanged() }

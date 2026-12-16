@@ -85,8 +85,9 @@ UnipusAI_Helper.py (__main__)
 | `unipus_helper/accounts.py` | 「账号管理」保存的账号（账号、密码、备注）读写、校验与旧版 `config.json` 账号一次性导入 | 账号保存、去重、导入问题 |
 | `unipus_helper/native_ui.py` | 配置读写与校验、Qt 模型、Python/QML 桥接、原生窗口启动 | 配置保存、界面状态与后端不同步、Qt 启动问题 |
 | `unipus_helper/workbench_controller.py` | 工作台状态、任务选择、异步扫描/执行、停止/重启、日志与脱敏 | 任务调度、停止后续跑、状态/日志不一致、浏览器重启 |
-| `unipus_helper/log_sections.py` | 日志五个分区与归类、按区/所选/单行/上下文/时间线复制格式、文本模式纯文本、AI 排查包（`format_ai_diagnostic_bundle`，超长时按「最新 → 错误窗口 → 开头 → 提醒窗口」裁剪）、异常诊断报告 | 日志进错分区、复制内容或排查包格式不对 |
-| `unipus_helper/qml/LogView.qml` 等日志组件 | `LogView`（列表：框选、行尾悬停复制、右键菜单）、`LogTextPane`（文本模式：有选区或不在底部时不覆写，只提示刷新）、`LogMenu`/`LogMenuItem`/`LogMenuSeparator`（暗色菜单）、`IconButton`；工具栏的列表/文本切换与分裂复制按钮在 `Main.qml`，按宽度分档（`logToolsTier`） | 日志复制交互、工具栏溢出 |
+| `unipus_helper/run_history.py` | 统一运行轮次模型（`create_run_record`、`build_run_title`、`task_identity_key`、`hydrate_run_record`、`build_run_views`、`trim_logs_for_bucket`、`prune_old_runs`、`filter_entries_by_run`）：支撑「任务处理」轮次折叠页、跨重扫分数同步、低分/跳过重做与「运行日志」按轮次分桶隔离 | 轮次命名、跨重扫定位、单轮日志裁剪与淘汰 |
+| `unipus_helper/log_sections.py` | 日志五个分区与归类、按区/所选/单行/上下文/时间线复制格式、文本模式纯文本、AI 排查包（`format_ai_diagnostic_bundle`，支持单轮 `run` 范围与本轮任务清单，超长时按「最新 → 错误窗口 → 开头 → 提醒窗口」裁剪）、异常诊断报告 | 日志进错分区、复制内容或排查包格式不对 |
+| `unipus_helper/qml/LogView.qml` 等日志与轮次组件 | `TaskHistoryView`（「任务处理」分页，轮次折叠表格、展开任务点与低分/跳过重做/查分）、`LogRunRow`（运行日志折叠轮次行与单轮快捷复制）、`LogView`（列表：框选、行尾悬停复制、右键菜单）、`LogTextPane`（文本模式：有选区或不在底部时不覆写，只提示刷新）、`LogMenu`/`LogMenuItem`/`LogMenuSeparator`（暗色菜单）、`IconButton`；工具栏的列表/文本切换与分裂复制按钮在 `Main.qml`，按宽度分档（`logToolsTier`） | 任务处理轮次交互、日志折叠/复制交互、工具栏溢出 |
 | `unipus_helper/homework.py` | 「我的作业」：待作答/批阅中/已批阅三个列表扫描、通过平台列表接口读取状态与分数（接口不可用时退回读卡片）、打开作答页（新标签页）；答题复用 `AISolver._process_current_tab_content()`，经 `_page_submit_override` 换成 `hold_for_manual_submit`：**作答完毕不自动提交**，只打印题卡完成度并返回 `MANUAL_SUBMIT`，作答页保持打开等用户手动提交（`submit_homework` 保留未用） | 作业扫不到、打不开、提交弹窗没处理 |
 | `unipus_helper/course_catalog.py` | 扫描课程目录、单元切换、任务状态和目录 DOM 读取 | 扫描不到课/任务、单元切换错误、课程目录结构变化 |
 | `unipus_helper/task_grading.py` | 将学习记录匹配到扫描任务，汇总计分、得分、进度及筛选条件 | 计分/得分/进度显示不正确，计分任务筛选异常 |

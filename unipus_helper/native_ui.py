@@ -23,6 +23,7 @@ from .log_sections import (SECTION_IDS, format_ai_diagnostic_bundle, format_entr
                            section_summaries, section_title)
 from .paths import PROJECT_ROOT, QML_DIR
 from .record_skip import normalize_skip_record_mode
+from .run_history import filter_entries_by_run, filter_incidents_by_run
 from .system_tray import SystemTray
 from .task_grading import score_text
 from .workbench_controller import WorkbenchController
@@ -455,6 +456,7 @@ class NativeBridge(QObject):
     unitsChanged = Signal()
     noticeChanged = Signal()
     accountsChanged = Signal()
+    runFinished = Signal("QVariantMap")
 
     def __init__(self, controller, parent=None):
         super().__init__(parent)
@@ -462,6 +464,10 @@ class NativeBridge(QObject):
         self._state = {}
         self._raw_state = None
         self._log_section = "startup"
+        self._log_run_id = -1
+        self._unread_runs = 0
+        self._seen_summary_seq = 0
+        self._last_finished_run = {}
         self._units = []
         self._summary = {}
         self._unit = "all"
@@ -500,6 +506,18 @@ class NativeBridge(QObject):
     @Property(str, notify=changed)
     def activeLogSection(self):
         return self._log_section
+
+    @Property(int, notify=changed)
+    def activeLogRunId(self):
+        return self._log_run_id
+
+    @Property(int, notify=changed)
+    def unreadRunCount(self):
+        return self._unread_runs
+
+    @Property("QVariantMap", notify=changed)
+    def lastFinishedRun(self):
+        return self._last_finished_run
 
     @Property(str, notify=noticeChanged)
     def notice(self):
@@ -618,42 +636,85 @@ class NativeBridge(QObject):
             self._log_section = section
             self.refresh(force=True)
 
-    def _section_copy_text(self, section):
+    @Slot(int)
+    def chooseLogRun(self, run_id):
+        self._log_run_id = int(run_id)
+        self.refresh(force=True)
+
+    @Slot()
+    def markRunsRead(self):
+        if self._unread_runs:
+            self._unread_runs = 0
+            self.changed.emit()
+
+    @Slot("QVariantList", str, result=bool)
+    def redoRunTasks(self, task_ids, action_label="重做处理"):
+        if not hasattr(self.controller, "start_run_for_ids"):
+            self._set_notice("当前环境不支持轮次重做")
+            return False
+        result = self.controller.start_run_for_ids(list(task_ids or ()), action_label=action_label or "重做处理")
+        self._result(result)
+        return bool(result.get("ok"))
+
+    @Slot("QVariantList", result=bool)
+    def rescoreRunTasks(self, task_ids):
+        if not hasattr(self.controller, "start_rescore_for_ids"):
+            self._set_notice("当前环境不支持轮次查分")
+            return False
+        result = self.controller.start_rescore_for_ids(list(task_ids or ()))
+        self._result(result)
+        return bool(result.get("ok"))
+
+    def _run_meta(self, run_id):
+        if run_id is None or int(run_id) < 0:
+            return None
+        target = int(run_id)
+        for run in (self._raw_state or {}).get("logRuns", []):
+            if int(run.get("id", -1)) == target:
+                return run
+        return None
+
+    def _scoped_logs_and_incidents(self, run_id=None):
         raw = self._raw_state or {}
-        return format_section_copy(section, raw.get("logs", []), raw.get("incidents", []),
-                                   version=raw.get("version", ""))
+        target = self._log_run_id if run_id is None else int(run_id)
+        logs = filter_entries_by_run(raw.get("logs", []), target)
+        incidents = filter_incidents_by_run(raw.get("incidents", []), target)
+        return logs, incidents, raw.get("version", ""), self._run_meta(target)
+
+    def _section_copy_text(self, section, run_id=None):
+        logs, incidents, version, run_meta = self._scoped_logs_and_incidents(run_id)
+        return format_section_copy(section, logs, incidents, version=version, run=run_meta)
 
     @Slot()
     def copyLogs(self):
-        raw = self._raw_state or {}
-        count = len(section_entries(raw.get("logs", []), self._log_section))
-        QGuiApplication.clipboard().setText(self._section_copy_text(self._log_section))
-        self._notice = f"已复制「{section_title(self._log_section)}」日志（{count} 条）"
-        if self._log_section == "issue" and raw.get("incidents"):
-            self._notice += f"，含 {len(raw['incidents'])} 份诊断报告"
-        self.noticeChanged.emit()
+        logs, incidents, _version, run_meta = self._scoped_logs_and_incidents()
+        count = len(section_entries(logs, self._log_section))
+        self._set_clipboard(self._section_copy_text(self._log_section))
+        prefix = f"第 {run_meta['id']} 轮 · " if run_meta and run_meta.get("id", 0) > 0 else ""
+        notice = f"已复制{prefix}「{section_title(self._log_section)}」日志（{count} 条）"
+        if self._log_section == "issue" and incidents:
+            notice += f"，含 {len(incidents)} 份诊断报告"
+        self._set_notice(notice)
 
     @Slot(int)
     def copyIncident(self, incident_id):
         raw = self._raw_state or {}
         incident = next((item for item in raw.get("incidents", []) if item.get("id") == incident_id), None)
         if incident is None:
-            self._notice = "诊断报告已过期，请复制「异常与后续处理」区日志"
+            self._set_notice("诊断报告已过期，请复制「异常与后续处理」区日志")
         else:
-            QGuiApplication.clipboard().setText(incident.get("report", ""))
-            self._notice = f"已复制异常诊断报告 #{incident['number']}，可直接粘贴给 AI 分析"
-        self.noticeChanged.emit()
+            self._set_clipboard(incident.get("report", ""))
+            self._set_notice(f"已复制异常诊断报告 #{incident['number']}，可直接粘贴给 AI 分析")
 
     @Slot("QVariantList", result=int)
     def copySelectedLogs(self, log_ids):
-        raw = self._raw_state or {}
-        text, count = format_selected_entries(self._log_section, raw.get("logs", []), log_ids)
+        logs, _incidents, _version, _run = self._scoped_logs_and_incidents()
+        text, count = format_selected_entries(self._log_section, logs, log_ids)
         if count:
-            QGuiApplication.clipboard().setText(text)
-            self._notice = f"已复制选中的 {count} 条日志"
+            self._set_clipboard(text)
+            self._set_notice(f"已复制选中的 {count} 条日志")
         else:
-            self._notice = "所选日志已过期或不在当前分区，请重新选择"
-        self.noticeChanged.emit()
+            self._set_notice("所选日志已过期或不在当前分区，请重新选择")
         return count
 
     # ---- 运行日志：更多复制方式、导出与打开日志目录 ----
@@ -672,12 +733,12 @@ class NativeBridge(QObject):
     @Slot(result=str)
     def getSectionPlainText(self):
         """文本模式按需拉取当前分区纯文本（不在 250ms 轮询里拼接）。"""
-        logs, _incidents, _version = self._logs_and_incidents()
+        logs, _incidents, _version, _run = self._scoped_logs_and_incidents()
         return format_plain_section_text(self._log_section, logs)
 
     @Slot(int, bool, result=bool)
     def copySingleLog(self, log_id, message_only=False):
-        logs, _incidents, _version = self._logs_and_incidents()
+        logs, _incidents, _version, _run = self._scoped_logs_and_incidents()
         text, found = format_single_entry(self._log_section, logs, log_id, message_only=message_only)
         if found:
             self._set_clipboard(text)
@@ -688,7 +749,7 @@ class NativeBridge(QObject):
 
     @Slot("QVariantList", result=int)
     def copySelectedMessages(self, log_ids):
-        logs, _incidents, _version = self._logs_and_incidents()
+        logs, _incidents, _version, _run = self._scoped_logs_and_incidents()
         text, count = format_selected_entries(self._log_section, logs, log_ids, message_only=True)
         if count:
             self._set_clipboard(text)
@@ -710,32 +771,62 @@ class NativeBridge(QObject):
         return count
 
     @Slot(int, result=int)
-    def copyAllTimeline(self, limit=0):
-        logs, incidents, version = self._logs_and_incidents()
+    @Slot(int, bool, result=int)
+    def copyAllTimeline(self, limit=0, include_all_runs=False):
+        run_id = -1 if include_all_runs else self._log_run_id
+        logs, incidents, version, run_meta = self._scoped_logs_and_incidents(run_id)
         limit = int(limit or 0)
         text, count = format_timeline_copy(logs, incidents, version=version,
-                                           limit=limit if limit > 0 else None)
+                                           limit=limit if limit > 0 else None, run=run_meta)
         if not count:
             self._set_notice("当前暂无可复制的日志")
             return 0
         self._set_clipboard(text)
-        self._set_notice(f"已复制最近 {count} 条日志（全部分区，按时间）" if limit > 0
-                         else f"已复制全部分区日志（{count} 条，按时间）")
+        prefix = f"第 {run_meta['id']} 轮 · " if run_meta and run_meta.get("id", 0) > 0 else ""
+        self._set_notice(f"已复制{prefix}最近 {count} 条日志（全部分区，按时间）" if limit > 0
+                         else f"已复制{prefix}全部分区日志（{count} 条，按时间）")
         return count
 
-    def _ai_bundle_text(self):
-        logs, incidents, _version = self._logs_and_incidents()
+    def _ai_bundle_text(self, run_id=None):
+        logs, incidents, _version, run_meta = self._scoped_logs_and_incidents(run_id)
         context = self.controller.diagnostic_context()
         return format_ai_diagnostic_bundle(
             logs, incidents, environment=context.get("environment", ()),
             progress=context.get("progress", ""), status=context.get("status", ""),
             operation=context.get("operation"), version=context.get("version", ""),
-            log_file=context.get("log_file", ""))
+            log_file=context.get("log_file", ""), run=run_meta)
 
     @Slot(result=bool)
     def copyAiBundle(self):
+        run_meta = self._run_meta(self._log_run_id)
         self._set_clipboard(self._ai_bundle_text())
-        self._set_notice("已复制 AI 排查包（含环境、时间线日志与诊断报告），可直接粘贴给 AI")
+        prefix = f"第 {run_meta['id']} 轮 " if run_meta and run_meta.get("id", 0) > 0 else ""
+        self._set_notice(f"已复制{prefix}AI 排查包（含环境、时间线日志与诊断报告），可直接粘贴给 AI")
+        return True
+
+    @Slot(int, str, result=bool)
+    def copyRunLogs(self, run_id, mode="timeline"):
+        """无需展开直接复制指定轮次的日志或 AI 排查包（不混入其他轮次）。"""
+        logs, incidents, version, run_meta = self._scoped_logs_and_incidents(int(run_id))
+        label = f"第 {run_id} 轮" if int(run_id) > 0 else "系统基础"
+        if mode == "ai":
+            self._set_clipboard(self._ai_bundle_text(int(run_id)))
+            self._set_notice(f"已复制「{label}」AI 排查包（仅本轮，不混其他轮次）")
+            return True
+        if mode == "section":
+            count = len(section_entries(logs, self._log_section))
+            if not count:
+                self._set_notice(f"「{label}」在当前分区暂无日志")
+                return False
+            self._set_clipboard(self._section_copy_text(self._log_section, int(run_id)))
+            self._set_notice(f"已复制「{label}」· {section_title(self._log_section)}（{count} 条）")
+            return True
+        text, count = format_timeline_copy(logs, incidents, version=version, run=run_meta)
+        if not count:
+            self._set_notice(f"「{label}」暂无可复制的日志")
+            return False
+        self._set_clipboard(text)
+        self._set_notice(f"已复制「{label}」日志（{count} 条，仅本轮）")
         return True
 
     def _choose_export_path(self, default_path, file_filter):
@@ -749,14 +840,14 @@ class NativeBridge(QObject):
 
     @Slot(str, result=bool)
     def exportLogs(self, scope="timeline"):
-        logs, incidents, version = self._logs_and_incidents()
+        logs, incidents, version, run_meta = self._scoped_logs_and_incidents()
         if scope == "ai":
             text, suffix, file_filter = self._ai_bundle_text(), "md", "Markdown (*.md);;所有文件 (*)"
         elif scope == "section":
             text = self._section_copy_text(self._log_section)
             suffix, file_filter = "log", "日志文件 (*.log *.txt);;所有文件 (*)"
         else:
-            text, _count = format_timeline_copy(logs, incidents, version=version)
+            text, _count = format_timeline_copy(logs, incidents, version=version, run=run_meta)
             suffix, file_filter = "log", "日志文件 (*.log *.txt);;所有文件 (*)"
         folder = Path(self.controller.logs_directory())
         default = folder / f"UnipusAI-Helper-logs-{datetime.now():%Y%m%d-%H%M%S}.{suffix}"
@@ -786,12 +877,16 @@ class NativeBridge(QObject):
         return True
 
     def _section_view(self, state):
-        logs = state.get("logs", [])
+        log_runs = state.get("logRuns", [])
+        if self._log_run_id >= 0 and log_runs and not any(int(r.get("id", -1)) == self._log_run_id for r in log_runs):
+            self._log_run_id = -1
+        logs = filter_entries_by_run(state.get("logs", []), self._log_run_id)
+        incidents = filter_incidents_by_run(state.get("incidents", []), self._log_run_id)
         rows = [dict(row, source=section_title(row.get("section"))
                      if self._log_section == "issue" and row.get("section") != "issue" else "",
                      incidentId=row.get("incidentId", 0))
                 for row in section_entries(logs, self._log_section)]
-        return dict(state, logs=rows, logSections=section_summaries(logs, state.get("incidents", [])))
+        return dict(state, logs=rows, logSections=section_summaries(logs, incidents))
 
     @Slot()
     def refresh(self, force=False):
@@ -863,8 +958,24 @@ class NativeBridge(QObject):
             "total": len(tasks),
             "unitTitle": scoped[0]["unitName"] if self._unit != "all" and scoped else "",
         }
+        seq = int(state.get("runSummarySeq") or 0)
+        newly_finished = None
+        if seq > self._seen_summary_seq:
+            self._seen_summary_seq = seq
+            finished_id = int(state.get("lastFinishedRunId") or 0)
+            newly_finished = next((r for r in state.get("taskRuns", []) if int(r.get("id", -1)) == finished_id), None)
+            if newly_finished is not None:
+                self._last_finished_run = newly_finished
+                self._unread_runs += 1
+        elif self._last_finished_run:
+            fid = int(self._last_finished_run.get("id", -1))
+            refreshed = next((r for r in state.get("taskRuns", []) if int(r.get("id", -1)) == fid), None)
+            if refreshed is not None:
+                self._last_finished_run = refreshed
         self._state = state
         self.changed.emit()
+        if newly_finished is not None:
+            self.runFinished.emit(newly_finished)
 
 
 class NativeModernGUI(WorkbenchController):
@@ -937,6 +1048,9 @@ class NativeModernGUI(WorkbenchController):
             else:
                 tray.set_status(bridge.state.get("status", ""))
                 bridge.changed.connect(lambda: tray.set_status(bridge.state.get("status", "")))
+                bridge.runFinished.connect(
+                    lambda run: tray.notify_run_finished(
+                        run, on_click=lambda rid=int(run.get("id", 0)): window.openTaskRunFromTray(rid)))
             if on_ready is not None:
                 on_ready()
             if screenshot:

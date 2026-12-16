@@ -20,8 +20,20 @@ ApplicationWindow {
     palette.buttonText: Theme.ink
     palette.highlight: Theme.accentFill
     palette.highlightedText: "white"
-    // 0 课程任务 · 1 运行日志 · 2 账号管理（启动后默认显示账号管理，由用户选择账号登录）
+    // 0 课程任务 · 1 运行日志 · 2 账号管理 · 3 任务处理（启动后默认显示账号管理，由用户选择账号登录）
     property int currentPage: 2
+    property int dismissedFinishedRunId: 0
+    readonly property var logRuns: (appState && appState.logRuns) || []
+    readonly property bool hasLogRuns: logRuns.length > 0
+    readonly property int expandedLogRunIdx: {
+        if (!hasLogRuns || workbench.activeLogRunId < 0) return -1
+        for (var i = 0; i < logRuns.length; ++i)
+            if (logRuns[i].id === workbench.activeLogRunId) return i
+        return -1
+    }
+    readonly property var expandedLogRun: expandedLogRunIdx >= 0 ? logRuns[expandedLogRunIdx] : null
+    readonly property var logRunsBefore: expandedLogRunIdx >= 0 ? logRuns.slice(0, expandedLogRunIdx) : logRuns
+    readonly property var logRunsAfter: expandedLogRunIdx >= 0 ? logRuns.slice(expandedLogRunIdx + 1) : []
     readonly property int pageMargin: width < 1100 ? 20 : 28
     readonly property bool compactHeight: height < 720
     readonly property var appState: workbench.state
@@ -102,10 +114,46 @@ ApplicationWindow {
     function startProcessing(action) {
         if (!workbench.start(action)) return
         workbench.chooseLogSection(action.indexOf("scan") === 0 ? "scan" : "task_info")
+        if (window.appState && window.appState.activeRunId > 0)
+            workbench.chooseLogRun(window.appState.activeRunId)
         returnToTasksWhenIdle = true
         currentPage = 1
         finishProcessingNavigation()
     }
+    function startRedoFromHistory(taskIds, actionLabel) {
+        if (!workbench.redoRunTasks(taskIds, actionLabel || "重做处理")) return
+        workbench.chooseLogSection("task_info")
+        if (window.appState && window.appState.activeRunId > 0)
+            workbench.chooseLogRun(window.appState.activeRunId)
+        returnToTasksWhenIdle = false
+        currentPage = 1
+    }
+    function startRescoreFromHistory(taskIds) {
+        if (!workbench.rescoreRunTasks(taskIds)) return
+        workbench.chooseLogSection("task_info")
+        if (window.appState && window.appState.activeRunId > 0)
+            workbench.chooseLogRun(window.appState.activeRunId)
+        returnToTasksWhenIdle = false
+        currentPage = 1
+    }
+    function toggleLogRun(runId) {
+        if (workbench.activeLogRunId === runId) workbench.chooseLogRun(-1)
+        else { workbench.chooseLogRun(runId); activity.followTail = true; activity.followLatest() }
+    }
+    function openRunLogs(runId, preferIssue) {
+        workbench.chooseLogRun(runId)
+        workbench.chooseLogSection(preferIssue ? "issue" : runId === 0 ? "startup" : "task_info")
+        currentPage = 1
+        activity.followTail = true
+        activity.followLatest()
+    }
+    function openTaskRun(runId) {
+        currentPage = 3
+        workbench.markRunsRead()
+        dismissedFinishedRunId = runId
+        if (runId > 0) taskHistoryView.expandRun(runId)
+    }
+    function openTaskRunFromTray(runId) { openTaskRun(runId) }
 
     function resetTaskPosition() { if (taskList) { taskList.currentIndex = -1; taskList.positionViewAtBeginning() } }
     function focusFirstTask() {
@@ -145,6 +193,13 @@ ApplicationWindow {
                 }
                 NavItem { objectName: "accountsPage"; Layout.fillWidth: true; text: "账号管理"; iconName: "account"; selected: window.currentPage === 2; onClicked: window.currentPage = 2 }
                 NavItem { objectName: "tasksPage"; Layout.fillWidth: true; text: "课程任务"; iconName: "list"; selected: window.currentPage === 0; onClicked: window.currentPage = 0 }
+                NavItem {
+                    objectName: "taskRunsPage"; Layout.fillWidth: true; text: "任务处理"; iconName: "play"
+                    selected: window.currentPage === 3
+                    count: workbench.unreadRunCount > 0 ? ("+" + workbench.unreadRunCount + " 新")
+                           : ((window.appState.taskRuns || []).length > 0 ? String((window.appState.taskRuns || []).length) : "")
+                    onClicked: { window.currentPage = 3; workbench.markRunsRead() }
+                }
                 NavItem { objectName: "logsPage"; Layout.fillWidth: true; text: "运行日志"; iconName: "logs"; selected: window.currentPage === 1; onClicked: window.currentPage = 1 }
                 NavItem { objectName: "settingsPage"; Layout.fillWidth: true; text: "配置"; iconName: "page"; selected: false; onClicked: { settingsWindow.show(); settingsWindow.raise(); settingsWindow.requestActivate() } }
                 Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line; Layout.topMargin: 16; Layout.bottomMargin: 12 }
@@ -233,11 +288,15 @@ ApplicationWindow {
                 ColumnLayout {
                     Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
                     UiText {
-                        text: window.currentPage === 2 ? "账号管理" : window.currentPage === 1 ? "运行日志" : workbench.activeUnit === "all" ? "全部课程任务" : workbench.activeUnit
+                        text: window.currentPage === 2 ? "账号管理"
+                              : window.currentPage === 3 ? "任务处理"
+                              : window.currentPage === 1 ? "运行日志"
+                              : workbench.activeUnit === "all" ? "全部课程任务" : workbench.activeUnit
                         font.pixelSize: window.compactHeight ? 28 : 30; font.weight: Font.DemiBold; Layout.fillWidth: true
                     }
                     UiText { visible: window.currentPage === 0 && summary.unitTitle !== ""; text: summary.unitTitle; color: Theme.secondary; font.pixelSize: 13; Layout.fillWidth: true }
                     UiText { visible: window.currentPage === 2; text: "选择一个已保存的账号登录，可随时切换"; color: Theme.secondary; font.pixelSize: 13; Layout.fillWidth: true }
+                    UiText { visible: window.currentPage === 3; text: "按轮次折叠记录每轮处理的任务；点击行展开查看具体任务点，并可直接重做低分/跳过或查分"; color: Theme.secondary; font.pixelSize: 13; Layout.fillWidth: true }
                 }
                 AccountSummary {
                     objectName: "accountDetails"; Layout.fillWidth: false; Layout.preferredWidth: window.width < 1100 ? 296 : 352
@@ -256,7 +315,7 @@ ApplicationWindow {
                 counts: summary.counts; compact: window.width < 1100 || window.compactHeight
             }
             RowLayout {
-                visible: window.currentPage !== 2
+                visible: window.currentPage === 0 || window.currentPage === 1
                 Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 12 : 16; spacing: 12
                 ActionButton {
                     objectName: "scanAll"; visible: window.currentPage === 0; text: "扫描全部单元"; iconName: "refresh"; implicitHeight: window.compactHeight ? 36 : 40
@@ -376,9 +435,34 @@ ApplicationWindow {
                     }
                     LogMenu {
                         id: copyLogsMenu; objectName: "copyLogsMenu"; implicitWidth: 284
-                        LogMenuItem { objectName: "menuCopyAiBundle"; text: "一键复制 AI 排查包"; onTriggered: window.flashLogCopied(workbench.copyAiBundle()) }
-                        LogMenuItem { objectName: "menuCopySection"; text: "复制本区日志"; enabled: (window.appState.logs || []).length > 0; onTriggered: { workbench.copyLogs(); window.flashLogCopied(true) } }
-                        LogMenuItem { objectName: "menuCopyAllTimeline"; text: "复制全部分区（时间线）"; onTriggered: window.flashLogCopied(workbench.copyAllTimeline(0) > 0) }
+                        LogMenuItem {
+                            objectName: "menuCopyAiBundle"
+                            text: window.expandedLogRun && window.expandedLogRun.id > 0
+                                  ? "一键复制第 " + window.expandedLogRun.id + " 轮 AI 排查包"
+                                  : "一键复制 AI 排查包"
+                            onTriggered: window.flashLogCopied(workbench.copyAiBundle())
+                        }
+                        LogMenuItem {
+                            objectName: "menuCopySection"
+                            text: window.expandedLogRun && window.expandedLogRun.id > 0
+                                  ? "复制第 " + window.expandedLogRun.id + " 轮本区日志"
+                                  : "复制本区日志"
+                            enabled: (window.appState.logs || []).length > 0
+                            onTriggered: { workbench.copyLogs(); window.flashLogCopied(true) }
+                        }
+                        LogMenuItem {
+                            objectName: "menuCopyAllTimeline"
+                            text: window.expandedLogRun && window.expandedLogRun.id > 0
+                                  ? "复制第 " + window.expandedLogRun.id + " 轮全部分区（时间线）"
+                                  : "复制全部分区（时间线）"
+                            onTriggered: window.flashLogCopied(workbench.copyAllTimeline(0) > 0)
+                        }
+                        LogMenuItem {
+                            objectName: "menuCopyAllRunsTimeline"
+                            visible: window.expandedLogRun !== null
+                            text: "复制全部轮次（总时间线）"
+                            onTriggered: window.flashLogCopied(workbench.copyAllTimeline(0, true) > 0)
+                        }
                         LogMenuItem { objectName: "menuCopyRecent50"; text: "复制最近 50 条（时间线）"; onTriggered: window.flashLogCopied(workbench.copyAllTimeline(50) > 0) }
                         LogMenuItem { objectName: "menuCopyRecent200"; text: "复制最近 200 条（时间线）"; onTriggered: window.flashLogCopied(workbench.copyAllTimeline(200) > 0) }
                         LogMenuSeparator {}
@@ -391,6 +475,41 @@ ApplicationWindow {
                             text: window.logViewMode === "list" ? "切换到文本模式（自由划词）" : "切换到列表模式"
                             onTriggered: window.setLogViewMode(window.logViewMode === "list" ? "text" : "list")
                         }
+                    }
+                }
+            }
+            Rectangle {
+                objectName: "runFinishedBanner"
+                visible: !window.busy && window.currentPage !== 2
+                         && workbench.lastFinishedRun && (workbench.lastFinishedRun.id || 0) > 0
+                         && workbench.lastFinishedRun.id !== window.dismissedFinishedRunId
+                Layout.fillWidth: true; implicitHeight: finishedBannerRow.implicitHeight + 20; Layout.bottomMargin: 12
+                color: Theme.surface; radius: 8; border.color: Theme.line
+                Rectangle {
+                    anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 3; radius: 2
+                    color: workbench.lastFinishedRun && workbench.lastFinishedRun.hasError ? Theme.error
+                           : workbench.lastFinishedRun && workbench.lastFinishedRun.status === "stopped" ? Theme.warning
+                           : Theme.success
+                }
+                RowLayout {
+                    id: finishedBannerRow
+                    anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 12; anchors.topMargin: 10; anchors.bottomMargin: 10; spacing: 10
+                    UiText {
+                        Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 13; color: Theme.ink
+                        text: workbench.lastFinishedRun && workbench.lastFinishedRun.id
+                              ? (workbench.lastFinishedRun.title + " · " + (workbench.lastFinishedRun.statusLabel || "已完成")
+                                 + (workbench.lastFinishedRun.summaryText ? "（" + workbench.lastFinishedRun.summaryText + "）" : ""))
+                              : ""
+                    }
+                    ActionButton {
+                        objectName: "openFinishedRunButton"
+                        text: "查看明细"; accented: true; implicitHeight: 28; leftPadding: 10; rightPadding: 10
+                        onClicked: window.openTaskRun(workbench.lastFinishedRun.id || 0)
+                    }
+                    ActionButton {
+                        objectName: "dismissFinishedRunButton"
+                        iconName: "close"; quiet: true; implicitHeight: 28; Accessible.name: "关闭完成提示"
+                        onClicked: window.dismissedFinishedRunId = workbench.lastFinishedRun.id || 0
                     }
                 }
             }
@@ -522,55 +641,181 @@ ApplicationWindow {
                 onLoginRequested: function(accountId) { window.loginAccount(accountId) }
                 onLogsRequested: window.currentPage = 1
             }
+            TaskHistoryView {
+                id: taskHistoryView
+                visible: window.currentPage === 3
+                Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0; Layout.bottomMargin: 16
+                runs: window.appState.taskRuns || []
+                busy: window.busy; ready: !!window.appState.ready; compact: window.compactHeight
+                onRedoTasksRequested: function(taskIds, label) { window.startRedoFromHistory(taskIds, label) }
+                onRescoreTasksRequested: function(taskIds) { window.startRescoreFromHistory(taskIds) }
+                onOpenRunLogsRequested: function(runId, preferIssue) { window.openRunLogs(runId, preferIssue) }
+                onGoToTasksRequested: window.currentPage = 0
+            }
             Rectangle {
                 visible: window.currentPage === 1; Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0
-                color: Theme.surface; radius: 12; border.color: Theme.line
-                LogView {
-                    id: activity; objectName: "allActivity"; anchors.fill: parent; anchors.margins: 12
-                    visible: window.logViewMode === "list"
-                    logModel: workbench.logModel; sectionKey: workbench.activeLogSection
-                    emptyText: workbench.activeLogSection === "issue" ? "暂无异常"
-                               : workbench.activeLogSection === "task_result" ? "暂无提醒或成功记录"
-                               : "本区暂无日志"
-                    onCopyIncidentRequested: function(incidentId) { workbench.copyIncident(incidentId) }
-                    onCopySelectionRequested: function(logIds) { workbench.copySelectedLogs(logIds) }
-                    onCopyLineRequested: function(logId, messageOnly) { workbench.copySingleLog(logId, messageOnly) }
-                    onCopyContextRequested: function(logId) { workbench.copyLogContext(logId, 10) }
-                    onCopySectionRequested: { workbench.copyLogs(); window.flashLogCopied(true) }
-                    onCopyAiBundleRequested: window.flashLogCopied(workbench.copyAiBundle())
-                    onCopyAllTimelineRequested: window.flashLogCopied(workbench.copyAllTimeline(0) > 0)
-                    onCopySelectedMessagesRequested: function(logIds) { workbench.copySelectedMessages(logIds) }
-                    onSwitchToTextModeRequested: window.setLogViewMode("text")
-                    onOpenLogsFolderRequested: workbench.openLogsFolder()
-                }
-                LogTextPane {
-                    id: logTextPane; anchors.fill: parent; anchors.margins: 12
-                    visible: window.logViewMode === "text"
-                    logModel: workbench.logModel; sectionKey: workbench.activeLogSection
-                    fetchText: function() { return workbench.getSectionPlainText() }
-                    emptyText: activity.emptyText
-                    onCopySectionRequested: { workbench.copyLogs(); window.flashLogCopied(true) }
-                    onCopyAiBundleRequested: window.flashLogCopied(workbench.copyAiBundle())
-                    onSwitchToListRequested: window.setLogViewMode("list")
-                }
-                Row {
-                    objectName: "logSelectionFloating"; visible: window.logViewMode === "list" && activity.selectedCount > 0 && !window.logSelectionInToolbar
-                    anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 24; spacing: 8
-                    ActionButton {
-                        objectName: "copySelectedLogsFloating"; primary: true; iconName: "copy"
-                        text: "复制所选（" + activity.selectedCount + " 条）"
-                        hint: "复制选中的日志行（Ctrl+C）；在列表中拖动框选，Shift/Ctrl 单击可连选或增减"
-                        onClicked: { activity.copySelection(); activity.forceActiveFocus() }
+                color: Theme.surface; radius: 12; border.color: Theme.line; clip: true
+                ColumnLayout {
+                    anchors.fill: parent; anchors.margins: window.hasLogRuns ? 1 : 0; spacing: 0
+
+                    // 轮次折叠表头（存在操作轮次时显示）
+                    Rectangle {
+                        objectName: "logRunsTableHeader"
+                        visible: window.hasLogRuns
+                        Layout.fillWidth: true; Layout.preferredHeight: 34
+                        color: Theme.raised
+                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line }
+                        RowLayout {
+                            anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; spacing: 12
+                            UiText { text: "日志轮次（默认折叠，点击某轮就地展开）"; color: Theme.muted; font.pixelSize: 13; Layout.fillWidth: true }
+                            UiText { visible: window.width >= 1100; text: "错误与提醒"; color: Theme.muted; font.pixelSize: 13; Layout.preferredWidth: 144 }
+                            UiText { text: "状态"; color: Theme.muted; font.pixelSize: 13; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignHCenter }
+                            UiText { text: "单轮快捷复制"; color: Theme.muted; font.pixelSize: 13; Layout.preferredWidth: 186; horizontalAlignment: Text.AlignRight }
+                        }
                     }
-                    ActionButton {
-                        objectName: "clearLogSelectionFloating"; text: "取消选择"; hint: "清空当前选中的日志行（Esc）"
-                        onClicked: { activity.clearSelection(); activity.forceActiveFocus() }
+
+                    // 上段折叠轮次列表（未展开任何轮次时占满显示全部轮次）
+                    Flickable {
+                        id: runsBeforeFlick
+                        visible: window.hasLogRuns && window.logRunsBefore.length > 0
+                        Layout.fillWidth: true
+                        Layout.fillHeight: window.expandedLogRun === null
+                        Layout.preferredHeight: window.expandedLogRun === null ? 0 : Math.min(runsBeforeCol.implicitHeight, 150)
+                        contentHeight: runsBeforeCol.implicitHeight
+                        clip: true; boundsBehavior: Flickable.StopAtBounds
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                        Column {
+                            id: runsBeforeCol; width: runsBeforeFlick.width
+                            Repeater {
+                                model: window.logRunsBefore
+                                LogRunRow {
+                                    required property var modelData
+                                    width: runsBeforeCol.width; run: modelData; expanded: false; compact: window.width < 1100
+                                    onToggleRequested: function(rid) { window.toggleLogRun(rid) }
+                                    onCopyRunTimelineRequested: function(rid) { window.flashLogCopied(workbench.copyRunLogs(rid, "timeline")) }
+                                    onCopyRunAiBundleRequested: function(rid) { window.flashLogCopied(workbench.copyRunLogs(rid, "ai")) }
+                                }
+                            }
+                        }
                     }
-                }
-                ActionButton {
-                    objectName: "latestLogs"; visible: window.logViewMode === "list" && !activity.followTail && !activity.atYEnd && activity.count > 0
-                    anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 24
-                    text: "回到最新"; onClicked: { activity.followTail = true; activity.followLatest() }
+
+                    // 当前展开的轮次表头与工具子栏
+                    LogRunRow {
+                        visible: window.expandedLogRun !== null
+                        Layout.fillWidth: true
+                        run: window.expandedLogRun || ({}); expanded: true; compact: window.width < 1100
+                        onToggleRequested: function(rid) { window.toggleLogRun(rid) }
+                        onCopyRunTimelineRequested: function(rid) { window.flashLogCopied(workbench.copyRunLogs(rid, "timeline")) }
+                        onCopyRunAiBundleRequested: function(rid) { window.flashLogCopied(workbench.copyRunLogs(rid, "ai")) }
+                    }
+                    Rectangle {
+                        objectName: "logExpandedSubbar"
+                        visible: window.expandedLogRun !== null
+                        Layout.fillWidth: true; Layout.preferredHeight: 34
+                        color: "#1c1d21"
+                        Rectangle { anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom; width: 2; color: Theme.accent }
+                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.subtleLine }
+                        RowLayout {
+                            anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 12; spacing: 8
+                            UiText {
+                                Layout.fillWidth: true; font.pixelSize: 12; color: Theme.muted
+                                text: window.expandedLogRun ? ("当前仅显示：" + (window.expandedLogRun.title || "") + " · 复制/排查包仅含本轮") : ""
+                            }
+                            ActionButton {
+                                objectName: "logJumpToTaskRun"
+                                visible: window.expandedLogRun && window.expandedLogRun.kind === "task"
+                                text: "查看本轮任务点"; quiet: true; accented: true; implicitHeight: 26; leftPadding: 8; rightPadding: 8
+                                onClicked: window.openTaskRun(window.expandedLogRun.id)
+                            }
+                            ActionButton {
+                                objectName: "collapseExpandedLogRun"
+                                text: "收起本轮 ▴"; quiet: true; implicitHeight: 26; leftPadding: 8; rightPadding: 8
+                                onClicked: workbench.chooseLogRun(-1)
+                            }
+                        }
+                    }
+
+                    // 唯一日志正文容器（未产生任何轮次时直接展示，展开某轮时就地嵌入中段）
+                    Item {
+                        Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0
+                        visible: !window.hasLogRuns || window.expandedLogRun !== null
+                        Rectangle {
+                            visible: window.expandedLogRun !== null
+                            anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                            width: 2; color: Theme.accent; z: 4
+                        }
+                        LogView {
+                            id: activity; objectName: "allActivity"; anchors.fill: parent; anchors.margins: 12
+                            visible: window.logViewMode === "list"
+                            logModel: workbench.logModel; sectionKey: workbench.activeLogSection; runKey: workbench.activeLogRunId
+                            emptyText: workbench.activeLogSection === "issue" ? "暂无异常"
+                                       : workbench.activeLogSection === "task_result" ? "暂无提醒或成功记录"
+                                       : "本区暂无日志"
+                            onCopyIncidentRequested: function(incidentId) { workbench.copyIncident(incidentId) }
+                            onCopySelectionRequested: function(logIds) { workbench.copySelectedLogs(logIds) }
+                            onCopyLineRequested: function(logId, messageOnly) { workbench.copySingleLog(logId, messageOnly) }
+                            onCopyContextRequested: function(logId) { workbench.copyLogContext(logId, 10) }
+                            onCopySectionRequested: { workbench.copyLogs(); window.flashLogCopied(true) }
+                            onCopyAiBundleRequested: window.flashLogCopied(workbench.copyAiBundle())
+                            onCopyAllTimelineRequested: window.flashLogCopied(workbench.copyAllTimeline(0) > 0)
+                            onCopySelectedMessagesRequested: function(logIds) { workbench.copySelectedMessages(logIds) }
+                            onSwitchToTextModeRequested: window.setLogViewMode("text")
+                            onOpenLogsFolderRequested: workbench.openLogsFolder()
+                        }
+                        LogTextPane {
+                            id: logTextPane; anchors.fill: parent; anchors.margins: 12
+                            visible: window.logViewMode === "text"
+                            logModel: workbench.logModel; sectionKey: workbench.activeLogSection; runKey: workbench.activeLogRunId
+                            fetchText: function() { return workbench.getSectionPlainText() }
+                            emptyText: activity.emptyText
+                            onCopySectionRequested: { workbench.copyLogs(); window.flashLogCopied(true) }
+                            onCopyAiBundleRequested: window.flashLogCopied(workbench.copyAiBundle())
+                            onSwitchToListRequested: window.setLogViewMode("list")
+                        }
+                        Row {
+                            objectName: "logSelectionFloating"; visible: window.logViewMode === "list" && activity.selectedCount > 0 && !window.logSelectionInToolbar
+                            anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 24; spacing: 8
+                            ActionButton {
+                                objectName: "copySelectedLogsFloating"; primary: true; iconName: "copy"
+                                text: "复制所选（" + activity.selectedCount + " 条）"
+                                hint: "复制选中的日志行（Ctrl+C）；在列表中拖动框选，Shift/Ctrl 单击可连选或增减"
+                                onClicked: { activity.copySelection(); activity.forceActiveFocus() }
+                            }
+                            ActionButton {
+                                objectName: "clearLogSelectionFloating"; text: "取消选择"; hint: "清空当前选中的日志行（Esc）"
+                                onClicked: { activity.clearSelection(); activity.forceActiveFocus() }
+                            }
+                        }
+                        ActionButton {
+                            objectName: "latestLogs"; visible: window.logViewMode === "list" && !activity.followTail && !activity.atYEnd && activity.count > 0
+                            anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 24
+                            text: "回到最新"; onClicked: { activity.followTail = true; activity.followLatest() }
+                        }
+                    }
+
+                    // 下段折叠轮次列表
+                    Flickable {
+                        id: runsAfterFlick
+                        visible: window.hasLogRuns && window.expandedLogRun !== null && window.logRunsAfter.length > 0
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Math.min(runsAfterCol.implicitHeight, 150)
+                        contentHeight: runsAfterCol.implicitHeight
+                        clip: true; boundsBehavior: Flickable.StopAtBounds
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                        Column {
+                            id: runsAfterCol; width: runsAfterFlick.width
+                            Repeater {
+                                model: window.logRunsAfter
+                                LogRunRow {
+                                    required property var modelData
+                                    width: runsAfterCol.width; run: modelData; expanded: false; compact: window.width < 1100
+                                    onToggleRequested: function(rid) { window.toggleLogRun(rid) }
+                                    onCopyRunTimelineRequested: function(rid) { window.flashLogCopied(workbench.copyRunLogs(rid, "timeline")) }
+                                    onCopyRunAiBundleRequested: function(rid) { window.flashLogCopied(workbench.copyRunLogs(rid, "ai")) }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Rectangle {

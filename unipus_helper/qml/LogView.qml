@@ -7,8 +7,9 @@ ListView {
     property var logModel: null
     property bool followTail: true
     property string emptyText: "暂无日志"
-    // 切换分区时清空旧分区选区
+    // 切换分区或轮次时清空旧选区
     property string sectionKey: ""
+    property int runKey: -1
     // 选区按日志全局唯一 id 记录（不按行号），头部旧日志被上限裁剪后已选行也不会错位
     property var selectedIds: ({})
     property int selectedCount: 0
@@ -113,6 +114,7 @@ ListView {
     onHeightChanged: followLatest()
     onWidthChanged: followLatest()
     onSectionKeyChanged: clearSelection()
+    onRunKeyChanged: clearSelection()
     onMovementStarted: followTail = false
     onMovementEnded: followTail = atYEnd && selectedCount === 0
     onAtYEndChanged: if (atYEnd && !moving && selectedCount === 0 && !selectArea.dragging) followTail = true

@@ -20,8 +20,12 @@
       "reason": "存量超标，2026-12-15 建立预算时登记（当时 1233 行）"
     },
     "unipus_helper/workbench_controller.py": {
-      "limit": 1322,
-      "reason": "存量超标，2026-12-15 建立预算时登记（当时 1222 行）"
+      "limit": 1497,
+      "reason": "2026-12-16 新增轮次历史记录、低分/跳过定向重做与只读查分及日志队列排空（当时 1397 行，原存量上限 1322）"
+    },
+    "unipus_helper/native_ui.py": {
+      "limit": 1192,
+      "reason": "2026-12-16 新增「任务处理」轮次桥接、按轮次日志复制/筛选及后台托盘完成通知（当时 1092 行）"
     },
     "unipus_helper/page_scripts.py": {
       "limit": 1291,

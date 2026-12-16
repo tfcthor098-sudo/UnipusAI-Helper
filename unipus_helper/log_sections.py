@@ -136,7 +136,17 @@ def format_entry_line(entry, *, with_source=False):
     return f"{entry.get('time', '')} [{level}] {source}{entry.get('message', '')}"
 
 
-def format_section_copy(section_id, entries, incidents=(), *, version="", now=None):
+def _run_span_text(run):
+    started = str(run.get("startedAt") or "").strip()
+    ended = str(run.get("endedAt") or "").strip()
+    if started and ended:
+        return f"{started} ~ {ended}"
+    if started:
+        return f"{started} ~ 进行中"
+    return ""
+
+
+def format_section_copy(section_id, entries, incidents=(), *, version="", now=None, run=None):
     """生成按区复制的文本：带分区、版本和级别标记，便于直接粘贴给 AI。"""
     now = now or datetime.now()
     rows = section_entries(entries, section_id)
@@ -146,9 +156,13 @@ def format_section_copy(section_id, entries, incidents=(), *, version="", now=No
         count_text = f"共 {len(rows)} 条（提醒 {warn_count} 条，成功 {ok_count} 条）"
     else:
         count_text = f"共 {len(rows)} 条"
+    run_suffix = ""
+    if run:
+        span = _run_span_text(run)
+        run_suffix = f" | 轮次 {run.get('title', '')}" + (f"（{span}）" if span else "")
     lines = [
         f"【UnipusAI-Helper 运行日志 · {section_title(section_id)}】",
-        f"版本 {version or '未知'} | 复制时间 {now:%Y-%m-%d %H:%M:%S} | {count_text}",
+        f"版本 {version or '未知'} | 复制时间 {now:%Y-%m-%d %H:%M:%S} | {count_text}{run_suffix}",
         "格式：时间 [类型] 内容",
         "",
     ]
@@ -214,15 +228,18 @@ def format_entry_context(entries, target_id, *, before=10, after=10):
     target = next((row for row in entries if row.get("id") == target_id), None)
     if target is None:
         return "", 0
-    rows = _timeline_rows(entries)
+    target_run = int(target.get("runId") or 0)
+    scoped_entries = [row for row in entries if int(row.get("runId") or 0) == target_run] if target_run > 0 else entries
+    rows = _timeline_rows(scoped_entries)
     if target.get("incidentId"):
         # 诊断报告提示行不在时间线里：按 id 找到它应在的位置，把它插回窗口中间
         position = sum(row.get("id", 0) < target_id for row in rows)
         rows = rows[:position] + [target] + rows[position:]
     index = next(i for i, row in enumerate(rows) if row.get("id") == target_id)
     window = rows[max(0, index - before):index + after + 1]
+    scope_label = f"第 {target_run} 轮 · 跨分区时间线" if target_run > 0 else "跨分区时间线"
     lines = [
-        f"【UnipusAI-Helper 日志上下文（目标行前后各 {before} 条 · 跨分区时间线）】",
+        f"【UnipusAI-Helper 日志上下文（目标行前后各 {before} 条 · {scope_label}）】",
         "格式：时间 [类型] [分区] 内容；>>> 为目标行",
         "",
     ]
@@ -231,19 +248,25 @@ def format_entry_context(entries, target_id, *, before=10, after=10):
     return scrub_paths("\n".join(lines) + "\n"), len(window)
 
 
-def format_timeline_copy(entries, incidents=(), *, version="", now=None, limit=None):
+def format_timeline_copy(entries, incidents=(), *, version="", now=None, limit=None, run=None):
     """全部分区按时间线合并复制，每行标出所属分区；limit 为正数时只取最近 limit 条。返回 (文本, 条数)。"""
     now = now or datetime.now()
     rows = _timeline_rows(entries)
     limited = isinstance(limit, int) and limit > 0
     if limited:
         rows = rows[-limit:]
-    title = f"最近 {limit} 条日志（时间线）" if limited else "全部日志（时间线）"
+    if run:
+        base_title = str(run.get("title") or f"第 {run.get('id', '')} 轮")
+        title = f"{base_title} · 最近 {limit} 条日志（时间线）" if limited else f"{base_title} · 全部日志（时间线）"
+    else:
+        title = f"最近 {limit} 条日志（时间线）" if limited else "全部日志（时间线）"
     errors = sum(row.get("level") == "error" for row in rows)
     warnings = sum(row.get("level") == "warning" for row in rows)
+    span = _run_span_text(run) if run else ""
+    span_suffix = f" | 轮次时间 {span}" if span else ""
     lines = [
         f"【UnipusAI-Helper 运行日志 · {title}】",
-        f"版本 {version or '未知'} | 复制时间 {now:%Y-%m-%d %H:%M:%S} | 共 {len(rows)} 条（错误 {errors} 条，提醒 {warnings} 条）",
+        f"版本 {version or '未知'} | 复制时间 {now:%Y-%m-%d %H:%M:%S}{span_suffix} | 共 {len(rows)} 条（错误 {errors} 条，提醒 {warnings} 条）",
         "格式：时间 [类型] [分区] 内容",
         "",
     ]
@@ -300,7 +323,7 @@ def _trim_timeline(rows, max_lines):
 
 
 def format_ai_diagnostic_bundle(entries, incidents=(), *, environment=(), progress="", status="",
-                                operation=None, version="", log_file="", now=None, max_lines=120):
+                                operation=None, version="", log_file="", now=None, max_lines=120, run=None):
     """生成直接粘贴给 AI 排查的 Markdown 排查包：环境、进度、关键时间线日志、诊断报告与日志文件位置。"""
     now = now or datetime.now()
     rows = _timeline_rows(entries)
@@ -313,13 +336,25 @@ def format_ai_diagnostic_bundle(entries, incidents=(), *, environment=(), progre
         f"- 生成时间：{now:%Y-%m-%d %H:%M:%S}",
         f"- 当前状态：{status or '未知'}",
         f"- 当前操作：{OPERATION_NAMES.get(operation, operation)}",
-        f"- 日志：共 {len(rows)} 条（错误 {errors} 条，提醒 {warnings} 条）；异常诊断报告 {len(incidents)} 份",
     ]
+    if run:
+        span = _run_span_text(run)
+        run_status = run.get("statusLabel") or run.get("status") or ""
+        meta = "，".join(part for part in (span, f"状态：{run_status}" if run_status else "") if part)
+        lines.append(f"- 日志范围：{run.get('title', '')}" + (f"（{meta}）" if meta else ""))
+    lines.append(f"- 日志：共 {len(rows)} 条（错误 {errors} 条，提醒 {warnings} 条）；异常诊断报告 {len(incidents)} 份")
     if environment:
         lines += ["", "## 运行环境", ""]
         lines.extend(f"- {line}" for line in environment)
     if progress:
         lines += ["", "## 任务进度", "", progress]
+    if run and run.get("tasks"):
+        lines += ["", "## 本轮任务清单", ""]
+        for item in run["tasks"]:
+            loc = " / ".join(part for part in (item.get("unit"), item.get("section"), item.get("title")) if part)
+            score_part = f" · {item['scoreText']}" if item.get("scoreText") else ""
+            detail_part = f"（{item['detail']}）" if item.get("detail") else ""
+            lines.append(f"- [{item.get('outcomeLabel') or item.get('outcome') or '未知'}] {loc}{score_part}{detail_part}")
     kept, trimmed = _trim_timeline(rows, max(1, int(max_lines or 1)))
     lines += ["", "## 关键日志（跨分区时间线）", ""]
     if trimmed:

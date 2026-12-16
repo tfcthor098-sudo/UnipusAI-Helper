@@ -27,6 +27,8 @@ from .homework import (answer_homework, is_homework_task, is_submitted_homework,
 from .paths import PROJECT_ROOT
 from .log_sections import (build_incident_report, classify_section, environment_lines,
                            resolve_section, scrub_paths, section_title)
+from .run_history import (MAX_LOG_RUNS, build_run_views, create_run_record, finalize_run_record,
+                          prune_old_runs, record_task_outcome, trim_logs_for_bucket)
 from .task_grading import (confirm_task_score, keeps_confirmed_score, refresh_score_display, selectable_task,
                            task_score_diagnostic)
 
@@ -84,6 +86,14 @@ class WorkbenchController(CourseCatalogMixin):
         self._selected = set()
         self._logs = []
         self._log_id = 0
+        self._log_runs = []
+        self._run_seq = 0
+        self._current_run = None
+        self._active_log_run_id = 0
+        self._last_finished_run_id = 0
+        self._run_summary_seq = 0
+        self._explicit_run_ids = None
+        self._explicit_rescore_ids = None
         self._last_section = "startup"
         self._incidents = []
         self._incident_number = 0
@@ -270,14 +280,66 @@ class WorkbenchController(CourseCatalogMixin):
                                 level=level)
 
     def _append_log(self, entry):
-        """调用方需持有 self._lock。每个分区各自保留最近 MAX_LOGS_PER_SECTION 条。"""
+        """调用方需持有 self._lock。按 (runId, section) 桶各自保留最近 MAX_LOGS_PER_SECTION 条。"""
         self._log_id = getattr(self, "_log_id", 0) + 1
         entry["id"] = self._log_id
+        entry.setdefault("runId", int(getattr(self, "_active_log_run_id", 0) or 0))
         self._logs.append(entry)
-        same = [index for index, row in enumerate(self._logs) if row.get("section") == entry["section"]]
-        if len(same) > MAX_LOGS_PER_SECTION:
-            del self._logs[same[0]]
+        trim_logs_for_bucket(self._logs, run_id=entry["runId"], section=entry["section"],
+                             max_per_bucket=MAX_LOGS_PER_SECTION)
         return entry
+
+    def _flush_log_queue(self):
+        """非阻塞排空后台日志队列与异常堆栈，避免上一轮末尾输出串入新一轮。"""
+        self._drain_captured_exceptions()
+        log_queue = getattr(self, "gui_log_queue", None)
+        if log_queue is None:
+            return
+        while True:
+            try:
+                message = str(log_queue.get_nowait()).strip()
+            except queue.Empty:
+                break
+            if not message or set(message) <= {"=", "*", "-", " "}:
+                continue
+            self._add_log(message, log_level(message))
+
+    def _begin_log_run(self, action, *, tasks=(), action_label=None):
+        """开启一轮新的操作记录：先排空旧队列，再分配递增轮次号并按上限淘汰旧无错轮次。"""
+        self._flush_log_queue()
+        with self._lock:
+            self._run_seq = getattr(self, "_run_seq", 0) + 1
+            run = create_run_record(self._run_seq, action, tasks=tasks, action_label=action_label)
+            runs = self.__dict__.setdefault("_log_runs", [])
+            runs.append(run)
+            self._current_run = run
+            self._active_log_run_id = run["id"]
+            prune_old_runs(runs, self.__dict__.setdefault("_logs", []),
+                           self.__dict__.setdefault("_incidents", []),
+                           max_runs=MAX_LOG_RUNS, active_run_id=run["id"])
+            return run
+
+    def _finish_log_run(self, *, status="done", error_message=""):
+        """结束当前轮次：先排空本轮输出，再结算终态与最新分数。"""
+        self._flush_log_queue()
+        with self._lock:
+            run = getattr(self, "_current_run", None)
+            if run is None:
+                self._active_log_run_id = 0
+                return
+            finalize_run_record(run, status=status, error_message=error_message,
+                                tasks=getattr(self, "_tasks", ()))
+            if run.get("kind") == "task":
+                self._last_finished_run_id = run["id"]
+                self._run_summary_seq = getattr(self, "_run_summary_seq", 0) + 1
+            self._current_run = None
+            self._active_log_run_id = 0
+
+    def _record_run_task(self, task, outcome, *, detail="", skip_reason=""):
+        with self._lock:
+            run = getattr(self, "_current_run", None)
+            if run is not None:
+                record_task_outcome(run, task, outcome, detail=detail, skip_reason=skip_reason)
 
     def _add_log(self, message, level="info", *, section=None, exc=None):
         """section 取 startup / scan / task_info / task_result / issue（传 task 时按级别自动拆分）。
@@ -302,17 +364,20 @@ class WorkbenchController(CourseCatalogMixin):
             message = self._redact(message)
             now, mono = datetime.now(), time.monotonic()
             with self._lock:
+                run_id = int(getattr(self, "_active_log_run_id", 0) or 0)
                 incidents = self.__dict__.setdefault("_incidents", [])
                 incident = incidents[-1] if incidents else None
-                if incident is None or mono - incident["_created"] > INCIDENT_MERGE_SECONDS:
+                if (incident is None or mono - incident["_created"] > INCIDENT_MERGE_SECONDS
+                        or int(incident.get("runId") or 0) != run_id):
                     self._incident_number = getattr(self, "_incident_number", 0) + 1
                     incident = {"id": self._incident_number, "number": self._incident_number,
+                                "runId": run_id,
                                 "date": now.strftime("%Y-%m-%d"), "time": now.strftime("%H:%M:%S"),
                                 "section": section, "summary": message[:300], "errors": [],
                                 "tracebacks": [], "exception": "", "_created": mono}
                     incident["_entry"] = self._append_log({
                         "time": incident["time"], "level": "error", "section": "issue", "issue": True,
-                        "incidentId": incident["id"], "message": ""})
+                        "runId": run_id, "incidentId": incident["id"], "message": ""})
                     incidents.append(incident)
                     del incidents[:-MAX_INCIDENTS]
                 if message and len(incident["errors"]) < 20 and not any(
@@ -371,7 +436,14 @@ class WorkbenchController(CourseCatalogMixin):
 
     def _render_incident(self, incident):
         entry_id = incident["_entry"]["id"]
-        plain = [row for row in getattr(self, "_logs", []) if not row.get("incidentId")]
+        inc_run = int(incident.get("runId") or 0)
+        all_plain = [row for row in getattr(self, "_logs", []) if not row.get("incidentId")]
+        if inc_run > 0:
+            plain = [row for row in all_plain if int(row.get("runId") or 0) == inc_run]
+            if not any(row["id"] < entry_id and row.get("level") != "error" for row in plain):
+                plain = [row for row in all_plain if int(row.get("runId") or 0) in (0, inc_run)]
+        else:
+            plain = all_plain
         recent = [row for row in plain if row["id"] < entry_id][-30:] + \
                  [row for row in plain if row["id"] > entry_id][:10]
         report = build_incident_report(
@@ -423,6 +495,14 @@ class WorkbenchController(CourseCatalogMixin):
             config = getattr(self.bot, "config", SimpleNamespace(username="", model=""))
             username = str(getattr(config, "username", ""))
             account = f"{username[:3]}••••{username[-4:]}" if len(username) > 7 else "已连接账号" if username else "未登录账号"
+            incidents_out = [{key: value for key, value in incident.items() if not key.startswith("_")}
+                             for incident in getattr(self, "_incidents", [])]
+            skip_mode = getattr(getattr(self.solver, "config", None), "skip_record_mode",
+                                getattr(config, "skip_record_mode", "off"))
+            task_runs, log_runs = build_run_views(
+                getattr(self, "_log_runs", ()), self._tasks, logs=self._logs, incidents=incidents_out,
+                score_threshold=redo_threshold, skip_record_mode=skip_mode,
+            )
             return copy.deepcopy({
                 "version": self._globals.get("APP_VERSION", "3.9.20"),
                 "ready": self._ready, "busy": self._operation is not None, "operation": self._operation,
@@ -430,8 +510,11 @@ class WorkbenchController(CourseCatalogMixin):
                 "excludeUngraded": self._exclude_ungraded, "debug": bool(app_runtime.DEBUG_MODE),
                 "tasks": tasks, "logs": self._logs, "account": account,
                 "activeAccountId": getattr(self, "_active_account_id", None) or "",
-                "incidents": [{key: value for key, value in incident.items() if not key.startswith("_")}
-                              for incident in getattr(self, "_incidents", [])],
+                "incidents": incidents_out,
+                "taskRuns": task_runs, "logRuns": log_runs,
+                "activeRunId": int(getattr(self, "_active_log_run_id", 0) or 0),
+                "lastFinishedRunId": int(getattr(self, "_last_finished_run_id", 0) or 0),
+                "runSummarySeq": int(getattr(self, "_run_summary_seq", 0) or 0),
                 "model": getattr(config, "model", "") or "未配置",
                 "apiConfigured": self._has_ai_config(),
                 "answerApiEnabled": bool(getattr(config, "answer_api_enabled", False)),
@@ -522,6 +605,29 @@ class WorkbenchController(CourseCatalogMixin):
                 self._selected.difference_update(t["id"] for t in self._tasks if t.get("is_scored") is False)
         return {"ok": True}
 
+    def _launch_operation(self, action, *, tasks=(), action_label=None, explicit_ids=None):
+        """调用方需持有 self._lock。创建轮次、重置计数器并拉起工作线程。"""
+        self._operation = action
+        self._error = ""
+        self._completed = 0
+        self._total = len(tasks) if action == "run" else 0
+        self._newly_completed = 0
+        self._redone_completed = 0
+        self._already_completed = 0
+        self._skipped = 0
+        self._explicit_run_ids = list(explicit_ids) if action == "run" and explicit_ids is not None else None
+        self._explicit_rescore_ids = list(explicit_ids) if action == "rescore" and explicit_ids is not None else None
+        self._stop_requested.clear()
+        if self.solver:
+            self.solver.clear_stop()
+        self._status = ("正在扫描作业" if action == "scan_homework"
+                        else "正在扫描" if action.startswith("scan")
+                        else "正在查分" if action == "rescore" else "正在处理")
+        self._begin_log_run(action, tasks=tasks if action in ("run", "rescore") else (), action_label=action_label)
+        self._worker = threading.Thread(target=self._run_operation, args=(action,),
+                                        daemon=True, name="course-operation")
+        self._worker.start()
+
     def start_action(self, action):
         if action not in ("scan", "scan_unit", "scan_homework", "run", "quick", "rescore"):
             return {"ok": False, "error": "无法识别此操作。"}
@@ -536,26 +642,65 @@ class WorkbenchController(CourseCatalogMixin):
                 return {"ok": False, "error": "所选作业都还没有提交，没有成绩可查。"}
             if action == "run" and selected_tasks and all(is_submitted_homework(t) for t in selected_tasks):
                 return {"ok": False, "error": "所选作业都已提交，不能再次作答；可点「重新查分」读取分数。"}
-            self._operation = action
-            self._error = ""
-            self._completed = 0
-            self._total = len(self._selected) if action == "run" else 0
-            self._newly_completed = 0
-            self._already_completed = 0
-            self._skipped = 0
-            self._stop_requested.clear()
-            if self.solver:
-                self.solver.clear_stop()
-            self._status = ("正在扫描作业" if action == "scan_homework"
-                            else "正在扫描" if action.startswith("scan")
-                            else "正在查分" if action == "rescore" else "正在处理")
-            self._worker = threading.Thread(target=self._run_operation, args=(action,),
-                                            daemon=True, name="course-operation")
-            self._worker.start()
+            self._launch_operation(action, tasks=selected_tasks)
         return {"ok": True}
+
+    def start_run_for_ids(self, task_ids, *, action_label="重做处理"):
+        """从「任务处理」页直接重做指定低分或跳过/未完成任务（不改动主列表勾选，严守防误重做护栏）。"""
+        if not isinstance(task_ids, (list, tuple)):
+            return {"ok": False, "error": "任务列表无效。"}
+        with self._lock:
+            if self._closed.is_set() or not self._ready or self._operation:
+                return {"ok": False, "error": "请等待登录或当前操作完成。"}
+            wanted = {str(item) for item in task_ids if isinstance(item, str)}
+            threshold = getattr(getattr(self.solver, "config", None), "score_threshold", 80)
+            runnable = []
+            for task in self._tasks:
+                if task["id"] not in wanted or is_submitted_homework(task):
+                    continue
+                if task.get("status") == "done":
+                    if not self._is_redo_candidate(task, threshold):
+                        continue
+                    task["redo_requested"] = True
+                else:
+                    task.pop("redo_requested", None)
+                runnable.append(task)
+            if not runnable:
+                return {"ok": False, "error": "没有可重做的任务（已达标、平台限制重做或作业已提交）。"}
+            self._launch_operation("run", tasks=runnable, action_label=action_label,
+                                   explicit_ids=[t["id"] for t in runnable])
+        return {"ok": True, "count": len(runnable)}
+
+    def start_rescore_for_ids(self, task_ids):
+        """从「任务处理」页直接只读查分（绕开主列表高分/无分已完成不可勾选限制，绝不作答）。"""
+        if not isinstance(task_ids, (list, tuple)):
+            return {"ok": False, "error": "任务列表无效。"}
+        with self._lock:
+            if self._closed.is_set() or not self._ready or self._operation:
+                return {"ok": False, "error": "请等待登录或当前操作完成。"}
+            wanted = {str(item) for item in task_ids if isinstance(item, str)}
+            targets = [t for t in self._tasks if t["id"] in wanted and t.get("is_scored") is not False
+                       and (not is_homework_task(t) or is_submitted_homework(t))]
+            if not targets:
+                return {"ok": False, "error": "没有可查分的计分任务（不计分或未提交作业无需查分）。"}
+            self._launch_operation("rescore", tasks=targets, explicit_ids=[t["id"] for t in targets])
+        return {"ok": True, "count": len(targets)}
+
+    def _operation_target_tasks(self, action):
+        """取出本次操作的目标任务列表（优先使用显式传入的 ID，兼容直接调 _run_operation 的单测）。"""
+        with self._lock:
+            explicit = (getattr(self, "_explicit_run_ids", None) if action == "run"
+                        else getattr(self, "_explicit_rescore_ids", None) if action == "rescore" else None)
+            ids = set(explicit) if explicit is not None else set(self._selected)
+            selected = [t for t in self._tasks if t["id"] in ids]
+            if getattr(self, "_current_run", None) is None:
+                self._begin_log_run(action, tasks=selected if action in ("run", "rescore") else ())
+            return selected
 
     def _run_operation(self, action):
         try:
+            if getattr(self, "_current_run", None) is None and action not in ("run", "rescore"):
+                self._begin_log_run(action)
             if action == "scan_homework":
                 self._scan_homework()
             elif action.startswith("scan"):
@@ -584,11 +729,12 @@ class WorkbenchController(CourseCatalogMixin):
                 else:
                     self._add_log("扫描已停止。", "warning", section="scan")
             elif action == "rescore":
-                with self._lock:
-                    selected = [t for t in self._tasks if t["id"] in self._selected]
+                selected = self._operation_target_tasks("rescore")
                 homework = [t for t in selected if is_submitted_homework(t)]
                 unsubmitted = [t for t in selected if is_homework_task(t) and not is_submitted_homework(t)]
                 if unsubmitted:
+                    for task in unsubmitted:
+                        self._record_run_task(task, "rescore_skipped", detail="作业还没提交，没有成绩可查")
                     self._add_log(f"已跳过 {len(unsubmitted)} 项还没提交的作业，没有成绩可查。",
                                   "warning", section="task")
                 course = [t for t in selected if not is_homework_task(t)]
@@ -598,14 +744,16 @@ class WorkbenchController(CourseCatalogMixin):
                     self._rescore_tasks(course)
             else:
                 if action == "run":
+                    selected = self._operation_target_tasks("run")
                     with self._lock:
-                        selected = [t for t in self._tasks if t["id"] in self._selected]
                         for task in selected:
                             task["_batch_initially_completed"] = task.get("status") == "done"
                     submitted = [t for t in selected if is_submitted_homework(t)]
                     if submitted:
                         with self._lock:
                             self._total = max(0, self._total - len(submitted))
+                        for task in submitted:
+                            self._record_run_task(task, "submitted_skip", detail="作业只能提交一次，不能再次作答")
                         self._add_log(f"已跳过 {len(submitted)} 项已提交的作业：作业只能提交一次，不能再次作答。",
                                       "warning", section="task")
                     homework = [t for t in selected if is_homework_task(t) and not is_submitted_homework(t)]
@@ -636,6 +784,7 @@ class WorkbenchController(CourseCatalogMixin):
             with self._lock:
                 stopped = self._stop_requested.is_set() or (self.solver is not None and self.solver._should_stop())
                 self._status = "已停止" if stopped else "就绪"
+            self._finish_log_run(status="stopped" if stopped else "done")
         except Exception as exc:
             if self._closed.is_set():
                 return
@@ -645,9 +794,15 @@ class WorkbenchController(CourseCatalogMixin):
             self._add_log(str(exc), "error", section="scan" if action.startswith("scan") else "task", exc=exc)
             if self.logger:
                 self.logger.error("Workbench operation failed", exc_info=True)
+            self._finish_log_run(status="error", error_message=self._error)
         finally:
             with self._lock:
                 self._operation = None
+                self._explicit_run_ids = None
+                self._explicit_rescore_ids = None
+                if getattr(self, "_current_run", None) is not None:
+                    self._current_run = None
+                    self._active_log_run_id = 0
 
     def _scan_homework(self):
         """读取「我的作业」待作答、批阅中、已批阅，已批阅的同时读取分数。扫描后默认不勾选。"""
@@ -697,6 +852,7 @@ class WorkbenchController(CourseCatalogMixin):
             hit = found.get(task["id"])
             if hit is None:
                 missing += 1
+                self._record_run_task(task, "rescore_failed", detail="批阅中、已批阅列表未找到")
                 self._add_log(f"批阅中、已批阅列表里都没有找到作业：{title}", "warning", section="task")
                 continue
             tab, score, item = hit
@@ -710,12 +866,15 @@ class WorkbenchController(CourseCatalogMixin):
                     task.update(score_reason="HOMEWORK_REVIEWING" if tab == "reviewing" else "HOMEWORK_REPORT")
             if tab == "reviewing":
                 reviewing += 1
+                self._record_run_task(task, "rescore_unchanged", detail="作业还在批阅中，暂无分数")
                 self._add_log(f"作业还在批阅中，暂无分数：{title}", section="task")
             elif score is None:
                 missing += 1
+                self._record_run_task(task, "rescore_failed", detail="作业已批阅，但平台未返回分数")
                 self._add_log(f"作业已批阅，但平台没有返回分数：{title}", "warning", section="task")
             else:
                 updated += 1
+                self._record_run_task(task, "rescore_updated" if previous != score else "rescore_unchanged")
                 change = f"（原 {previous:g} 分）" if type(previous) in (int, float) and previous != score else ""
                 self._add_log(f"作业分数：{title} {score:g} 分{change}", "success", section="task")
         level = "warning" if missing else "success"
@@ -747,12 +906,14 @@ class WorkbenchController(CourseCatalogMixin):
                 with self._lock:
                     task["status"] = "doing"
                     self._selected.discard(task["id"])
+                self._record_run_task(task, "filled", detail="已作答完毕，请在浏览器作答页核对后手动提交")
                 self._add_log(f"作业已作答完毕，未自动提交：{title}。请在浏览器中打开的作答页核对答案后"
                               "手动点击「提交」；提交后重新扫描任务即可在作业列表中查看批阅状态。", "warning", section="task")
             elif outcome == "skipped_no_ai":
                 task["skip_reason"] = "no_ai"
                 self._task_skipped(task)
             elif not (self._stop_requested.is_set() or self.solver._should_stop()):
+                self._record_run_task(task, "error", detail="作业未提交，请到浏览器「我的作业」核对")
                 self._add_log(f"作业未提交，保留勾选：{title}。已填写的答案留在平台作答页，"
                               "请到浏览器「我的作业」核对。", "warning", section="task")
 
@@ -825,6 +986,7 @@ class WorkbenchController(CourseCatalogMixin):
             location = self._score_task_location(task)
             if task.get("is_scored") is False:
                 skipped += 1
+                self._record_run_task(task, "rescore_skipped", detail="不计分")
                 self._add_log(f"重新查分：{location} 不计分，跳过。", section="task")
                 continue
             home_url = task.get("_directory_url") or home_url
@@ -838,6 +1000,7 @@ class WorkbenchController(CourseCatalogMixin):
                 failed += 1
                 current = task.get("score")
                 kept = f"保留当前 {current:g} 分" if type(current) in (int, float) else "仍无分数"
+                self._record_run_task(task, "rescore_failed", detail=detail or kept)
                 self._add_log(f"重新查分：{location} 未能从任务页面读到分数（{detail}），{kept}。",
                               "warning", section="task")
                 continue
@@ -854,11 +1017,13 @@ class WorkbenchController(CourseCatalogMixin):
             note += f"；{detail}" if detail else ""
             if previous != score:
                 updated += 1
+                self._record_run_task(task, "rescore_updated")
                 before = f"{previous:g} 分" if type(previous) in (int, float) else "无分数"
                 self._add_log(f"重新查分更新：{location}，{before} → {score:g} 分（任务页面{note}）。",
                               "success", section="task")
             else:
                 unchanged += 1
+                self._record_run_task(task, "rescore_unchanged")
                 self._add_log(f"重新查分：{location}，任务页面显示 {score:g} 分，与当前一致{note}。",
                               section="task")
         stopped = self._stop_requested.is_set() or self.solver._should_stop()
@@ -911,11 +1076,13 @@ class WorkbenchController(CourseCatalogMixin):
                 # 已提交的作业移到「已批阅」查找（最新提交排在最前），不能再作答或重做。
                 task.update(_homework_tab="submitted", _homework_occurrence=0, redo_unavailable=True,
                             score_reason="HOMEWORK_SUBMITTED")
+            self._record_run_task(task, "done", detail="已提交作业，批阅后可重新查分")
             self._add_log(f"已提交作业：{task.get('l1_title', '')}。批阅完成后勾选它并点「重新查分」，"
                           "可读取分数。", "success")
             return
         score = task.get("session_score")
         if task.get("_batch_initially_completed"):
+            self._record_run_task(task, "redone")
             self._add_log(f"已重新处理此前完成的任务：{task.get('l1_title', '')}", "success")
             return
         elif type(score) in (int, float):
@@ -924,6 +1091,7 @@ class WorkbenchController(CourseCatalogMixin):
             suffix = "，不计分"
         else:
             suffix = "，本次未读到成绩"
+        self._record_run_task(task, "done")
         self._add_log(f"已完成：{task.get('l1_title', '')}{suffix}", "success")
 
     def _task_skipped(self, task):
@@ -934,13 +1102,18 @@ class WorkbenchController(CourseCatalogMixin):
                 self._already_completed += 1
             else:
                 self._skipped += 1
-        if task.get("skip_reason") == "record":
+        reason = task.get("skip_reason") or ""
+        if reason == "record":
+            self._record_run_task(task, "skipped", detail="跟读/录音任务（按当前设置跳过）", skip_reason="record")
             self._add_log(f"已跳过（跟读/录音任务，保留未完成）：{task.get('l1_title', '')}", "warning")
-        elif task.get("skip_reason") == "no_ai":
+        elif reason == "no_ai":
+            self._record_run_task(task, "skipped", detail="未配置 AI 接口，保留未完成", skip_reason="no_ai")
             self._add_log(f"已跳过（未配置 AI 接口，保留未完成）：{task.get('l1_title', '')}", "warning")
-        elif task.get("skip_reason") == "already_completed":
+        elif reason == "already_completed":
+            self._record_run_task(task, "skipped", detail="任务此前已完成", skip_reason="already_completed")
             self._add_log(f"已跳过（任务此前已完成）：{task.get('l1_title', '')}", "warning")
         else:
+            self._record_run_task(task, "skipped", detail="无需作答")
             self._add_log(f"已跳过（无需作答）：{task.get('l1_title', '')}", "warning")
 
     def _task_skip_finished(self, task):
@@ -953,8 +1126,10 @@ class WorkbenchController(CourseCatalogMixin):
             else:
                 self._newly_completed += 1
         if task.get("redo_unconfirmed"):
+            self._record_run_task(task, "skip_finished", detail="重做入口未确认，已保留原成绩")
             self._add_log(f"重做入口未确认，已保留原成绩并结束当前处理：{task.get('l1_title', '')}", "warning")
         else:
+            self._record_run_task(task, "skip_finished", detail="平台限制重做，已保留原成绩")
             self._add_log(f"平台限制重做，已保留原成绩并结束当前处理：{task.get('l1_title', '')}", "warning")
 
     @staticmethod

@@ -23,6 +23,7 @@ class SystemTray(QObject):
         self.window = window
         self._hint_shown = False
         self._status = ""
+        self._notification_callback = None
         self.tray = None
         if not self.supported(app):
             return
@@ -36,6 +37,7 @@ class SystemTray(QObject):
         self.tray = QSystemTrayIcon(icon, self)
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self._activated)
+        self.tray.messageClicked.connect(self._on_message_clicked)
         self.set_status("")
         self.tray.show()
         window.setProperty("trayEnabled", True)
@@ -66,6 +68,39 @@ class SystemTray(QObject):
             self.window.showNormal()
         self.window.raise_()
         self.window.requestActivate()
+
+    def _on_message_clicked(self):
+        self.show_window()
+        callback, self._notification_callback = self._notification_callback, None
+        if callable(callback):
+            try:
+                callback()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def notify_run_finished(self, run: dict, on_click=None):
+        """任务轮次结束且主窗口不在前台时发送桌面通知，点击可唤起并展开该轮明细。"""
+        if not self.active or not isinstance(run, dict):
+            return
+        try:
+            if self.window.isVisible() and self.window.isActive():
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        status = run.get("status", "done")
+        title = (f"{APP_TITLE} · 任务处理中断，请检查" if status == "error"
+                 else f"{APP_TITLE} · 任务处理已停止" if status == "stopped"
+                 else f"{APP_TITLE} · 任务处理完成")
+        tasks = run.get("tasks") or []
+        names = [str(item.get("title") or "").strip() for item in tasks[:3] if item.get("title")]
+        summary = str(run.get("summaryText") or "").strip()
+        tail = f" 等 {len(tasks)} 项" if len(tasks) > 3 else ""
+        detail = f"：{'、'.join(names)}{tail}" if names else ""
+        body = f"{run.get('title', '本轮任务')}\n{summary}{detail}\n点击通知打开「任务处理」查看明细。"
+        icon = (QSystemTrayIcon.MessageIcon.Warning if status in ("error", "stopped")
+                else QSystemTrayIcon.MessageIcon.Information)
+        self._notification_callback = on_click
+        self.tray.showMessage(title, body, icon, 6000)
 
     def _notify_hidden(self):
         if self._hint_shown or not self.active:
