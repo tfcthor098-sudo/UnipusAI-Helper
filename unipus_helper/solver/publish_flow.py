@@ -11,6 +11,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from unipus_helper.record_skip import should_skip_publish_group_fast, should_skip_record_question
 from unipus_helper.transcript_fill import build_evidence_prompt, requires_media, verify_evidence_response
+from unipus_helper.text_rules import blank_starts_sentence
 from unipus_helper.app_runtime import logger
 from unipus_helper.question_models import QuestionType, Question
 from unipus_helper.web_helper import WebDriverHelper
@@ -950,6 +951,8 @@ class PublishFlowMixin:
     """
 
     def _publish_media_transcript(self, wrapper, media, is_video) -> str:
+        # 记录原文来源：官方字幕逐词精确；本地语音识别可能同音听错，核验时允许音近纠偏
+        self._publish_last_transcript_from_asr = False
         try:
             captions = self.driver.execute_async_script(self.PUBLISH_CAPTIONS_SCRIPT, media)
         except (JavascriptException, TimeoutException) as exc:
@@ -968,6 +971,7 @@ class PublishFlowMixin:
         if not url:
             return ''
         transcript = self.video_handler.transcriber.transcribe(url.split('#')[0], language='en')
+        self._publish_last_transcript_from_asr = bool((transcript or '').strip())
         return (transcript or '').strip()
 
     PUBLISH_MIN_MATERIAL_SECONDS = 10
@@ -1012,9 +1016,12 @@ class PublishFlowMixin:
             media = wrapper.find_elements(By.TAG_NAME, 'video' if is_video else 'audio')
             if not media or (inline and not self.publish_executor.play_material(media[0])):
                 return '', '未能读取本题组音视频'
+            self._publish_last_transcript_from_asr = False
             text = self._publish_media_transcript(wrapper, media[0], is_video)
             if not text:
                 return '', '没有可用字幕，且音视频转写未成功'
+            if getattr(self, '_publish_last_transcript_from_asr', False) is True:
+                self._publish_fill_from_asr = True
             transcripts.append(text)
         return '\n\n'.join(transcripts), ''
 
@@ -1023,6 +1030,7 @@ class PublishFlowMixin:
         transcript = ''
         if questions and all(question.q_type == QuestionType.FILL_IN for question in questions):
             directions = '\n'.join(filter(None, [direction, *(question.directions for question in questions)]))
+            self._publish_fill_from_asr = False
             transcript, reason = self._publish_fill_source(group, directions, use_task_media)
             if reason:
                 self._publish_hold_for_review(progress_keys, reason)
@@ -1045,7 +1053,8 @@ class PublishFlowMixin:
         kwargs = {}
         if transcript:
             blanks = sum(question.answer_count or 1 for question in questions)
-            prompt = build_evidence_prompt(prompt, transcript, blanks)
+            from_asr = getattr(self, '_publish_fill_from_asr', False) is True
+            prompt = build_evidence_prompt(prompt, transcript, blanks, from_asr=from_asr)
             kwargs['remember'] = False
         retry_group_key = getattr(self, '_publish_redo_group_key', None)
         if retry_group_key is None or self.publish_parser.group_key(group) == retry_group_key:
@@ -1081,7 +1090,7 @@ class PublishFlowMixin:
                     f'{number}. {answer}' for number, answer in enumerate(numbered_answers, 1)
                 )
         if transcript:
-            response, reason = verify_evidence_response(response, transcript, blanks, directions)
+            response, reason = verify_evidence_response(response, transcript, blanks, directions, from_asr=from_asr)
             if reason:
                 self._publish_hold_for_review(progress_keys, reason)
                 return None
@@ -1272,18 +1281,10 @@ class PublishFlowMixin:
 
     @staticmethod
     def _capitalize_sentence_initial_answers(text: str, values: List[str]) -> List[str]:
+        # 只补大写、从不改小写；判定规则见 text_rules.blank_starts_sentence（平台大小写也计分）
         result = []
         for index, value in enumerate(values, 1):
-            marker = f'({index})'
-            position = (text or '').find(marker)
-            needs_capital = position == 0
-            if position < 0:
-                result.append(value)
-                continue
-            if not needs_capital:
-                prefix = text[:position].rstrip()
-                needs_capital = (not prefix) or prefix[-1] in '.!?;:。！？；：'
-            if needs_capital and value and value[0].isalpha():
+            if value and value[0].islower() and blank_starts_sentence(text, f'({index})'):
                 value = value[0].upper() + value[1:]
             result.append(value)
         return result

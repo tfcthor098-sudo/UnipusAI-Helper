@@ -195,3 +195,26 @@ REDO_RESTRICTION_PHRASES = ('任务不支持重做', '不能重做', '不可重�
 
 def _is_redo_label(text: str) -> bool:
     return ''.join(text.split()).casefold() in _COMPACT_REDO_LABELS
+
+
+# 填空句首大写：只有确凿是英文句首（前面是行首/编号/句末标点，后面续接一个完整的小写开头句子）才补大写。
+# `;` `:` 不算句末；同义词表、释义对、提纲短语、表格格子里的空位一律保持模型原样。
+_BLANK_LIST_LABEL = re.compile(r'(?:\d{1,2}[.)、]|[-•*]|[A-Za-z][.)]|\(\s*(?:\d{1,2}|[A-Za-z])\s*\))')
+_BLANK_ABBREVIATION = re.compile(
+    r'(?:\b(?:e\.g|i\.e|etc|vs|para|fig|no|dr|mr|mrs|ms|prof|st|approx|cf|ca)\.'
+    r'|(?:^|[\s.])[A-Za-z]\.)$', re.I)
+_BLANK_MARKER = re.compile(r'\(\d{1,2}\)')
+
+
+def blank_starts_sentence(text: str, marker: str) -> bool:
+    text = text or ''
+    position = text.find(marker)
+    if position < 0:
+        return False
+    before = text[:position].rsplit('\n', 1)[-1].rsplit('|', 1)[-1].rstrip()
+    after = text[position + len(marker):].split('\n', 1)[0].split('|', 1)[0]
+    if before and not _BLANK_LIST_LABEL.fullmatch(before):
+        if before[-1] not in '.!?' or (before[-1] == '.' and _BLANK_ABBREVIATION.search(before)):
+            return False
+    after = re.sub(r'\s+', ' ', _BLANK_MARKER.sub(' ', after)).strip()
+    return bool(re.match(r"(?:,\s*)?[a-z][a-z'’-]*\b", after)) and bool(re.search(r'[.!?]', after))

@@ -13,7 +13,7 @@ from unipus_helper.app_runtime import logger
 from unipus_helper.question_models import QuestionType
 from unipus_helper.web_helper import WebDriverHelper, raise_if_unrecoverable
 from unipus_helper.text_rules import _COMPACT_REDO_LABELS, REDO_RESTRICTION_PHRASES
-from unipus_helper.publish.frame import PublishFrameContext
+from unipus_helper.publish.frame import PublishFrameContext, PublishTaskScope
 from unipus_helper.page_scripts import PAGE_SCORE_JS, PAGE_SCORE_DIAGNOSE_JS
 from unipus_helper.page_waits import _format_webdriver_error, _SsoRedirectError, _wait_for_unit_container
 
@@ -404,7 +404,34 @@ class TaskFlowMixin:
         result_score = getattr(self, '_quiz_result_score', None)
         if type(result_score) in (int, float) and 0 <= result_score <= 100:
             return round(float(result_score), 1)
+        if self._is_publish_page() is True and isinstance(getattr(self, '_publish_scope', None), PublishTaskScope):
+            # 新版播放器的分数在跨域 iframe 题组标题栏里，顶层 PAGE_SCORE_JS 读不到
+            return AISolver._wait_publish_attempt_score(self)
         return self._read_task_score()
+
+    PUBLISH_ATTEMPT_SCORE_WAIT_SECONDS = 12.0
+    _PUBLISH_SCORE_FINAL_DETAILS = ('任务范围内没有计分题组', '任务范围内没有题目组', '未能进入任务内容')
+
+    def _wait_publish_attempt_score(self) -> Optional[float]:
+        """新版播放器提交后在任务范围内轮询题组分数；AI 判题（翻译/写作）可能要几秒才出分。"""
+        deadline = time.monotonic() + self.PUBLISH_ATTEMPT_SCORE_WAIT_SECONDS
+        while not self._should_stop():
+            try:
+                score, detail = self._read_publish_scope_score()
+            except (ValueError, StaleElementReferenceException) as exc:
+                score, detail = None, str(exc)[:80]
+            except Exception as exc:
+                raise_if_unrecoverable(exc)
+                score, detail = None, f'{type(exc).__name__}'
+            if type(score) in (int, float) and 0 <= score <= 100:
+                return round(float(score), 1)
+            if detail in self._PUBLISH_SCORE_FINAL_DETAILS:
+                logger.info("新版播放器提交后读分：%s", detail)
+                return None
+            if time.monotonic() >= deadline or self.stop_requested.wait(0.5):
+                break
+        logger.info("新版播放器提交后 %.0f 秒内未读到分数：%s", self.PUBLISH_ATTEMPT_SCORE_WAIT_SECONDS, detail)
+        return None
 
     def _with_retry_answers(self, prompt: str) -> str:
         hint = getattr(self, '_retry_hint', '')
@@ -424,10 +451,12 @@ class TaskFlowMixin:
             '[class*="answerPreview"]', '[class*="result"] [class*="answer"]',
             '.answer-content'
         ];
-        const nodes = Array.from(document.querySelectorAll(selectors.join(','))).filter(visible);
+        const all = Array.from(document.querySelectorAll(selectors.join(','))).filter(visible);
+        // 只保留最外层节点，避免嵌套的多层 analysis 节点把同一段答案重复多遍、挤掉后面的题
+        const nodes = all.filter(node => !all.some(other => other !== node && other.contains(node)));
         const text = nodes.map(node => node.innerText || node.textContent || '')
             .filter(value => value.trim()).join('\\n').slice(0, 5000);
-        const match = text.match(/(?:正确答案|参考答案|标准答案|正确选项|答案解析|correct answer|answer key)[\\s\\S]{0,1800}/i);
+        const match = text.match(/(?:正确答案|参考答案|标准答案|正确选项|答案解析|correct answer|answer key|(?<![一-龥])答案(?=\\s*[:：\\n]))[\\s\\S]{0,1800}/i);
         return match ? match[0].slice(0, 1800) : '';
         """
         try:
@@ -449,10 +478,37 @@ class TaskFlowMixin:
         ];
         const scopes = arguments[0] && arguments[0].length ? arguments[0] : [document];
         const labels = new Set(arguments[1] || []);
-        const answers = scopes.flatMap(root => Array.from(root.querySelectorAll(answerSelectors.join(','))))
-            .filter(visible).map(node => node.innerText || node.textContent || '')
-            .filter(text => text.trim()).join('\n').slice(0, 1800);
-        const answerMatch = answers.match(/(?:正确答案|参考答案|标准答案|正确选项|答案解析|correct answer|answer key)[\s\S]{0,1500}/i);
+        // 答案块常是多层类名都含 analysis 的嵌套节点，只保留最外层，否则同一题会重复多遍撑爆截断
+        const outermost = nodes => nodes.filter(node => !nodes.some(other => other !== node && other.contains(node)));
+        const textOf = node => (node.innerText || node.textContent || '')
+            .replace(/[ \t\f\v\r]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim();
+        // 新版播放器（iPublish）已提交页每题下方有标题为「答案」的卡片；折叠时 innerText 为空，退回 textContent
+        const publishAnswer = block => {
+            const bodies = outermost(Array.from(block.querySelectorAll(
+                '[class*="answersViewContent"], [class*="answersView"], [class*="i-card-block-body"]')));
+            const text = (bodies.length ? bodies.map(textOf) : [textOf(block)]).filter(Boolean).join('\n');
+            return text.replace(/^答案\s*/, '').trim();
+        };
+        const publishHints = [];
+        scopes.forEach(root => {
+            const blocks = outermost(Array.from(root.querySelectorAll('[class*="answersBlockView"]')));
+            if (!blocks.length) return;
+            const questions = outermost(Array.from(root.querySelectorAll('[data-question-id]'))
+                .filter(node => !node.hasAttribute('data-option-value')));
+            const used = new Set();
+            questions.forEach((question, index) => {
+                const own = blocks.filter(block => question.contains(block));
+                own.forEach(block => used.add(block));
+                const text = own.map(publishAnswer).filter(Boolean).join('\n');
+                if (text) publishHints.push(questions.length > 1 ? '第' + (index + 1) + '题答案: ' + text : text);
+            });
+            blocks.filter(block => !used.has(block)).map(publishAnswer).filter(Boolean)
+                .forEach(text => publishHints.push(text));
+        });
+        const answers = outermost(scopes.flatMap(root => Array.from(root.querySelectorAll(answerSelectors.join(','))))
+            .filter(visible)).map(textOf).filter(Boolean).join('\n').slice(0, 1800);
+        const answerMatch = publishHints.length ? [publishHints.join('\n').slice(0, 1800)]
+            : answers.match(/(?:正确答案|参考答案|标准答案|正确选项|答案解析|correct answer|answer key|(?<![一-龥])答案(?=\s*[:：\n]))[\s\S]{0,1500}/i);
         const excluded = /无法重做|不可重做|不能重做|not available|cannot retry/i;
         const controlSelector = 'button, [role="button"], a, [data-ipublish-event-type="question-submit"], '
             + '[class*="btn"], [class*="Btn"], [class*="button"], [class*="Button"]';
@@ -496,7 +552,7 @@ class TaskFlowMixin:
                 bodyHead: (document.body ? (document.body.innerText || '') : '').replace(/\s+/g, ' ').trim().slice(0, 120)};
         }
         if (button) button.click();
-        return {hint: answerMatch ? answerMatch[0].slice(0, 1500) : '', clicked: !!button,
+        return {hint: answerMatch ? answerMatch[0].slice(0, publishHints.length ? 1800 : 1500) : '', clicked: !!button,
             restrictionText, diag};
     """
 
@@ -1067,6 +1123,7 @@ class TaskFlowMixin:
         self._inline_learning_tried = False
         self._reading_ctx_tried = False
         self._pending_reading_context = None
+        self._publish_scope = None
 
         if not self._ensure_active_window():
             raise NoSuchWindowException('target window already closed: 没有可用的浏览器窗口，请点击「重启浏览器」后继续')

@@ -771,8 +771,12 @@ class WorkbenchController(CourseCatalogMixin):
                         self._refresh_task_grades(selected_tasks=course)
                     if homework:
                         self._run_homework(homework)
+                    # 停止或未确认后仍保留勾选的低分已完成任务，下次「开始处理」还要重做，不能丢掉重做标记
+                    with self._lock:
+                        still_selected = set(self._selected)
                     for task in selected:
-                        task.pop("redo_requested", None)
+                        if task.get("id") not in still_selected:
+                            task.pop("redo_requested", None)
                         task.pop("_batch_initially_completed", None)
                 else:
                     self.solver.processed_hashes.clear()
