@@ -14,11 +14,11 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 
-from unipus_helper import app_runtime
+from unipus_helper import app_runtime, window_guard
 from unipus_helper.true_false import normalize_true_false as _normalize_tf_answer
 from unipus_helper.question_models import QuestionType, Question
-from unipus_helper.web_helper import WebDriverHelper
-from unipus_helper.page_scripts import RECORD_MIC_JS
+from unipus_helper.web_helper import WebDriverHelper, raise_if_unrecoverable
+from unipus_helper.page_scripts import RECORD_MIC_JS, _is_selected_css_classes
 from unipus_helper.answer_executor import AnswerExecutor
 from unipus_helper.publish.frame import (
     PublishPlayer, PublishFrameContext, _get_publish_iframe_depth, _set_publish_iframe_depth,
@@ -51,7 +51,95 @@ class PublishAnswerExecutor(AnswerExecutor):
                 return False
             selected = [opt.element.get_attribute('aria-checked') == 'true' for opt in q.options]
             return selected[index] and (index == len(selected) - 1 or not selected[index + 1])
-        return super()._fill_single_choice(q, answer)
+        opt = self._pick_single_choice_option(q, answer)
+        return opt is not None and self._click_publish_choice_option(opt)
+
+    # 只读：选项字母节点及所在选项行的选中相关状态（aria / radio / 样式类）。
+    PUBLISH_CHOICE_STATE_JS = r"""
+        const el = arguments[0];
+        if (!el || !el.isConnected) return {connected: false};
+        const row = el.closest('[class*="strongListView"], [role="radio"], label') || el;
+        const radio = row.querySelector('input[type="radio"], input[type="checkbox"]');
+        const cls = n => (n && typeof n.className === 'string') ? n.className : '';
+        const aria = row.getAttribute('aria-checked') || el.getAttribute('aria-checked') ||
+            (row.querySelector('[aria-checked="true"]') ? 'true' : '');
+        return {connected: true, aria, checked: !!(radio && radio.checked), hasRadio: !!radio,
+                optClass: cls(el), rowClass: row === el ? '' : cls(row)};
+    """
+
+    def _publish_choice_state(self, element) -> Optional[Dict[str, Any]]:
+        state = self.driver.execute_script(self.PUBLISH_CHOICE_STATE_JS, element)
+        if not isinstance(state, dict) or state.get('connected') is None:
+            return None
+        if state.get('connected') is False:
+            raise StaleElementReferenceException('选项节点已脱离页面（页面重新渲染）')
+        return state
+
+    @staticmethod
+    def _publish_choice_selected(state: Dict[str, Any], before: Optional[Dict[str, Any]] = None) -> bool:
+        if state.get('aria') == 'true' or state.get('checked') is True:
+            return True
+        classes = f"{state.get('optClass') or ''} {state.get('rowClass') or ''}"
+        if _is_selected_css_classes(classes, include_sele_token=True, include_select_token=True):
+            return True
+        if before is None:
+            return False
+        # 选中样式名未知时的兜底：点击后选项或选项行多出了新的样式类（悬停/焦点类不算）
+        old = set(f"{before.get('optClass') or ''} {before.get('rowClass') or ''}".split())
+        return any(not re.search(r'hover|focus', token, re.I) for token in set(classes.split()) - old)
+
+    def _click_publish_element(self, element) -> None:
+        try:
+            element.click()
+        except StaleElementReferenceException:
+            raise
+        except Exception as exc:
+            raise_if_unrecoverable(exc)
+            self.driver.execute_script('arguments[0].click();', element)
+
+    def _mouse_click_publish_choice(self, element, row) -> None:
+        with window_guard.allow_interaction(self.driver):
+            try:
+                ActionChains(self.driver).move_to_element(element).pause(0.1).click().perform()
+            except StaleElementReferenceException:
+                raise
+            except Exception as exc:
+                raise_if_unrecoverable(exc)
+            for target in (element, row):
+                if target is not None:
+                    self._js_mouse_click(target)
+
+    def _click_publish_choice_option(self, opt) -> bool:
+        """点新版单选题的选项并确认选中：字母 → 整行 → 模拟鼠标逐级兜底，仍未选中就输出现场并返回 False。
+
+        12-16 实测单元测试 21 道单选点击「成功」却一道没选上，答题卡只算到 5/26，白跑完全部题目才发现。"""
+        element = opt.element
+        self.driver.execute_script(
+            "arguments[0].scrollIntoView({block: 'center', inline: 'nearest', behavior: 'auto'});", element)
+        before = self._publish_choice_state(element)
+        if before is None:  # 读不到状态（脚本无结果）时沿用原来的点击，不做校验
+            return WebDriverHelper.safe_click(self.driver, element)
+        if self._publish_choice_selected(before):
+            return True
+        row = self.driver.execute_script(
+            "const row = arguments[0].closest('[class*=\"strongListView\"], [role=\"radio\"], label');"
+            "return row && row !== arguments[0] ? row : null;", element)
+        steps = ((lambda: self._click_publish_element(element), 0.15),
+                 (lambda: row is not None and self._click_publish_element(row), 0.15),
+                 (lambda: self._mouse_click_publish_choice(element, row), 0.25))
+        state = before
+        for click, pause in steps:
+            click()
+            if self.stop_requested.wait(pause):
+                return False
+            state = self._publish_choice_state(element) or {}
+            if not state or self._publish_choice_selected(state, before):
+                return True
+        detail = (f"optClass={str(state.get('optClass') or '')[:80]} rowClass={str(state.get('rowClass') or '')[:80]} "
+                  f"aria={state.get('aria') or '无'} hasRadio={state.get('hasRadio')}")
+        print(f"\t选项 {opt.letter} 点击后未确认选中: {detail}")
+        app_runtime.logger.warning("新版单选题选项 %s 点击后未确认选中：%s", opt.letter, detail)
+        return False
 
     def play_material(self, media, timeout: float = 20.0) -> bool:
         try:

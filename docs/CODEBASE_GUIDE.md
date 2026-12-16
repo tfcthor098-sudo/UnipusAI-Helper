@@ -25,6 +25,8 @@ UnipusAI-Helper 是 Python 桌面应用：使用 PySide6/QML 构建工作台，�
 
 - **`WebDriverHelper.safe_find_element` 每个选择器等 5 秒**（`web_helper.py` `WebDriverWait(search_context, 5)`，共 8 处调用）。内容标识 `_generate_content_hash*`（`page_nav.py`）原来也用它，纯讲解页没有说明节点时三个选择器白等 15 秒，2026-12-15 改成不等待的 `_visible_direction_now`；页面已经打开并解析过、只是确认有没有某个节点时，用 `safe_find_elements`（不等待）。`VocabularyTestStrategy._extract_options`（`parser_strategies/choice.py`）对每个选项依次找 `OPTION_CAPTION`（3 个选择器）和 `OPTION_CONTENT`（5 个）；`div.option` 没有 `.caption` 时 15 个选项要等好几分钟。`VocabularyTestStrategy.can_parse` 开头已对含 `.option-wrapper, .banked-options, .fe-scoop` 的容器直接返回 `False`（2026-12-15）；别的策略再对词库 `div.option` 逐个 `safe_find_element` 时同样会卡，真实页面在选词填空前停很久，先查这里。
 - **多题组页面**：块级 `_TabRun.scoped_material=True` 时不能整页重新解析，也不能补抓整页材料，见下文「一般播放器当前页的处理流程」的「多题组页面」。
+- **新版播放器（iPublish）节点会被整组替换**：截图改视口、等 AI、作答前一题都可能让 React 重渲染题组。作答前按题组重绑（普通题组 `_publish_rebind_ai_group`、录音 `_publish_rebind_record_question`、测验 `_publish_rebind_quiz_group`），都用 `_publish_question_signature` 核对是同一组题；重绑后的 `Question` 是新对象，`mark_whole_text_answer` 要在重绑之后调用。新版单选点完必须读选中态（`PublishAnswerExecutor._click_publish_choice_option`），不能只看点击没抛异常（2026-12-16 测验 21 道单选全没选上）
+- **点击目录任务后先确认离开课程目录**（`_wait_task_page_entered`）：没离开就把目录页当旧版播放器解析，只会得到 0 题；测试夹具里的假点击要把 `driver.current_url` 改成任务页地址
 - **下拉选择填空**：任何兜底都不得自己改写 `.user-answer-text` 或选中样式再拿它当校验依据（2026-12-14 因此交白卷得 0 分）；是否选上只看页面自己渲染出的文字。需要页面真正出帧的交互包在 `window_guard.allow_interaction(driver)` 里。
 
 **浏览器与运行时**

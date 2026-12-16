@@ -32,7 +32,25 @@ def _is_explorationpc_root_route(url) -> bool:
     return fragment.startswith('course-v2:') and '/courseware/' not in f'/{fragment}/'
 
 
-_PAGE_SCORE_OPEN_FAILURES = {'stopped': '已停止', 'auth_failed': '登录状态已失效，未能重新登录'}
+def _is_course_directory_url(url, course_home_url) -> bool:
+    """当前页面仍是课程目录页（host 与 path 都和目录地址相同）时返回 True；非字符串（测试桩）一律 False。"""
+    if not (isinstance(url, str) and url and isinstance(course_home_url, str) and course_home_url):
+        return False
+    cur, home = urlsplit(url), urlsplit(course_home_url)
+    return (cur.netloc, cur.path.rstrip('/')) == (home.netloc, home.path.rstrip('/'))
+
+
+def _current_url(driver) -> str:
+    try:
+        url = driver.current_url
+    except Exception as exc:
+        raise_if_unrecoverable(exc)
+        return ''
+    return url if isinstance(url, str) else ''
+
+
+_PAGE_SCORE_OPEN_FAILURES = {'stopped': '已停止', 'auth_failed': '登录状态已失效，未能重新登录',
+                             'error': '点击任务后页面仍停留在课程目录'}
 
 
 def _format_page_score_diag(diag: Dict):
@@ -730,10 +748,10 @@ class TaskFlowMixin:
         if self.stop_requested.wait(1.5):
             return 'stopped'
         opened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
+        if opened == 'clicked':
+            opened = AISolver._wait_task_page_entered(self, tab, tab_name, course_home_url)
         if opened != 'clicked':
             return opened
-        if self.stop_requested.wait(3):
-            return 'stopped'
         AISolver._wait_auth_redirect_settle(self)
         # 登录跳转由 _wait_completed_task_redo_entry 自己识别并恢复
         self._last_tab_outcome = ''
@@ -761,6 +779,37 @@ class TaskFlowMixin:
             return None
         value = float(match.group(1))
         return round(value, 1) if 0 <= value <= 100 else None
+
+    TASK_PAGE_ENTER_WAIT_SECONDS = 6.0
+
+    def _wait_task_page_entered(self, tab: Dict, tab_name: str, course_home_url: str) -> str:
+        """点击目录任务后等页面离开课程目录，返回 'clicked' 表示已离开（或无法判断）。
+
+        首击偶尔被目录页吞掉或跳转慢于 3 秒，这时把目录页当旧版播放器解析只会得到 0 题（12-16 实测 2 项）。
+        仍停在目录就重新点击一次；还不行就返回 'error'（任务保留未完成），不去解析目录页。"""
+        url = ''
+        wait_seconds = self.TASK_PAGE_ENTER_WAIT_SECONDS
+        wait_seconds = wait_seconds if type(wait_seconds) in (int, float) else 6.0
+        for attempt in (1, 2):
+            if self.stop_requested.wait(3):
+                return 'stopped'
+            deadline = time.monotonic() + wait_seconds
+            while _is_course_directory_url(url := _current_url(self.driver), course_home_url):
+                if time.monotonic() >= deadline:
+                    break
+                if self.stop_requested.wait(0.5):
+                    return 'stopped'
+            else:
+                return 'clicked'
+            if attempt == 2:
+                break
+            print("    点击任务后页面仍停留在课程目录，重新点击一次…")
+            opened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
+            if opened != 'clicked':
+                return opened
+        print("    点击任务后仍停留在课程目录，未能进入任务页，保留任务为未完成")
+        logger.warning("点击目录任务后仍停留在课程目录（%s）：%s", tab_name, url.split('?', 1)[0][:160])
+        return 'error'
 
     def _click_directory_task(self, tab: Dict, tab_name: str, course_home_url: str) -> str:
         """在课程目录页切换到任务所在单元并点击任务；返回 'clicked' / 'skipped' / 'stopped' / 'auth_failed'。"""
@@ -916,10 +965,10 @@ class TaskFlowMixin:
         if self.stop_requested.wait(1.0):
             return '已停止'
         opened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
+        if opened == 'clicked':
+            opened = AISolver._wait_task_page_entered(self, tab, tab_name, course_home_url)
         if opened != 'clicked':
             return _PAGE_SCORE_OPEN_FAILURES.get(opened, '未能在课程目录中打开该任务')
-        if self.stop_requested.wait(3):
-            return '已停止'
         AISolver._wait_auth_redirect_settle(self)
         if AISolver._is_currently_on_sso(self):
             if not self._recover_sso_login():
@@ -1045,10 +1094,10 @@ class TaskFlowMixin:
 
         if '_element' in tab and tab['_element'] is not None:
             opened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
+            if opened == 'clicked':
+                opened = AISolver._wait_task_page_entered(self, tab, tab_name, course_home_url)
             if opened != 'clicked':
                 return opened
-            if self.stop_requested.wait(3):
-                return 'stopped'
             AISolver._wait_auth_redirect_settle(self)
             if AISolver._is_currently_on_sso(self):
                 if not self._recover_sso_login():
@@ -1069,10 +1118,10 @@ class TaskFlowMixin:
                         if self.stop_requested.wait(1.0):
                             return 'stopped'
                     reopened = AISolver._click_directory_task(self, tab, tab_name, course_home_url)
+                    if reopened == 'clicked':
+                        reopened = AISolver._wait_task_page_entered(self, tab, tab_name, course_home_url)
                     if reopened != 'clicked':
                         return reopened
-                    if self.stop_requested.wait(3):
-                        return 'stopped'
                     AISolver._wait_auth_redirect_settle(self)
                     if AISolver._is_currently_on_sso(self):
                         return 'auth_failed'

@@ -14,7 +14,7 @@ from unipus_helper.transcript_fill import build_evidence_prompt, requires_media,
 from unipus_helper.app_runtime import logger
 from unipus_helper.question_models import QuestionType, Question
 from unipus_helper.web_helper import WebDriverHelper
-from unipus_helper.answer_executor import AnswerExecutor
+from unipus_helper.answer_executor import AnswerExecutor, mark_whole_text_answer
 from unipus_helper.publish.frame import PublishPlayer, PublishFrameContext, PublishTaskScope
 
 # 方法体里写死的 AISolver.xxx 在运行时按本模块的全局名查找（测试会传 MagicMock(spec=AISolver) 作 self
@@ -171,26 +171,35 @@ class PublishFlowMixin:
             self._last_tab_outcome = 'skipped_record'
             return False
         if not handled and not skipped and not rejected and not record_skipped and not ai_skipped:
-            if not videos and not reading:
+            pronunciations = getattr(self, '_publish_skipped_pronunciation', 0)
+            if not videos and not reading and not (type(pronunciations) is int and pronunciations > 0):
                 print("    当前任务没有可处理的题目或视频，请检查课程目录中的实际进度")
                 return False
             print("    本任务正文已浏览，请以课程目录显示的进度为准")
         return not self._should_stop() and not skipped and not rejected and not record_skipped and not ai_skipped
 
+    PUBLISH_READING_SELECTOR = (
+        '.editor-content > [data-lexical-node-type="base-paragraph"], '
+        '.editor-content > [data-lexical-node-type="highlight-block"], '
+        '.editor-content > table, .editor-content > ul, .editor-content > ol, '
+        '[data-ipublish-question-group-type="rich_text_read_group"]')
+    PUBLISH_READING_NESTED_JS = (
+        'const g = arguments[0].closest("[data-ipublish-question-group-type]");'
+        'return !!g && g !== arguments[0];')
+
     def _publish_read_task(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
-            nodes = self.driver.find_elements(
-                By.CSS_SELECTOR, '.editor-content > [data-lexical-node-type="base-paragraph"], '
-                                 '.editor-content > [data-lexical-node-type="highlight-block"]')
+            nodes = self.driver.find_elements(By.CSS_SELECTOR, self.PUBLISH_READING_SELECTOR)
             scoped = self._publish_scoped_groups([{'element': node} for node in nodes])
             count = 0
             for state in scoped:
                 node = state['element']
                 if not (node.get_attribute('textContent') or '').strip():
                     continue
-                if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', node):
+                # 阅读材料块（rich_text_read_group）整块算一次；块内段落和作答题组里的内容不单独计
+                if self.driver.execute_script(self.PUBLISH_READING_NESTED_JS, node):
                     continue
                 self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', node)
                 if self.stop_requested.wait(3):
@@ -199,6 +208,48 @@ class PublishFlowMixin:
             return count
 
     PUBLISH_MEDIA_SELECTOR = '[data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]'
+    # 一次返回 {inGroup, pronunciation}：pronunciation 只认词表/Word bank 里的单词发音音频（高置信度特征）。
+    PUBLISH_MEDIA_PROBE_JS = r"""
+        const [w, title] = arguments;
+        const inGroup = !!w.closest('[data-ipublish-question-group-type]');
+        if (inGroup || w.getAttribute('data-lexical-node-type') !== 'insert-audio') return {inGroup, pronunciation: false};
+        if (/^\s*vocabulary\s*$/i.test(title || '')) return {inGroup, pronunciation: true};
+        const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+        const listening = /\b(listen|listening|audio|recording|passage|dialogue|conversation|interview|lecture)\b/i;
+        const line = w.closest('li, tr, p, [data-lexical-node-type="base-paragraph"], [data-lexical-node-type="highlight-block"]');
+        const lineText = clean(line ? line.textContent : '');
+        if (listening.test(lineText)) return {inGroup, pronunciation: false};
+        const shortEntry = lineText.length <= 260 && /[\u4e00-\u9fff]/.test(lineText) &&
+            (/\/[^\/\n]{2,30}\//.test(lineText) || /\b(?:n|v|vt|vi|adj|adv|prep|conj|phr)\.(?=\s|[\u4e00-\u9fff]|$)/.test(lineText));
+        if (shortEntry) return {inGroup, pronunciation: true};
+        let top = w;
+        while (top.parentElement && !top.parentElement.classList.contains('editor-content')) top = top.parentElement;
+        const heading = /^(word bank|new words|vocabulary|glossary|key words)\b/i;
+        if (top.parentElement && heading.test(clean(top.textContent))) return {inGroup, pronunciation: true};
+        let prev = top.parentElement ? top.previousElementSibling : null;
+        for (let i = 0; prev && i < 60; i++, prev = prev.previousElementSibling) {
+            if (prev.matches('[data-ipublish-question-group-type], [data-lexical-node-type="insert-video"]') ||
+                prev.querySelector('[data-ipublish-question-group-type], [data-lexical-node-type="insert-video"]')) break;
+            const text = clean(prev.textContent);
+            if (text.length <= 40 && heading.test(text)) return {inGroup, pronunciation: true};
+            if (listening.test(text)) break;
+        }
+        return {inGroup, pronunciation: false};
+    """
+    PUBLISH_MEDIA_PLAY_JS = ('const m = arguments[0]; if (m.readyState === 0 && m.networkState === 0) m.load(); '
+                             'm.muted = true; m.playbackRate = 2; const p = m.play(); if (p && p.catch) p.catch(() => {});')
+    PUBLISH_MEDIA_DURATION_JS = ('const m = arguments[0]; if (m.error) return -1; '
+                                 'return Number.isFinite(m.duration) && m.duration || 0')
+    PUBLISH_MEDIA_DIAG_JS = r"""
+        const [w, m] = arguments;
+        const line = w.closest('li, tr, p, [data-lexical-node-type="base-paragraph"]') || w.parentElement;
+        const text = ((line ? line.textContent : '') || '').replace(/\s+/g, ' ').trim();
+        let host = '';
+        try { host = m && m.currentSrc ? new URL(m.currentSrc).host : ''; } catch (e) {}
+        return {readyState: m ? m.readyState : null, networkState: m ? m.networkState : null,
+                error: m && m.error ? m.error.code : null, host, text: text.slice(0, 30),
+                shortLine: text.length > 0 && text.length <= 60};
+    """
 
     def _publish_play_task_media(self):
         with PublishFrameContext(self.driver) as context:
@@ -207,14 +258,26 @@ class PublishFlowMixin:
             wrappers = self.driver.find_elements(By.CSS_SELECTOR, self.PUBLISH_MEDIA_SELECTOR)
             scoped = self._publish_scoped_groups([{'element': wrapper} for wrapper in wrappers])
             played = 0
+            self._publish_skipped_pronunciation = skipped_pronunciation = 0
+            scope = getattr(self, '_publish_scope', None)
+            task_title = scope.title if scope is not None and isinstance(scope.title, str) else ''
             for media_index, state in enumerate(scoped, 1):
                 wrapper = state['element']
-                if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', wrapper):
+                probe = self.driver.execute_script(self.PUBLISH_MEDIA_PROBE_JS, wrapper, task_title)
+                if not isinstance(probe, dict):
+                    probe = {'inGroup': bool(probe)}
+                if probe.get('inGroup'):
                     group = self.driver.execute_script('return arguments[0].closest("[data-ipublish-question-group-type]")', wrapper)
                     if not self.publish_parser.group_submitted(group):
                         continue
+                elif probe.get('pronunciation') is True:
+                    # 词表/Word bank 单词发音（1~5 秒），不是听力材料：不播放，时长记 0，听力材料筛选时排除
+                    self._publish_media_durations[wrapper.id] = 0.0
+                    skipped_pronunciation += 1
+                    continue
                 video = None
                 media_label = f'媒体 {media_index}/{len(scoped)}'
+                stage = '查找媒体标签'
                 try:
                     self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', wrapper)
                     media_type = wrapper.get_attribute('data-lexical-node-type') or ''
@@ -222,9 +285,14 @@ class PublishFlowMixin:
                     media_label += f' ({"音频" if tag == "audio" else "视频"})'
                     video = WebDriverWait(self.driver, 15).until(
                         lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
-                    self.driver.execute_script('arguments[0].muted=true; arguments[0].playbackRate=2; arguments[0].play();', video)
+                    self.driver.execute_script(self.PUBLISH_MEDIA_PLAY_JS, video)
+                    stage = '等待媒体时长'
                     duration = WebDriverWait(self.driver, 15).until(
-                        lambda d: d.execute_script('return Number.isFinite(arguments[0].duration) && arguments[0].duration || 0', video))
+                        lambda d: d.execute_script(self.PUBLISH_MEDIA_DURATION_JS, video))
+                    if type(duration) in (int, float) and duration < 0:
+                        print(f'    {media_label}播放失败，播放器报告错误（加载阶段）')
+                        return None
+                    stage = '播放过程'
                     self._publish_media_durations[wrapper.id] = duration
                     media_src = video.get_property('currentSrc') or video.get_attribute('src') or ''
                     source_id = hashlib.sha256(media_src.split('#')[0].encode('utf-8')).hexdigest()[:10] \
@@ -250,7 +318,18 @@ class PublishFlowMixin:
                         return None
                     played += 1
                 except Exception as exc:
-                    print(f'    {media_label}播放失败: {str(exc)[:100]}')
+                    diag = self._publish_media_failure_diag(wrapper, video)
+                    if (isinstance(exc, TimeoutException) and stage != '播放过程' and played > 0
+                            and diag.get('shortLine') is True):
+                        # 已播完主视频后，词表短行里的发音音频加载超时不算任务失败（12-16 实测 CDN 偶发挂起）
+                        self._publish_media_durations[wrapper.id] = 0.0
+                        skipped_pronunciation += 1
+                        print(f'    {media_label}加载超时，所在行像单词发音，已跳过（{diag.get("summary", "")}）')
+                        continue
+                    reason = '超时 15 秒' if isinstance(exc, TimeoutException) else str(exc).strip()[:100]
+                    print(f'    {media_label}播放失败（{stage}）：{reason or type(exc).__name__}；{diag.get("summary", "")}')
+                    logger.warning('新版播放器媒体播放失败（%s，%s）：%s；%s', media_label, stage,
+                                   reason or type(exc).__name__, diag.get('summary', ''))
                     return None
                 finally:
                     try:
@@ -258,7 +337,23 @@ class PublishFlowMixin:
                             self.driver.execute_script('arguments[0].pause()', video)
                     except Exception:
                         pass
+            self._publish_skipped_pronunciation = skipped_pronunciation
+            if skipped_pronunciation:
+                print(f'    已跳过 {skipped_pronunciation} 段词表/单词发音音频')
         return None if self._should_stop() else played
+
+    def _publish_media_failure_diag(self, wrapper, media) -> Dict:
+        """只读采集播放失败现场，避免只打出空的「Message:」。"""
+        try:
+            diag = self.driver.execute_script(self.PUBLISH_MEDIA_DIAG_JS, wrapper, media)
+        except Exception as exc:
+            return {'summary': f'现场诊断失败 {type(exc).__name__}'}
+        if not isinstance(diag, dict):
+            return {}
+        diag['summary'] = (f"readyState={diag.get('readyState')} networkState={diag.get('networkState')} "
+                           f"error={diag.get('error')} host={diag.get('host') or '无'} "
+                           f"文本=\"{str(diag.get('text') or '')[:30]}\"")
+        return diag
 
     def _publish_prepare_scope(self, task_name: str = '', timeout: float = 30.0, announce: bool = True) -> bool:
         self._publish_scope = None
@@ -530,7 +625,11 @@ class PublishFlowMixin:
                 return 'skipped_no_ai'
             if not self._publish_prepare_media(group):
                 return False
-            for question, progress_key in zip(questions, progress_keys):
+            scoped = getattr(self, '_publish_scope', None) is not None
+            if scoped:
+                key = parser.group_key(group)
+            for index, progress_key in enumerate(progress_keys):
+                question = questions[index]
                 if self._should_stop() or not self._publish_group_in_scope(group):
                     return False
                 if not self._publish_select_record_question(group, question):
@@ -555,6 +654,13 @@ class PublishFlowMixin:
                     if not answer or self._should_stop():
                         print("    AI 未返回口语稿")
                         return False
+                    if scoped:
+                        # 截图改视口 + AI 写稿期间题组 DOM 会被替换（12-16 实测录音时 stale），按题组重绑再录
+                        rebound = self._publish_rebind_record_question(key, group_type, questions, index)
+                        if rebound is None:
+                            return False
+                        group, questions = rebound
+                        question = questions[index]
                 if self._execute_publish_question(question, answer, progress_key):
                     filled += 1
         else:
@@ -567,6 +673,7 @@ class PublishFlowMixin:
                 if not self._publish_prepare_media(group, skip_transcription=True):
                     return False
                 print(f"    本组 {len(official_answers)} 题已使用官方答案填写，跳过 AI")
+                mark_whole_text_answer(questions)
                 self.publish_executor._exact_official_mode = True
                 try:
                     for question, answer, progress_key in zip(questions, official_answers, progress_keys):
@@ -603,6 +710,7 @@ class PublishFlowMixin:
                         return False
                     if group is None:
                         return False
+                mark_whole_text_answer(questions)  # 单题单框简答/写作整段写入，正文里的 (2) 不当题号截断
 
                 for question, (_, answer), progress_key in zip(questions, prepared_items, progress_keys):
                     if self._should_stop() or not self._publish_group_in_scope(group):
@@ -705,15 +813,17 @@ class PublishFlowMixin:
                    if parser.group_key(state['element']) == key]
         return matches[0] if len(matches) == 1 else None
 
+    @staticmethod
+    def _publish_question_signature(question: Question):
+        """重绑题组时用来确认是同一道题：题号、题型、题干、作答控件数量与选项都要一致。"""
+        return (question.number, question.q_type, ' '.join(question.text.split()),
+                question.directions, question.answer_count, len(question.inputs),
+                question.banked_options,
+                [(option.letter, option.text) for option in question.options])
+
     def _publish_rebind_ai_group(self, key: str, group_type: str, original_questions: List[Question]):
         parser = self.publish_parser
-
-        def question_content(question):
-            return (question.number, question.q_type, ' '.join(question.text.split()),
-                    question.directions, question.answer_count, len(question.inputs),
-                    question.banked_options,
-                    [(option.letter, option.text) for option in question.options])
-
+        question_content = AISolver._publish_question_signature
         expected = [question_content(question) for question in original_questions]
 
         def locate(driver):
@@ -736,6 +846,21 @@ class PublishFlowMixin:
 
         return WebDriverWait(self.driver, 4, poll_frequency=0.25,
                              ignored_exceptions=(StaleElementReferenceException,)).until(locate)
+
+    def _publish_rebind_record_question(self, key: str, group_type: str, questions: List[Question], index: int):
+        """录音题在 AI 写完口语稿后重新定位题组和当前小题；失败返回 None（调用方停止，不提交）。"""
+        try:
+            group, fresh = self._publish_rebind_ai_group(key, group_type, questions)
+        except (ValueError, TimeoutException) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else '未能重新定位原题组'
+            print(f"    口语题组重新定位失败（{reason}），不提交")
+            return None
+        if group is None or index >= len(fresh):
+            return None
+        if not self._publish_select_record_question(group, fresh[index]):
+            print("    重新定位后无法切换到口语小题，不提交")
+            return None
+        return group, fresh
 
     def _publish_group_index(self, key: str) -> int:
         parser = self.publish_parser

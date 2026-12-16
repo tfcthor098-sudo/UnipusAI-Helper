@@ -12,6 +12,8 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from unipus_helper.question_models import QuestionType, Question
+from unipus_helper.app_runtime import logger
+from unipus_helper.answer_executor import mark_whole_text_answer
 from unipus_helper.web_helper import WebDriverHelper
 from unipus_helper.publish.frame import PublishPlayer, PublishFrameContext
 
@@ -96,7 +98,52 @@ class PublishQuizMixin:
             total, answered, progress_total = last_progress
             detail = f'最后识别到已答 {answered}/{progress_total}，答题卡共计 {total} 题'
         print(f'    无法确认测试全部答完，不提交（{reason}；{detail}）')
+        if not self._should_stop():
+            sheet = self._publish_quiz_answer_sheet_diag()
+            if sheet:
+                print(f'    答题卡明细：{sheet[:300]}')
+                logger.warning('单元测试答题卡未全部答完（%s）：%s', detail, sheet)
         return False
+
+    # 只读：找答题卡区域里纯数字题号的叶子节点，按样式类分组（哪种样式是「已答」由人看诊断判断）。
+    _QUIZ_ANSWER_SHEET_JS = r"""
+        const nums = [];
+        for (const el of document.querySelectorAll('body *')) {
+            if (el.childElementCount || !/^\d{1,3}$/.test((el.textContent || '').trim())) continue;
+            let node = el, inSheet = false;
+            for (let i = 0; node && i < 8; i++, node = node.parentElement) {
+                if (/答题卡/.test(node.textContent || '') && (node.textContent || '').length < 3000) { inSheet = true; break; }
+            }
+            if (!inSheet || !el.getClientRects().length) continue;
+            const cls = [el, el.parentElement].map(n => n ? String(n.className || '') : '').join('|')
+                .replace(/__[\w-]+/g, '').replace(/\s+/g, ' ').trim();
+            nums.push([Number(el.textContent.trim()), cls.slice(0, 80)]);
+            if (nums.length >= 300) break;
+        }
+        return nums;
+    """
+
+    def _publish_quiz_answer_sheet_diag(self) -> str:
+        try:
+            items = self.driver.execute_script(self._QUIZ_ANSWER_SHEET_JS)
+        except Exception as exc:
+            return f'采集失败 {type(exc).__name__}'
+        if not isinstance(items, list):
+            return ''
+        by_class = {}
+        for item in items:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and type(item[0]) is int:
+                by_class.setdefault(str(item[1]) or '无样式', []).append(item[0])
+        parts = []
+        for cls, numbers in by_class.items():
+            numbers = sorted(set(numbers))
+            spans, first = [], numbers[0]
+            for a, b in zip(numbers, numbers[1:] + [None]):
+                if b != a + 1:
+                    spans.append(f'{first}' if first == a else f'{first}-{a}')
+                    first = b
+            parts.append(f'{len(numbers)} 题 [{",".join(spans)}] 样式 {cls}')
+        return '；'.join(parts)
 
     QUIZ_SUBMIT_XPATH = ("//span[normalize-space(.)='提交' or normalize-space(.)='交卷']"
                          " | //button[normalize-space(.)='提交' or normalize-space(.)='交卷']")
@@ -230,6 +277,64 @@ class PublishQuizMixin:
                 break
         return ''
 
+    def _publish_quiz_elements_connected(self, group, questions: List[Question]) -> bool:
+        """题组和各小题节点仍在当前文档里时返回 True；只有明确失活才返回 False（测试桩返回值一律视为存活）。"""
+        elements = [group, *(question.element for question in questions if question.element is not None)]
+        try:
+            alive = self.driver.execute_script(
+                'return Array.from(arguments).every(el => !!el && el.isConnected);', *elements)
+        except StaleElementReferenceException:
+            return False
+        return alive is not False
+
+    def _publish_rebind_quiz_group(self, groups, state, original: List[Question], timeout: float = 4.0):
+        """按「同类型题组中的序号」在测试 iframe 内重新定位题组，题目内容与原题组一致才返回 (新 state, questions)。"""
+        ordinal = state.get('_ordinal')
+        if type(ordinal) is not int:
+            same_type = [item for item in groups if item['type'] == state['type']]
+            ordinal = next((i for i, item in enumerate(same_type) if item is state), -1)
+        expected = [AISolver._publish_question_signature(question) for question in original]
+        deadline = time.monotonic() + timeout
+        while ordinal >= 0 and not self._should_stop():
+            try:
+                fresh = [item for item in self.publish_parser.collect_groups() if item['type'] == state['type']]
+                if ordinal < len(fresh):
+                    group = fresh[ordinal]['element']
+                    questions = self.publish_parser.parse_group(group, state['type'], 1)
+                    if [AISolver._publish_question_signature(q) for q in questions] == expected:
+                        mark_whole_text_answer(questions)
+                        print('    测试题目节点已被页面重新渲染，已重新定位本组题目')
+                        return {**state, 'element': group, '_ordinal': ordinal}, questions
+            except StaleElementReferenceException:
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self.stop_requested.wait(min(0.25, remaining)):
+                break
+        print('    测试题目节点已失效，且未能重新定位到内容一致的题组，保留当前进度')
+        return None
+
+    def _publish_quiz_fill_group(self, groups, state, questions: List[Question], prepared_items, progress_keys) -> bool:
+        """按 AI 答案逐题填写；填写时节点失活就重绑题组，用同一份答案重试当前题（不重问 AI，最多一次）。"""
+        mark_whole_text_answer(questions)  # 单题翻译/简答整段写入，正文里的 (2) 不当题号截断
+        rebound = False
+        for index, ((_, answer), progress_key) in enumerate(zip(prepared_items, progress_keys)):
+            if not answer:
+                self._track_question(progress_key, 'pending', '本题没有可填写的答案')
+                return False
+            while True:
+                try:
+                    filled = self._execute_publish_question(questions[index], answer, progress_key)
+                    break
+                except StaleElementReferenceException:
+                    fresh = None if rebound else self._publish_rebind_quiz_group(groups, state, questions)
+                    if fresh is None:
+                        raise
+                    rebound = True
+                    state, questions = fresh
+            if not filled:
+                return False
+        return True
+
     def _publish_process_quiz(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
@@ -354,6 +459,12 @@ class PublishQuizMixin:
                     self.ai_client.force_reset('单元测试题组')
                     for passage in group_passages:
                         self.ai_client.add_passage_if_new(passage)
+                    if not self._publish_quiz_elements_connected(state['element'], questions):
+                        # 前面题目作答/截图改视口后测试页重新渲染，旧节点截图只剩空白，问 AI 前先重绑
+                        rebound = self._publish_rebind_quiz_group(groups, state, questions)
+                        if rebound is None:
+                            return False
+                        state, questions = rebound
                     direction = self.publish_parser.group_direction(state['element'])
                     prepared_items = self._publish_prepare_ai_items(
                         state['element'], questions, direction, progress_keys,
@@ -361,12 +472,9 @@ class PublishQuizMixin:
                     )
                     if prepared_items is None:
                         return False
-                    for (question, answer), progress_key in zip(prepared_items, progress_keys):
-                        if not answer:
-                            self._track_question(progress_key, 'pending', '本题没有可填写的答案')
-                        if not answer or not self._execute_publish_question(question, answer, progress_key):
-                            print('    测试未完整填写，保留当前进度')
-                            return False
+                    if not self._publish_quiz_fill_group(groups, state, questions, prepared_items, progress_keys):
+                        print('    测试未完整填写，保留当前进度')
+                        return False
                 if not self._publish_wait_quiz_progress() or self._should_stop():
                     self._track_question_coverage('未确认答题卡全部答完，测试未提交。')
                     return False

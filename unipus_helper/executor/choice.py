@@ -18,6 +18,11 @@ from unipus_helper.web_helper import WebDriverHelper, raise_if_unrecoverable
 
 class ChoiceFillMixin:
     def _fill_single_choice(self, q: Question, answer: str) -> bool:
+        opt = self._pick_single_choice_option(q, answer)
+        return opt is not None and WebDriverHelper.safe_click(self.driver, opt.element)
+
+    def _pick_single_choice_option(self, q: Question, answer: str):
+        """按答案字母（或选项原文）找到要点的选项，找不到返回 None。"""
         valid_letters = [opt.letter or chr(65 + idx) for idx, opt in enumerate(q.options)]
         letters = self._parse_choice_letters(answer, valid_letters)
         if not letters:
@@ -26,7 +31,7 @@ class ChoiceFillMixin:
                 print(f"\t答案不是字母，已按选项原文反查: {letters}")
         if len(letters) != 1:
             print(f"\t单选题需要一个有效选项，收到: {answer}")
-            return False
+            return None
         answer_letter = letters[0]
 
         print(f"\t寻找选项: {answer_letter}")
@@ -35,18 +40,18 @@ class ChoiceFillMixin:
         for opt in q.options:
             if opt.letter.upper() == answer_letter.upper():
                 print(f"\t点击选项 {opt.letter}: {opt.text[:30]}...")
-                return WebDriverHelper.safe_click(self.driver, opt.element)
+                return opt
 
         try:
             idx = ord(answer_letter.upper()) - ord('A')
             if 0 <= idx < len(q.options):
                 opt = q.options[idx]
                 print(f"\t通过索引匹配选项 {opt.letter}: {opt.text[:30]}...")
-                return WebDriverHelper.safe_click(self.driver, opt.element)
+                return opt
         except:
             pass
 
-        return False
+        return None
 
     def _fill_multiple_choice(self, q: Question, answer: str) -> bool:
         letters = self._parse_choice_letters(answer, [opt.letter for opt in q.options])

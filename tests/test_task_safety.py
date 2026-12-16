@@ -82,6 +82,7 @@ def solver_stub():
     solver._last_tab_outcome = ''
     solver.REDO_ENTRY_WAIT_SECONDS = 0
     solver.REDO_ENTRY_POLL_SECONDS = 0
+    solver.TASK_PAGE_ENTER_WAIT_SECONDS = 0
     solver._generate_content_hash_from_direction.return_value = 'direction'
     solver._skip_transcription.return_value = False
     solver._preprocess_video_if_needed.return_value = True
@@ -1191,7 +1192,14 @@ class UnitSelectionTests(QuietTests):
     def selected_solver(self):
         solver = solver_stub()
         solver.driver.current_url = 'directory'
-        solver.driver.execute_script.return_value = [{'index': 0, 'name': 'Practicing', 'section': 'Collocation'}]
+        rows = solver.directory_rows = [{'index': 0, 'name': 'Practicing', 'section': 'Collocation'}]
+
+        def execute_script(script, *args):
+            if script == 'arguments[0].click();':  # 点击目录任务后页面跳到任务页
+                solver.driver.current_url = 'https://ucontent.unipus.cn/task'
+                return None
+            return rows
+        solver.driver.execute_script.side_effect = execute_script
         unit = MagicMock()
         unit.get_attribute.return_value = 'id-unit2-tab'
         container = MagicMock()
@@ -1229,7 +1237,7 @@ class UnitSelectionTests(QuietTests):
 
     def test_section_mismatch_blocks_same_named_task(self):
         solver, container, tab = self.selected_solver()
-        solver.driver.execute_script.return_value = [{'index': 0, 'name': 'Practicing', 'section': 'Other section'}]
+        solver.directory_rows[0]['section'] = 'Other section'
         with patch.object(page_waits, 'WebDriverWait') as wait, \
                 patch('unipus_helper.solver.task_flow.select_course_unit'):
             wait.return_value.until.return_value = container
@@ -1286,6 +1294,13 @@ class Issue73ReliabilityTests(QuietTests):
             [{'index': 0, 'name': 'Reading', 'section': 'Unit test'}],
             None,
         ]
+        click_script = solver.driver.execute_script.side_effect
+        def execute_script(script, *args):
+            result = next(click_script)
+            if script == 'arguments[0].click();':  # 点击目录任务后页面跳到任务页
+                solver.driver.current_url = 'https://ucontent.unipus.cn/task'
+            return result
+        solver.driver.execute_script.side_effect = execute_script
         with patch.object(page_waits, 'WebDriverWait') as wait, \
                 patch('unipus_helper.solver.task_flow.select_course_unit'):
             wait.return_value.until.side_effect = [
