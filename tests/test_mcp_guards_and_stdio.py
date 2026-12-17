@@ -1,4 +1,4 @@
-"""MCP 1a：stdio 守卫（stdout 只留给协议、stdin 不被业务读取）、脱敏与安全护栏纯函数。"""
+"""MCP 1a/1b：stdio 守卫（stdout 只留给协议、stdin 不被业务读取）、脱敏与安全护栏纯函数（含点击/按键拦截）。"""
 import os
 import subprocess
 import sys
@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from unipus_helper.mcp import guards
+from unipus_helper.mcp.results import McpToolError
 from unipus_helper.mcp.stdio_guard import LogSink, _LineWriter, redact
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -125,6 +126,81 @@ class UrlGuardTests(unittest.TestCase):
         for url, kind in cases.items():
             with self.subTest(url=url):
                 self.assertEqual(guards.classify_page(url), kind)
+
+
+HOMEWORK_URL = 'https://ucloud.unipus.cn/app/homework/my-homework/do/42'
+COURSE_URL = 'https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1#/course-v2:x/u1/'
+
+
+def click_info(url=HOMEWORK_URL, text='', aria='', title='', cls='', id_='', dialog='', ok=False):
+    return {'url': url, 'texts': [text] if text else [], 'aria_labels': [aria] if aria else [],
+            'titles': [title] if title else [], 'classes': [cls] if cls else [], 'ids': [id_] if id_ else [],
+            'in_dialog': bool(dialog), 'dialog_text': dialog, 'is_ok_button': ok}
+
+
+class ClickGuardTests(unittest.TestCase):
+    def assertBlocked(self, info, code='blocked_by_homework_guard'):
+        with self.assertRaises(McpToolError) as ctx:
+            guards.check_click_allowed(info)
+        self.assertEqual(ctx.exception.code, code)
+
+    def test_homework_submit_buttons_blocked_even_with_spaces(self):
+        """反证：check_click_allowed 不先去空白时，「提 交」会被放行，本用例失败。"""
+        for text in ('提 交', '提交', '交 卷', '确认提交', ' 提交作业 ', '继续\n提交'):
+            with self.subTest(text=text):
+                self.assertBlocked(click_info(text=text))
+
+    def test_homework_icon_button_by_aria_title_or_class(self):
+        self.assertBlocked(click_info(aria='提交'))
+        self.assertBlocked(click_info(title='交 卷'))
+        self.assertBlocked(click_info(cls='ant-btn btn-submit'))
+        self.assertBlocked(click_info(id_='submitBtn'))
+
+    def test_homework_confirm_dialog_ok_blocked(self):
+        for dialog in ('确定要提交吗？', '提交后将无法修改，确认提交吗', '还有2道题没有作答，确定提交吗？'):
+            with self.subTest(dialog=dialog):
+                self.assertBlocked(click_info(text='确 定', dialog=dialog, cls='ok', ok=True))
+                self.assertBlocked(click_info(text='确定', dialog=dialog))
+
+    def test_homework_cancel_and_answers_allowed(self):
+        guards.check_click_allowed(click_info(text='取 消', dialog='确定要提交吗？', cls='cancel'))
+        guards.check_click_allowed(click_info(text='返回作答', dialog='还有2道题没有作答，确定提交吗？'))
+        guards.check_click_allowed(click_info(text='A. He wants to submit the report.'))
+        guards.check_click_allowed(click_info(text='下一题'))
+        # 提交成功 / 被拒提示里的「确定」只是关掉提示
+        guards.check_click_allowed(click_info(text='确 定', dialog='提交成功', ok=True))
+
+    def test_submit_allowed_outside_homework(self):
+        guards.check_click_allowed(click_info(url=COURSE_URL, text='提 交', cls='btn-submit'))
+        guards.check_click_allowed(click_info(url=COURSE_URL, text='确 定', dialog='确定要提交吗？', ok=True))
+
+    def test_logout_blocked_everywhere(self):
+        for info in (click_info(url=COURSE_URL, text='退出登录'), click_info(url=COURSE_URL, text='退 出'),
+                     click_info(url=COURSE_URL, aria='注销账号'), click_info(url=COURSE_URL, cls='header-logout'),
+                     click_info(text='解绑手机号')):
+            with self.subTest(info=info):
+                self.assertBlocked(info, 'blocked_dangerous_action')
+        guards.check_click_allowed(click_info(url=COURSE_URL, text='退出全屏'))
+
+
+class KeyGuardTests(unittest.TestCase):
+    def test_homework_page_only_allows_navigation_keys(self):
+        for key in ('Enter', 'enter', 'Return', 'Space', ' ', 'PageDown'):
+            with self.subTest(key=key):
+                with self.assertRaises(McpToolError) as ctx:
+                    guards.check_key_allowed(HOMEWORK_URL, key)
+                self.assertEqual(ctx.exception.code, 'blocked_by_homework_guard')
+        for key, name in (('Escape', 'Escape'), ('esc', 'Escape'), ('Tab', 'Tab'), ('down', 'ArrowDown')):
+            self.assertEqual(guards.check_key_allowed(HOMEWORK_URL, key), name)
+
+    def test_other_pages_allow_common_keys_and_reject_unknown(self):
+        for key, name in (('Enter', 'Enter'), ('space', 'Space'), ('Page_Down', 'PageDown'), ('End', 'End')):
+            self.assertEqual(guards.check_key_allowed(COURSE_URL, key), name)
+        for key in ('F5', 'ctrl+w', 'a', ''):
+            with self.subTest(key=key):
+                with self.assertRaises(McpToolError) as ctx:
+                    guards.check_key_allowed(COURSE_URL, key)
+                self.assertEqual(ctx.exception.code, 'bad_key')
 
 
 if __name__ == '__main__':

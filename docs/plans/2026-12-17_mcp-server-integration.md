@@ -62,7 +62,7 @@
 | 阶段 | 内容 | 验收标准 |
 | --- | --- | --- |
 | **1a 骨架与只读**（已实施，见 handoff 2026-12-17_01） | `stdio_guard`、`guards`、`session`（含浏览器互斥）、`jobs`、`server`；A 组、B 组全部工具；C 组的 `get_job_status`、`stop_job`；D 组的 `snapshot_interactive`、`screenshot_page`；`command_timeout` 挪到 `web_helper` | stdio 冒烟 2 秒内完成握手且 stdout 无杂音；桌面端开着时 `login_account` 返回 `desktop_running`；真机能登录、扫课、扫作业、截图 |
-| **1b 视觉交互与作业护栏** | D 组 `click_ref`、`fill_ref`、`scroll_and_key`；作业护栏全部拦截点及反证单测 | 无头夹具上点选/输入回读正确；作业页 Enter/Space、提交按钮、确认弹窗均被拦截 |
+| **1b 视觉交互与作业护栏**（已实施，见 handoff 2026-12-17_03） | D 组 `click_ref`、`fill_ref`、`scroll_and_key`；作业护栏全部拦截点及反证单测 | 无头夹具上点选/输入回读正确；作业页 Enter/Space、提交按钮、确认弹窗均被拦截 |
 | **1c 任务托管与外部作答** | C 组全部工具、`McpAnswerBridge`、2 个内置 Prompt、`docs/MCP_GUIDE.md` | 外部客户端用 `answer_source="external"` 跑完一个旧版和一个新版播放器任务，得分与本地托管相当；`stop_job` 能在 5 秒内停下 |
 | 二期 | 打包版 MCP exe、桌面端共享会话、单独的录音救场工具、CDP 层提交请求拦截 | 按实测反馈推进 |
 

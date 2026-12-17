@@ -1,4 +1,4 @@
-"""MCP 1a：协议注册（工具名、说明、Schema、只读标注）与 stdio 子进程握手冒烟。未安装 mcp SDK 时跳过。"""
+"""MCP 1a/1b：协议注册（工具名、说明、Schema、只读标注）与 stdio 子进程握手冒烟。未安装 mcp SDK 时跳过。"""
 import asyncio
 import importlib.util
 import json
@@ -35,11 +35,13 @@ class ProtocolRegistrationTests(unittest.TestCase):
         return asyncio.run(run())
 
     def test_tools_registered_with_descriptions_schemas_and_annotations(self):
-        from unipus_helper.mcp.server import TOOL_NAMES_1A
+        from unipus_helper.mcp.server import TOOL_NAMES, TOOL_NAMES_1B
         tools = self.call(lambda c: c.list_tools()).tools
         names = [tool.name for tool in tools]
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(set(names), set(TOOL_NAMES_1A))
+        self.assertEqual(set(names), set(TOOL_NAMES))
+        self.assertEqual(len(names), 17)
+        self.assertTrue(set(TOOL_NAMES_1B) <= set(names))
         for tool in tools:
             with self.subTest(tool=tool.name):
                 self.assertTrue((tool.description or '').strip())
@@ -52,13 +54,16 @@ class ProtocolRegistrationTests(unittest.TestCase):
         async def calls(client):
             results = []
             for name, args in (('navigate_url', {'url': 'javascript:alert(1)'}), ('get_job_status', {'job_id': 'j404'}),
-                               ('screenshot_page', {}), ('login_account', {})):
+                               ('screenshot_page', {}), ('login_account', {}), ('click_ref', {'ref': 'e9_1'}),
+                               ('fill_ref', {'ref': 'bad', 'text': 'x'}),
+                               ('scroll_and_key', {'action': 'press_key', 'key': 'F5'})):
                 result = await client.call_tool(name, args)
                 results.append(json.loads(result.content[0].text))
             return results
 
         codes = [item['error_code'] for item in self.call(calls)]
-        self.assertEqual(codes, ['url_not_allowed', 'unknown_job', 'not_logged_in', 'no_accounts'])
+        self.assertEqual(codes, ['url_not_allowed', 'unknown_job', 'not_logged_in', 'no_accounts', 'stale_ref',
+                                 'bad_ref', 'bad_key'])
 
 
 @unittest.skipUnless(HAS_MCP, '未安装 mcp SDK（pip install -r requirements-mcp.txt）')
@@ -106,7 +111,7 @@ class StdioHandshakeSmokeTests(unittest.TestCase):
         for line in rest.splitlines():
             json.loads(line)
         self.assertEqual(responses[1]['result']['serverInfo']['name'], 'unipus-helper')
-        self.assertGreaterEqual(len(responses[2]['result']['tools']), 14)
+        self.assertGreaterEqual(len(responses[2]['result']['tools']), 17)
         status = json.loads(responses[3]['result']['content'][0]['text'])
         self.assertEqual((status['ok'], status['logged_in']), (True, False))
         self.assertLess(self.handshake_seconds, 15)

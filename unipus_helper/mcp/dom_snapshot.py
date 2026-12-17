@@ -113,7 +113,7 @@ return count;
 CLEAR_JS = "const box = document.getElementById(arguments[0]); if (box) box.remove(); return !!box;"
 
 
-def _check_frame(frame: str) -> str:
+def check_frame(frame: str) -> str:
     value = str(frame or 'auto').strip().lower()
     if value not in FRAMES:
         raise McpToolError('bad_frame', f'frame 只能是 {"/".join(FRAMES)}。')
@@ -124,7 +124,7 @@ def _check_frame(frame: str) -> str:
 def frame_scope(driver, frame: str = 'auto') -> Iterator[str]:
     """进入要操作的文档：top 或 iPublish 内容 iframe；产出实际进入的是哪一个。"""
     from unipus_helper.publish.frame import PublishFrameContext, PublishPlayer
-    frame = _check_frame(frame)
+    frame = check_frame(frame)
     has_publish = frame != 'top' and PublishPlayer.find_frame(driver) is not None
     if frame == 'publish' and not has_publish:
         raise McpToolError('no_publish_frame', '当前页面没有新版播放器（iPublish）内容 iframe。', hint='改用 frame="top"。')
@@ -153,7 +153,7 @@ def take_snapshot(session: McpSessionManager, driver, frame: str, max_elements: 
 
 
 def snapshot_interactive(session: McpSessionManager, frame: str = 'auto', max_elements: int = 120) -> Dict[str, Any]:
-    _check_frame(frame)
+    check_frame(frame)
     from unipus_helper.web_helper import command_timeout
     with session.browser_op() as driver:
         with command_timeout(driver, CAPTURE_TIMEOUT):
@@ -215,7 +215,7 @@ def capture_page(session: McpSessionManager, driver, frame: str, annotate: bool,
 
 def screenshot_page(session: McpSessionManager, frame: str = 'auto', annotate: bool = True,
                     full_page: bool = False, quality: int = 80) -> Dict[str, Any]:
-    _check_frame(frame)
+    check_frame(frame)
     from unipus_helper.web_helper import command_timeout
     with session.browser_op() as driver:
         with command_timeout(driver, CAPTURE_TIMEOUT):
