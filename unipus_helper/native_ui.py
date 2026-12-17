@@ -20,6 +20,7 @@ from shiboken6 import delete as delete_qt_object
 from .model_profiles import (activate_model_profile, active_model_name, clean_profiles,
                              merge_top_into_active, normalize_model_profiles, public_profile_summaries,
                              validate_model_profiles)
+from .mcp_panel import McpPanelBridge
 from .log_sections import (SECTION_IDS, format_ai_diagnostic_bundle, format_entry_context,
                            format_plain_section_text, format_section_copy, format_selected_entries,
                            format_single_entry, format_timeline_copy, scrub_paths, section_entries,
@@ -507,6 +508,7 @@ class NativeBridge(QObject):
         self.config_editor = None  # 主界面由 mainloop 注入，用于模型方案快切与摘要
         self.task_model = TaskListModel(self)
         self.log_model = LogListModel(self)
+        self.mcp_panel = McpPanelBridge(self)
         self.refresh()
         self.timer = QTimer(self)
         self.timer.setInterval(250)
@@ -560,6 +562,10 @@ class NativeBridge(QObject):
     @Property(QObject, constant=True)
     def logModel(self):
         return self.log_model
+
+    @Property(QObject, constant=True)
+    def mcp(self):
+        return self.mcp_panel
 
     def _result(self, result):
         if not result.get("ok"):

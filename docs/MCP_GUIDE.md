@@ -24,6 +24,12 @@ MCP 与桌面端共用一把单实例锁（同一个浏览器配置目录不能�
 
 ## 3. 客户端配置
 
+### 桌面端一键接入（Antigravity CLI）
+
+桌面端左侧导航「MCP 接入」页：选择客户端（目前只有 Antigravity CLI / `agy`），点「写入配置」即可把 `unipus-helper` 写进 `%USERPROFILE%\.gemini\config\mcp_config.json` 的 `mcpServers`（其他 MCP 服务原样保留，原文件先备份为 `mcp_config.json.bak-时间`，最多留 5 份；JSON 损坏时拒绝写入）。页面同时显示是否检测到 `agy`、MCP 依赖是否已装、用哪个 Python、接入状态（未接入 / 已接入 / 路径不一致需更新），并可复制配置片段。写入后要退出并重新启动 `agy`。
+
+Antigravity 的配置不支持 `cwd`，所以写入的配置用 `env.PYTHONPATH` 指向项目根目录；从打包版 exe 写入时会额外加 `--config <exe 目录>\config.json`，让 MCP 使用桌面端正在用的模型与 API 设置（源码模式默认读项目根目录的 `config.json`）。
+
 ### stdio（推荐）
 
 ```json
@@ -38,7 +44,7 @@ MCP 与桌面端共用一把单实例锁（同一个浏览器配置目录不能�
 }
 ```
 
-可选参数：`--config <config.json 路径>`。
+可选参数：`--config <config.json 路径>`。不支持 `cwd` 的客户端（如 Antigravity）去掉 `cwd`，改加 `"env": {"PYTHONPATH": "D:\\Taking courses\\UnipusAI-Helper"}`。
 
 ### Streamable HTTP（常驻 / 调试）
 

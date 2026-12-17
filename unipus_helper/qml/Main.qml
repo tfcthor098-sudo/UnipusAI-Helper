@@ -20,7 +20,7 @@ ApplicationWindow {
     palette.buttonText: Theme.ink
     palette.highlight: Theme.accentFill
     palette.highlightedText: "white"
-    // 0 课程任务 · 1 运行日志 · 2 账号管理 · 3 任务处理（启动后默认显示账号管理，由用户选择账号登录）
+    // 0 课程任务 · 1 运行日志 · 2 账号管理 · 3 任务处理 · 4 MCP 接入（启动后默认显示账号管理，由用户选择账号登录）
     property int currentPage: 2
     property int dismissedFinishedRunId: 0
     readonly property var logRuns: (appState && appState.logRuns) || []
@@ -170,6 +170,7 @@ ApplicationWindow {
                     onClicked: { window.currentPage = 3; workbench.markRunsRead() }
                 }
                 NavItem { objectName: "logsPage"; Layout.fillWidth: true; text: "运行日志"; iconName: "logs"; selected: window.currentPage === 1; onClicked: window.currentPage = 1 }
+                NavItem { objectName: "mcpPage"; Layout.fillWidth: true; text: "MCP 接入"; iconName: "plug"; selected: window.currentPage === 4; onClicked: window.currentPage = 4 }
                 NavItem { objectName: "settingsPage"; Layout.fillWidth: true; text: "配置"; iconName: "page"; selected: false; onClicked: { settingsWindow.show(); settingsWindow.raise(); settingsWindow.requestActivate() } }
                 Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line; Layout.topMargin: 16; Layout.bottomMargin: 12 }
                 RowLayout {
@@ -260,6 +261,7 @@ ApplicationWindow {
                     text: window.currentPage === 2 ? "账号管理"
                           : window.currentPage === 3 ? "任务处理"
                           : window.currentPage === 1 ? "运行日志"
+                          : window.currentPage === 4 ? "MCP 接入"
                           : workbench.activeUnit === "all" ? "全部课程任务" : workbench.activeUnit
                     font.pixelSize: 18; font.weight: Font.DemiBold
                     Layout.maximumWidth: window.narrow ? 150 : 260
@@ -278,6 +280,7 @@ ApplicationWindow {
                 }
                 UiText {
                     text: window.currentPage === 2 ? "选择一个已保存的账号登录，可随时切换"
+                          : window.currentPage === 4 ? "让外部 AI 客户端通过 MCP 调用本软件"
                           : window.currentPage === 0 && !window.narrow ? summary.unitTitle || "" : ""
                     color: Theme.muted; font.pixelSize: 12
                     Layout.fillWidth: true; Layout.minimumWidth: 0
@@ -526,6 +529,12 @@ ApplicationWindow {
                 onRescoreTasksRequested: function(taskIds) { window.startRescoreFromHistory(taskIds) }
                 onOpenRunLogsRequested: function(runId, preferIssue) { window.openRunLogs(runId, preferIssue) }
                 onGoToTasksRequested: window.currentPage = 0
+            }
+            McpPanel {
+                id: mcpPanel; objectName: "mcpPanel"
+                visible: window.currentPage === 4
+                Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0
+                bridge: workbench.mcp; compact: window.narrow
             }
             LogWorkspace {
                 id: logWorkspace
