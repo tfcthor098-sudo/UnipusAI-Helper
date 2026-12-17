@@ -1,14 +1,13 @@
 """AISolver 的 MediaMixin（拆分第 4 步从 UnipusAI_Helper.AISolver 原样搬来）：音视频与截图：转写器释放、看图题截图、音频/视频预处理与检测。"""
 import time
 import base64
-import contextlib
 from typing import List, Optional, Callable
 
 from selenium.webdriver.common.by import By
 
 from unipus_helper import window_guard
 from unipus_helper.app_runtime import logger
-from unipus_helper.web_helper import is_driver_unrecoverable_error, pause_popup_watcher
+from unipus_helper.web_helper import command_timeout, is_driver_unrecoverable_error, pause_popup_watcher
 from unipus_helper.question_models import QuestionType
 from unipus_helper.page_scripts import SKIP_ASR_TITLE_KEYWORDS, find_record_buttons
 from unipus_helper.page_waits import _dismiss_known_info_overlays
@@ -19,19 +18,8 @@ from unipus_helper.parser_strategies import AudioStrategy
 SCREENSHOT_COMMAND_TIMEOUT = 30
 
 
-@contextlib.contextmanager
-def _command_timeout(driver, seconds):
-    """临时收紧 chromedriver HTTP 读超时；拿不到数值型超时（如单测里的 mock driver）时不改。"""
-    config = getattr(getattr(driver, 'command_executor', None), '_client_config', None)
-    original = getattr(config, 'timeout', None)
-    if isinstance(original, bool) or not isinstance(original, (int, float)) or original <= seconds:
-        yield
-        return
-    config.timeout = seconds
-    try:
-        yield
-    finally:
-        config.timeout = original
+# 截图命令超时已挪到 web_helper.command_timeout（MCP 截图工具也要用），这里保留旧名。
+_command_timeout = command_timeout
 
 
 class MediaMixin:

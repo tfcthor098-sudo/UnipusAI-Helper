@@ -50,6 +50,21 @@ def raise_if_unrecoverable(exc: BaseException) -> None:
         raise exc
 
 
+@contextlib.contextmanager
+def command_timeout(driver, seconds):
+    """临时收紧 chromedriver HTTP 读超时；拿不到数值型超时（如单测里的 mock driver）时不改。"""
+    config = getattr(getattr(driver, 'command_executor', None), '_client_config', None)
+    original = getattr(config, 'timeout', None)
+    if isinstance(original, bool) or not isinstance(original, (int, float)) or original <= seconds:
+        yield
+        return
+    config.timeout = seconds
+    try:
+        yield
+    finally:
+        config.timeout = original
+
+
 def pause_popup_watcher(driver):
     """截图等关键 CDP 操作期间暂停弹窗监控，避免后台线程并发访问同一个 driver；没有监控时什么都不做。"""
     watcher = getattr(driver, '_unipus_popup_watcher', None)

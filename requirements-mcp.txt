@@ -1,0 +1,3 @@
+# MCP Server（python -m unipus_helper.mcp）额外依赖；桌面端不需要。
+# mcp 2.x 的 MCPServer / stdio_server(stdin, stdout) 接口与 1.x 不兼容，锁定大版本。
+mcp>=2.3,<3
