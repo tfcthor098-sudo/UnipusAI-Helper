@@ -1,6 +1,7 @@
 """长耗时操作的任务（job）模式：工具最多同步等待 wait_seconds，没做完就返回 job_id 让客户端继续等。
 
 同一时刻只允许一个操作浏览器的 job（独占）；``stop`` 不经过浏览器锁，直接置位停止事件并调用登记的停止回调。
+1c：``set_state`` 让 job 进入 ``awaiting_answer`` 等需要外部动作的状态（附 payload），``wait`` 遇到这类状态立即返回。
 """
 import itertools
 import threading
@@ -13,6 +14,7 @@ from unipus_helper.mcp.results import McpToolError, error_result
 from unipus_helper.mcp.stdio_guard import SINK, LogSink
 
 FINAL_STATES = ('done', 'failed', 'stopped')
+ACTION_STATES = ('awaiting_answer',)
 DEFAULT_WAIT_SECONDS = 25.0
 MAX_WAIT_SECONDS = 40.0
 
@@ -32,6 +34,7 @@ class Job:
         self.label = label
         self.state = 'running'
         self.progress = ''
+        self.payload: Dict[str, Any] = {}
         self.result: Any = None
         self.error: Optional[Dict[str, Any]] = None
         self.started_at = time.time()
@@ -114,6 +117,14 @@ class JobRunner:
         with self._cond:
             job.progress = str(progress or '')[:200]
 
+    def set_state(self, job: Job, state: str, **payload: Any) -> None:
+        """运行中切换子状态（running ↔ awaiting_answer），唤醒等待者；job 已结束时不改。"""
+        with self._cond:
+            if job.finished:
+                return
+            job.state, job.payload = state, dict(payload)
+            self._cond.notify_all()
+
     # ---- 查询、等待与停止 ---------------------------------------------------
     def get(self, job_id: str) -> Job:
         with self._cond:
@@ -132,7 +143,7 @@ class JobRunner:
         deadline = time.monotonic() + clamp_wait(wait_seconds)
         with self._cond:
             initial = job.state
-            while job.state == initial and not job.finished:
+            while job.state == initial and not job.finished and initial not in ACTION_STATES:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
@@ -167,6 +178,8 @@ class JobRunner:
             }
             if job.progress:
                 data['progress'] = job.progress
+            if job.payload and not job.finished:
+                data.update(job.payload)
             if job.error:
                 data.update({k: v for k, v in job.error.items() if k != 'ok'})
             if job.result is not None:

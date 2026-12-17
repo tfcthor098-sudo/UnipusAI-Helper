@@ -1,6 +1,8 @@
 """MCP 1a/1b：可交互元素快照、Set-of-Mark 标注截图，以及按 ref 点击/填写/滚动/按键
 （设置 UNIPUS_TEST_CHROMEDRIVER 后在无头 Chrome 里跑真实 DOM）。
 
+1c 补：外部作答借用浏览器后恢复 solver 所在的 iPublish iframe、extract_page_context 的旧版/新版分流、
+transcribe_page_media 读字幕或交给本地转写。
 离线部分只校验参数、frame 与 ref 检查；浏览器部分覆盖可见性过滤、编号、iPublish iframe、截图有效且角标零残留，
 点击回读选中态、React 受控输入、ref 过期、作业护栏（夹具地址无法伪造成作业页，改为替换 is_homework_answer_page）。
 """
@@ -9,6 +11,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from unipus_helper.mcp import dom_actions, dom_snapshot, guards
@@ -345,6 +348,85 @@ class DomActionBrowserTests(ChromeFixture):
         self.driver.execute_script("document.getElementById('first').focus()")
         key = dom_actions.scroll_and_key(self.session, 'press_key', key='Tab')
         self.assertEqual((key['key'], key['focused']['text']), ('Tab', '第二个'))
+
+
+
+MEDIA_PAGE = """
+<video id="v" src="https://127.0.0.1:9/lesson.mp4" width="320" height="180"></video>
+<script>
+const track = document.getElementById('v').addTextTrack('subtitles', 'English', 'en');
+track.addCue(new VTTCue(0, 1, 'Hello there.'));
+track.addCue(new VTTCue(1, 2, 'Welcome to unit one.'));
+</script>
+"""
+
+
+def _question(number, text, letters=('A', 'B')):
+    from unipus_helper.question_models import Option, Question, QuestionType
+    return Question(number=number, text=text, q_type=QuestionType.SINGLE_CHOICE, element=None,
+                    options=[Option(letter=l, text=f'option {l}', element=None) for l in letters],
+                    directions='Choose the best answer.')
+
+
+@unittest.skipUnless(os.environ.get('UNIPUS_TEST_CHROMEDRIVER'),
+                     'Set UNIPUS_TEST_CHROMEDRIVER to run local Chrome fixtures')
+class PageToolsBrowserTests(ChromeFixture):
+    def test_preserve_frame_returns_solver_into_publish_iframe(self):
+        """反证：不包 preserve_frame 时，快照的 frame_scope 会把 solver 留在顶层、深度清零。"""
+        from unipus_helper.mcp.session import preserve_frame
+        from unipus_helper.publish.frame import PublishPlayer, _get_publish_iframe_depth, _set_publish_iframe_depth
+        self.load(PUBLISH_PAGE)
+        self.driver.switch_to.frame(PublishPlayer.find_frame(self.driver))
+        _set_publish_iframe_depth(self.driver, 1)
+        try:
+            with preserve_frame(self.driver):
+                dom_snapshot.take_snapshot(self.session, self.driver, 'top', 50)
+            self.assertTrue(self.driver.execute_script('return window !== window.top;'))
+            self.assertEqual(_get_publish_iframe_depth(self.driver), 1)
+            self.assertIn('iframe 内按钮', self.driver.execute_script('return document.body.innerText'))
+        finally:
+            PublishPlayer.reset(self.driver)
+
+    def test_extract_page_context_legacy_and_publish(self):
+        from unipus_helper.mcp import tools_page
+        legacy = SimpleNamespace(parse_all=lambda: ([_question(1, 'What is the main idea?')], 'Passage ' * 20),
+                                 incomplete=False)
+        publish = SimpleNamespace(unsupported=[], collect_groups=lambda: [
+            {'element': None, 'type': 'single_choice_group', 'kind': 'choice', 'visible': True}],
+            parse_group=lambda element, kind, start: [_question(start, 'iframe question')],
+            collect_passages=lambda groups: ['Publish passage ' * 10])
+        self.session.solver = SimpleNamespace(stop_requested=threading.Event(), parser=legacy, publish_parser=publish)
+        self.load(FIXTURE)
+        data = tools_page.extract_page_context(self.session)
+        self.assertEqual((data['player_type'], data['question_count'], data['media']), ('explorationpc', 1, []))
+        self.assertEqual(data['questions'][0]['options'][1], {'letter': 'B', 'text': 'option B'})
+        self.assertEqual(data['questions'][0]['type'], 'SINGLE_CHOICE')
+        self.assertEqual(data['directions'], 'Choose the best answer.')
+        self.load(PUBLISH_PAGE)
+        data = tools_page.extract_page_context(self.session)
+        self.assertEqual((data['player_type'], data['questions'][0]['text']), ('ipublish', 'iframe question'))
+        self.assertTrue(data['passages'][0].startswith('Publish passage'))
+        self.assertFalse(self.driver.execute_script('return window !== window.top;'))
+
+    def test_transcribe_prefers_captions_then_local_whisper(self):
+        from unipus_helper.mcp import tools_page
+        from unipus_helper.solver.publish_flow import PublishFlowMixin
+        urls = []
+        transcriber = SimpleNamespace(transcribe=lambda url, language='en': urls.append(url) or 'whisper text')
+        self.session.solver = SimpleNamespace(stop_requested=threading.Event(),
+                                              PUBLISH_CAPTIONS_SCRIPT=PublishFlowMixin.PUBLISH_CAPTIONS_SCRIPT,
+                                              video_handler=SimpleNamespace(transcriber=transcriber))
+        self.load(MEDIA_PAGE)
+        data = tools_page.transcribe_page_media(self.session, wait_seconds=20)
+        self.assertEqual(data['result']['source'], 'subtitle', data)
+        self.assertEqual(data['result']['text'], 'Hello there.\nWelcome to unit one.')
+        self.assertEqual(urls, [])
+        forced = tools_page.transcribe_page_media(self.session, force=True, wait_seconds=20)['result']
+        self.assertEqual((forced['source'], forced['text']), ('whisper', 'whisper text'))
+        self.assertEqual(urls, ['https://127.0.0.1:9/lesson.mp4'])
+        self.load(FIXTURE)
+        none = tools_page.transcribe_page_media(self.session, wait_seconds=20)
+        self.assertEqual(none['error_code'], 'no_media')
 
 
 if __name__ == '__main__':

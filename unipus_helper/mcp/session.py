@@ -58,6 +58,7 @@ class McpSessionManager:
         self.account: Optional[Dict[str, Any]] = None
         self.environment_warnings: List[str] = []
         self._tasks: Dict[str, Dict[str, Any]] = {}
+        self.answer_bridge = None  # 外部作答 job 运行期间的 McpAnswerBridge（1c）
         self.snapshot_epoch = 0
 
     # ---- 账号 ---------------------------------------------------------------
@@ -199,10 +200,20 @@ class McpSessionManager:
         return self.driver
 
     @contextlib.contextmanager
-    def browser_op(self):
-        """短操作（截图、快照、跳转）：有 job 在跑就立即返回 busy，不排队。"""
+    def browser_op(self, read_only: bool = False):
+        """短操作（截图、快照、跳转）：有 job 在跑就立即返回 busy，不排队。
+
+        read_only=True（只给截图/快照用）：外部作答 job 的主线程正停在等待回答处时，借用浏览器做只读查看；
+        借用期间回答到了，solver 也会等借用结束才继续；结束后恢复 solver 原来所在的 iPublish iframe。"""
         active = self.jobs.active()
         if active is not None:
+            bridge = self.answer_bridge
+            if read_only and bridge is not None and bridge.job is active:
+                with bridge.borrow_browser():
+                    driver = self.require_driver()
+                    with preserve_frame(driver):
+                        yield driver
+                return
             raise McpToolError('busy', f'任务 {active.id}（{active.label or active.kind}）正在操作浏览器。',
                                hint='用 get_job_status 等它结束，或 stop_job 停止。', job_id=active.id)
         if not self.browser_lock.acquire(timeout=SHORT_LOCK_TIMEOUT):
@@ -301,6 +312,29 @@ class McpSessionManager:
             data['browser_busy'] = True
         data['recent_logs'] = self.sink.tail(20)
         return data
+
+
+@contextlib.contextmanager
+def preserve_frame(driver):
+    """记下 solver 当前是否在 iPublish iframe 里（及嵌套深度），退出时切回去；截图/快照的 frame_scope 会把它重置到顶层。"""
+    from unipus_helper.publish.frame import PublishPlayer, _get_publish_iframe_depth, _set_publish_iframe_depth
+    depth = _get_publish_iframe_depth(driver)
+    try:
+        in_frame = driver.execute_script('return window !== window.top;') is True
+    except Exception:
+        in_frame = False
+    try:
+        yield
+    finally:
+        PublishPlayer.reset(driver)
+        if in_frame:
+            frame = PublishPlayer.find_frame(driver)
+            if frame is not None:
+                try:
+                    driver.switch_to.frame(frame)
+                except Exception:
+                    pass
+        _set_publish_iframe_depth(driver, depth)
 
 
 def _quit_with_timeout(driver, timeout: float = 10.0) -> None:

@@ -155,7 +155,7 @@ def take_snapshot(session: McpSessionManager, driver, frame: str, max_elements: 
 def snapshot_interactive(session: McpSessionManager, frame: str = 'auto', max_elements: int = 120) -> Dict[str, Any]:
     check_frame(frame)
     from unipus_helper.web_helper import command_timeout
-    with session.browser_op() as driver:
+    with session.browser_op(read_only=True) as driver:
         with command_timeout(driver, CAPTURE_TIMEOUT):
             data = take_snapshot(session, driver, frame, max_elements)
     data['ok'] = True
@@ -217,7 +217,7 @@ def screenshot_page(session: McpSessionManager, frame: str = 'auto', annotate: b
                     full_page: bool = False, quality: int = 80) -> Dict[str, Any]:
     check_frame(frame)
     from unipus_helper.web_helper import command_timeout
-    with session.browser_op() as driver:
+    with session.browser_op(read_only=True) as driver:
         with command_timeout(driver, CAPTURE_TIMEOUT):
             shot = capture_page(session, driver, frame, annotate, full_page, quality)
     if not shot['image']:

@@ -63,7 +63,7 @@
 | --- | --- | --- |
 | **1a 骨架与只读**（已实施，见 handoff 2026-12-17_01） | `stdio_guard`、`guards`、`session`（含浏览器互斥）、`jobs`、`server`；A 组、B 组全部工具；C 组的 `get_job_status`、`stop_job`；D 组的 `snapshot_interactive`、`screenshot_page`；`command_timeout` 挪到 `web_helper` | stdio 冒烟 2 秒内完成握手且 stdout 无杂音；桌面端开着时 `login_account` 返回 `desktop_running`；真机能登录、扫课、扫作业、截图 |
 | **1b 视觉交互与作业护栏**（已实施，见 handoff 2026-12-17_03） | D 组 `click_ref`、`fill_ref`、`scroll_and_key`；作业护栏全部拦截点及反证单测 | 无头夹具上点选/输入回读正确；作业页 Enter/Space、提交按钮、确认弹窗均被拦截 |
-| **1c 任务托管与外部作答** | C 组全部工具、`McpAnswerBridge`、2 个内置 Prompt、`docs/MCP_GUIDE.md` | 外部客户端用 `answer_source="external"` 跑完一个旧版和一个新版播放器任务，得分与本地托管相当；`stop_job` 能在 5 秒内停下 |
+| **1c 任务托管与外部作答**（已实施，见 handoff 2026-12-17_04） | C 组全部工具、`McpAnswerBridge`、2 个内置 Prompt、`docs/MCP_GUIDE.md` | 外部客户端用 `answer_source="external"` 跑完一个旧版和一个新版播放器任务，得分与本地托管相当；`stop_job` 能在 5 秒内停下 |
 | 二期 | 打包版 MCP exe、桌面端共享会话、单独的录音救场工具、CDP 层提交请求拦截 | 按实测反馈推进 |
 
 ---
@@ -325,5 +325,5 @@ Streamable HTTP 常驻模式（调试用；客户端需配置 `Authorization` �
 | ~~`mcp` SDK 版本下限~~（1a 已核实） | §6.1、§6.8 写法与 `requirements-mcp.txt` | mcp 2.3.0：`MCPServer._lowlevel_server.run(read, write, init_options)`、`stdio_server(stdin, stdout)`、`TransportSecuritySettings(enable_dns_rebinding_protection, allowed_hosts, allowed_origins)`；锁定 `mcp>=2.3,<3` |
 | 各目标客户端的单次工具调用超时 | `wait_seconds` 默认值与上限 | 在 Gemini CLI / Antigravity / Claude Desktop 中用一个故意 sleep 的工具实测 |
 | 客户端是否显示 `ImageContent` | 截图与看图作答是否可用 | 1a 真机联调时确认；不支持时改为返回图片文件路径 |
-| 桌面端遇到单实例互斥已被占用时的提示文案 | §6.2 副作用 | 读 `UnipusAI_Helper.py` / `startup_splash.py` 中 `acquire_single_instance()` 返回 `None` 的分支 |
+| ~~桌面端遇到单实例互斥已被占用时的提示文案~~（1c 已核实：两个入口都直接退出、不弹任何窗口，已写进 `MCP_GUIDE.md` 第 2 节；是否加提示另议） | §6.2 副作用 | 读 `UnipusAI_Helper.py` / `startup_splash.py` 中 `acquire_single_instance()` 返回 `None` 的分支 |
 | 新版播放器 `PublishQuestionParser` 解析时是否点击页面 | `extract_page_context` 是否可标只读 | 读解析流程；确认不点击后再加 `readOnlyHint` |

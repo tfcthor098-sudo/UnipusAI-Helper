@@ -1,6 +1,6 @@
 """薄协议适配层：用官方 MCP Python SDK（2.x 的 MCPServer）注册工具，负责 stdio / Streamable HTTP 运行。
 
-工具实现都在 tools_session.py / dom_snapshot.py / dom_actions.py（纯 Python）；这里只做参数声明、标注、错误兜底与内容转换。
+工具实现都在 tools_session.py / tools_task.py / tools_page.py / dom_snapshot.py / dom_actions.py（纯 Python）；这里只做参数声明、标注、错误兜底与内容转换。
 """
 import hmac
 import io
@@ -13,7 +13,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.utilities.types import Image
 from mcp_types import ToolAnnotations
 
-from unipus_helper.mcp import dom_actions, dom_snapshot, tools_session
+from unipus_helper.mcp import dom_actions, dom_snapshot, prompts, tools_page, tools_session, tools_task
 from unipus_helper.mcp.results import error_result
 from unipus_helper.mcp.session import McpSessionManager
 
@@ -23,6 +23,8 @@ INSTRUCTIONS = """UnipusAI-Helper：操作 PC 网页版 U 校园的课程浏览�
 → scan_course_tasks / scan_homework_tasks → read_task_score；看不懂页面时用 screenshot_page(annotate=True) 与 snapshot_interactive，
 再用 click_ref / fill_ref / scroll_and_key 按 ref 操作（ref 只在最近一次快照有效）。
 带 wait_seconds 的工具最多同步等待这么久，没做完会返回 job_id，用 get_job_status 继续等、stop_job 停止。
+托管作答：start_task_job(task_id, answer_source="external") 后循环 get_job_status；state 为 awaiting_answer 时按
+request.prompt 作答并 submit_answer。answer_source="local" 用 config.json 里配置的模型。
 同一时间只能有一个进程使用课程浏览器：桌面端开着时 login_account 会返回 desktop_running。
 「我的作业」的提交只能由用户手动完成：作业作答页的提交按钮、确认提交弹窗和 Enter 都会被拦截。"""
 
@@ -36,7 +38,9 @@ TOOL_NAMES_1A = (
     'get_job_status', 'stop_job', 'screenshot_page', 'snapshot_interactive',
 )
 TOOL_NAMES_1B = ('click_ref', 'fill_ref', 'scroll_and_key')
-TOOL_NAMES = TOOL_NAMES_1A + TOOL_NAMES_1B
+TOOL_NAMES_1C = ('start_task_job', 'submit_answer', 'open_task', 'extract_page_context', 'transcribe_page_media')
+TOOL_NAMES = TOOL_NAMES_1A + TOOL_NAMES_1B + TOOL_NAMES_1C
+PROMPT_NAMES = ('unipus_solve_unit', 'unipus_rescue_current_page')
 
 
 def _safe(fn: Callable[..., Dict[str, Any]], *args, **kwargs) -> Dict[str, Any]:
@@ -46,14 +50,25 @@ def _safe(fn: Callable[..., Dict[str, Any]], *args, **kwargs) -> Dict[str, Any]:
         return error_result(exc)
 
 
+def _with_request_image(result: Dict[str, Any]):
+    """job 等待回答且题目附截图时：返回「JSON 文本 + 图片」两段内容。"""
+    request = result.get('request') if isinstance(result, dict) else None
+    image = request.pop('image', None) if isinstance(request, dict) else None
+    if not isinstance(image, (bytes, bytearray)):
+        return result
+    request['image'] = '见随附图片'
+    return [json.dumps(result, ensure_ascii=False), Image(data=bytes(image), format='png')]
+
+
 def create_server(session: Optional[McpSessionManager] = None) -> MCPServer:
     session = session or McpSessionManager()
     server = MCPServer(SERVER_NAME, instructions=INSTRUCTIONS)
     server.unipus_session = session
     tool = _tool_factory(server)
     for register in (_register_session_tools, _register_catalog_tools, _register_job_tools,
-                     _register_vision_tools, _register_action_tools):
+                     _register_task_tools, _register_vision_tools, _register_action_tools):
         register(tool, session)
+    prompts.register(server)
     return server
 
 
@@ -128,15 +143,54 @@ def _register_catalog_tools(tool, session: McpSessionManager) -> None:
 def _register_job_tools(tool, session: McpSessionManager) -> None:
     """长耗时任务（job）。"""
     @tool(READ_ONLY)
-    def get_job_status(job_id: str, wait_seconds: float = 25) -> dict:
-        """等待并查看长耗时任务（最多等 wait_seconds 秒，上限 40）：state 为 running/done/failed/stopped，完成时带 result。"""
-        return _safe(tools_session.get_job_status, session, job_id, wait_seconds)
+    def get_job_status(job_id: str, wait_seconds: float = 25, full_context: bool = False):
+        """等待并查看长耗时任务（最多等 wait_seconds 秒，上限 40）：state 为 running/awaiting_answer/done/failed/stopped，
+        完成时带 result。awaiting_answer 时立即返回，附 request（request_id、system、context、prompt，可能附截图）：
+        按 prompt 作答后 submit_answer。同一任务里已下发过的上下文只给 hash，full_context=True 重发全文。"""
+        return _with_request_image(_safe(tools_task.get_job_status, session, job_id, wait_seconds, full_context))
 
     @tool(OPERATES)
     def stop_job(job_id: str) -> dict:
         """请求停止长耗时任务（不排队，立即置位停止标记），最多等 5 秒报告是否已停下。"""
         return _safe(tools_session.stop_job, session, job_id)
 
+
+
+def _register_task_tools(tool, session: McpSessionManager) -> None:
+    """C 组：任务托管与外部作答（1c）。"""
+    @tool(OPERATES)
+    def start_task_job(task_id: str, redo: bool = False, answer_source: str = 'local',
+                       use_official_api: Optional[bool] = None, wait_seconds: float = 25):
+        """后台托管一个任务（task_id 来自 scan_course_tasks / scan_homework_tasks），完整复用桌面端的作答、提交、
+        低分重做流程。answer_source="external" 时每次要答案都会进入 awaiting_answer，由你 submit_answer 作答；
+        "local" 用 config.json 的模型。redo=True 重做已完成的课程任务。use_official_api 不传则沿用配置。
+        作业只作答到待提交，不会提交；已提交的作业返回 homework_submitted。"""
+        return _with_request_image(_safe(tools_task.start_task_job, session, task_id, redo, answer_source,
+                                         use_official_api, wait_seconds))
+
+    @tool(OPERATES)
+    def submit_answer(job_id: str, request_id: str, text: str) -> dict:
+        """把答案交给正在等待的请求（request_id 来自 get_job_status 的 request），job 随即继续。
+        request_id 不是当前等待的请求时返回 stale_request。"""
+        return _safe(tools_task.submit_answer, session, job_id, request_id, text)
+
+    @tool(OPERATES)
+    def open_task(task_id: str, redo: bool = False, wait_seconds: float = 25) -> dict:
+        """只打开任务页（课程任务从目录点开，作业打开作答页），不作答；redo=True 时在旧版播放器上点「重做」。
+        用于视觉救场：之后 extract_page_context / screenshot_page + click_ref / fill_ref。"""
+        return _safe(tools_task.open_task, session, task_id, redo, wait_seconds)
+
+    @tool(OPERATES)
+    def extract_page_context(include_passage: bool = True, include_media_info: bool = True) -> dict:
+        """解析当前页面的题目（旧版播放器 / 新版 iPublish 自动区分）：题型、题干、选项、空数、说明文字、阅读材料、
+        音视频概况。只读信息不作答，但解析新版题组时可能展开页面。"""
+        return _safe(tools_page.extract_page_context, session, include_passage, include_media_info)
+
+    @tool(OPERATES)
+    def transcribe_page_media(force: bool = False, max_chars: int = 12000, wait_seconds: float = 25) -> dict:
+        """取当前页音视频原文：优先官方英文字幕，没有（或 force=True）时用本地 Whisper 下载转写（可能要几分钟，
+        超过 wait_seconds 返回 job_id）。返回 source（subtitle/whisper）与 text。"""
+        return _safe(tools_page.transcribe_page_media, session, force, max_chars, wait_seconds)
 
 
 def _register_vision_tools(tool, session: McpSessionManager) -> None:

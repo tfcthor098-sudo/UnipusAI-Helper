@@ -87,6 +87,25 @@ class JobRunnerTests(unittest.TestCase):
         self.assertEqual(data['error_code'], 'internal_error')
         self.assertIn('ZeroDivisionError', data['message'])
 
+    def test_set_state_wakes_waiters_and_action_state_returns_immediately(self):
+        release = threading.Event()
+        job = self.runner.start('task', lambda j: release.wait(5), 'x')
+        threading.Timer(0.2, lambda: self.runner.set_state(job, 'awaiting_answer', request_id='q1')).start()
+        started = time.monotonic()
+        data = self.runner.wait(job.id, 5)
+        self.assertEqual((data['state'], data['request_id']), ('awaiting_answer', 'q1'))
+        self.assertLess(time.monotonic() - started, 2)
+        started = time.monotonic()
+        self.assertEqual(self.runner.wait(job.id, 5)['state'], 'awaiting_answer')  # 需要外部动作：不空等
+        self.assertLess(time.monotonic() - started, 1)
+        release.set()
+        self.runner.set_state(job, 'running')
+        final = self.runner.wait(job.id, 5)
+        self.assertEqual(final['state'], 'done')
+        self.runner.set_state(job, 'awaiting_answer', request_id='late')  # 结束后不再改状态
+        self.assertEqual(job.state, 'done')
+        self.assertNotIn('request_id', self.runner.snapshot(job))
+
     def test_unknown_job_and_wait_clamp(self):
         with self.assertRaises(McpToolError) as ctx:
             self.runner.wait('j999', 0)
